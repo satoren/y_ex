@@ -492,7 +492,7 @@ fn doc_monitor_update_v1(
     metadata: Term<'_>,
     buffer: Option<ResourceArc<EventBuffer>>,
 ) -> NifResult<(Atom, NifSubscription)> {
-    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer));
+    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer)?);
 
     let key = sub_key.key.clone();
 
@@ -530,7 +530,7 @@ fn doc_monitor_update_v2(
     metadata: Term<'_>,
     buffer: Option<ResourceArc<EventBuffer>>,
 ) -> NifResult<(Atom, NifSubscription)> {
-    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer));
+    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer)?);
 
     let key = sub_key.key.clone();
 

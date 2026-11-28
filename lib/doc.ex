@@ -478,7 +478,8 @@ defmodule Yex.Doc do
   Works inside `transaction/3`; that transaction is reported when it commits.
 
   With the `:buffer` option, a `Yex.EventBuffer`, the updates go to the buffer instead of
-  the calling process. See `Yex.EventBuffer`.
+  the calling process. The calling process must be the one that created the
+  buffer, or this raises `ArgumentError`. See `Yex.EventBuffer`.
   """
   @spec monitor_update(t, keyword) :: {:ok, reference()} | {:error, term()}
   def monitor_update(%__MODULE__{} = doc, opt \\ []) do

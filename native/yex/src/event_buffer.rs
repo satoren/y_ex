@@ -3,10 +3,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rustler::env::{OwnedEnv, SavedTerm};
-use rustler::{Atom, Encoder, Env, LocalPid, OwnedBinary, ResourceArc, Term};
+use rustler::{Atom, Encoder, Env, LocalPid, NifResult, OwnedBinary, ResourceArc, Term};
 
 use crate::{
-    atoms, awareness::NifAwarenessUpdateSummary, term_box::TermBox, wrap::SliceIntoBinary,
+    atoms, awareness::NifAwarenessUpdateSummary, error::ArgumentError, term_box::TermBox,
+    wrap::SliceIntoBinary,
 };
 
 /// `Yex.EventBuffer`: events kept for whoever takes them, instead of sent to a mailbox.
@@ -23,9 +24,12 @@ use crate::{
 /// origin does not keep its resources alive. An atom (`nil` included) or a pid, the usual
 /// origins, is kept as such; any other term is saved in the buffer's own environment.
 pub struct EventBuffer {
-    /// The process that created the buffer. An event that happens in another process (a
-    /// change through a subdocument reference held by another document's worker) sends it
-    /// `{:yex_event_buffer, buffer}`, since nothing else would make it take the event.
+    /// The process that created the buffer, the only one that may subscribe with it and take
+    /// its events: the subscriptions live in its process dictionary, so the buffer stops
+    /// filling when it dies, and the order of its events holds for it. An event that happens
+    /// in another process (a change through a subdocument reference held by another
+    /// document's worker) sends it `{:yex_event_buffer, buffer}`, since nothing else would
+    /// make it take the event.
     owner: LocalPid,
     inner: Mutex<Buffer>,
     /// Whether `inner` holds events, so taking none costs no lock.
@@ -103,16 +107,25 @@ pub(crate) struct Delivery {
 }
 
 impl Delivery {
+    /// `pid` is the subscribing process, which keeps the subscription. Raises
+    /// `ArgumentError` for a buffer it did not create.
     pub(crate) fn new(
         pid: LocalPid,
         metadata: Term<'_>,
         buffer: Option<ResourceArc<EventBuffer>>,
-    ) -> Self {
-        Delivery {
+    ) -> NifResult<Self> {
+        if let Some(buffer) = &buffer {
+            if buffer.owner != pid {
+                return Err(ArgumentError::raise(
+                    "a Yex.EventBuffer can only be subscribed with by the process that created it",
+                ));
+            }
+        }
+        Ok(Delivery {
             pid,
             metadata: Metadata::new(metadata),
             buffer,
-        }
+        })
     }
 
     /// Delivers `{tag, payload, origin, metadata}`.
@@ -189,6 +202,14 @@ impl EventBuffer {
         }
     }
 
+    /// The number of events in the buffer.
+    fn size(&self) -> usize {
+        if !self.pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        lock(&self.inner).events.len()
+    }
+
     /// Takes the events, in the order they happened, as `{tag, data, origin, metadata}`.
     fn take<'a>(&self, env: Env<'a>) -> Vec<Term<'a>> {
         if !self.pending.load(Ordering::Acquire) {
@@ -233,7 +254,21 @@ fn event_buffer_new(env: Env<'_>) -> ResourceArc<EventBuffer> {
     ResourceArc::new(EventBuffer::new(env.pid()))
 }
 
+/// Raises `ArgumentError` outside the process that created the buffer.
 #[rustler::nif]
-fn event_buffer_take<'a>(env: Env<'a>, buffer: ResourceArc<EventBuffer>) -> Vec<Term<'a>> {
-    buffer.take(env)
+fn event_buffer_take<'a>(
+    env: Env<'a>,
+    buffer: ResourceArc<EventBuffer>,
+) -> NifResult<Vec<Term<'a>>> {
+    if env.pid() != buffer.owner {
+        return Err(ArgumentError::raise(
+            "a Yex.EventBuffer can only be taken from by the process that created it",
+        ));
+    }
+    Ok(buffer.take(env))
+}
+
+#[rustler::nif]
+fn event_buffer_size(buffer: ResourceArc<EventBuffer>) -> usize {
+    buffer.size()
 }

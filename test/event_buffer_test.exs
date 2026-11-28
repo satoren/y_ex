@@ -174,6 +174,63 @@ defmodule Yex.EventBufferTest do
     assert EventBuffer.take(buffer) == []
   end
 
+  test "size counts the events without taking them, from any process" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+    assert EventBuffer.size(buffer) == 0
+
+    for i <- 1..3, do: push(doc, i, i)
+    assert EventBuffer.size(buffer) == 3
+    assert Task.await(Task.async(fn -> EventBuffer.size(buffer) end)) == 3
+
+    assert length(EventBuffer.take(buffer)) == 3
+    assert EventBuffer.size(buffer) == 0
+  end
+
+  test "only the creating process can take the events" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+    push(doc, 1, :kept)
+
+    assert {:raised, %ArgumentError{message: message}} =
+             Task.await(
+               Task.async(fn ->
+                 try do
+                   EventBuffer.take(buffer)
+                 rescue
+                   e -> {:raised, e}
+                 end
+               end)
+             )
+
+    assert message =~ "process that created it"
+    # Nothing was taken.
+    assert [{:update_v1, _, :kept, _}] = EventBuffer.take(buffer)
+  end
+
+  test "only the creating process can subscribe with the buffer" do
+    doc = Doc.with_options(%Doc.Options{client_id: 10})
+    {:ok, awareness} = Awareness.new(doc)
+    other = Task.await(Task.async(&EventBuffer.new/0))
+
+    for subscribe <- [
+          &Doc.monitor_update(doc, buffer: &1),
+          &Doc.monitor_update_v1(doc, buffer: &1),
+          &Doc.monitor_update_v2(doc, buffer: &1),
+          &Awareness.monitor_update(awareness, buffer: &1),
+          &Awareness.monitor_change(awareness, buffer: &1)
+        ] do
+      assert_raise ArgumentError, ~r/process that created it/, fn -> subscribe.(other) end
+    end
+
+    # No subscription was left behind.
+    push(doc, 1)
+    Awareness.apply_update(awareness, @awareness_update)
+    assert EventBuffer.size(other) == 0
+  end
+
   test "rejects a buffer that is not one" do
     assert_raise ArgumentError, fn -> Doc.monitor_update(Doc.new(), buffer: :nope) end
   end

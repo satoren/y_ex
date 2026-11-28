@@ -98,7 +98,8 @@ defmodule Yex.Awareness do
    You can pass metadata as an option. This value is passed as the fourth element of the message.If omitted, it will be passed as a structure of awareness itself.
 
   With the `:buffer` option, a `Yex.EventBuffer`, the events go to the buffer instead of
-  the calling process. See `Yex.EventBuffer`.
+  the calling process. The calling process must be the one that created the
+  buffer, or this raises `ArgumentError`. See `Yex.EventBuffer`.
 
   ## Examples
       iex> {:ok, awareness} = Yex.Awareness.new(Yex.Doc.with_options(%Yex.Doc.Options{ client_id: 10 }))
@@ -132,7 +133,8 @@ defmodule Yex.Awareness do
    You can pass metadata as an option. This value is passed as the fourth element of the message.If omitted, it will be passed as a structure of awareness itself.
 
   With the `:buffer` option, a `Yex.EventBuffer`, the events go to the buffer instead of
-  the calling process. See `Yex.EventBuffer`.
+  the calling process. The calling process must be the one that created the
+  buffer, or this raises `ArgumentError`. See `Yex.EventBuffer`.
 
   ## Examples
       iex> {:ok, awareness} = Yex.Awareness.new(Yex.Doc.with_options(%Yex.Doc.Options{ client_id: 10 }))

@@ -1226,7 +1226,7 @@ defmodule Yex.DocServerTest do
       # The worker handles its own buffer's events, and leaves the module's buffer to it.
       assert_receive {:update_v1, :foreign}
       assert_receive {:own_buffer, {:update_v1, _, :foreign, :own_buffer}}
-      assert Yex.EventBuffer.take(buffer) == []
+      assert Yex.EventBuffer.size(buffer) == 0
     end
 
     test "keep the resources of their origin alive" do

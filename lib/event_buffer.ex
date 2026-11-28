@@ -16,6 +16,10 @@ defmodule Yex.EventBuffer do
   those messages can handle them too. One buffer can serve several subscriptions; their
   events are taken in the order they happened.
 
+  A buffer belongs to the process that created it: only that process can subscribe with
+  it and take its events, and anything else raises `ArgumentError`. Its subscriptions live
+  with it, so the buffer stops filling when it exits.
+
   ## Examples
 
       iex> doc = Yex.Doc.new()
@@ -59,15 +63,20 @@ defmodule Yex.EventBuffer do
         {:noreply, handle_events(Yex.EventBuffer.take(buffer), state)}
       end
 
+  The message can find the buffer empty: the process may have taken the events after some
+  other callback before it handled the message. Taking none is cheap, so handle it the
+  same way every time.
+
   ## Notes
 
     * Nothing takes the events but `take/1`, and the buffer has no limit: take them after
       every change, or stop the subscriptions with `Yex.Subscription.unsubscribe/1`.
+      Unlike a backlog of messages, a backlog of events shows in neither
+      `Process.info(pid, :message_queue_len)` nor the process's memory: check it with
+      `size/1`, which any process can call.
     * The origin and the metadata are kept as they were when the event happened. An undo
       manager origin stays the `%Yex.UndoManager{}`, and resources in the origin stay alive
       until the event is taken.
-    * The order of events only holds for the process that changes the document, its
-      worker. Another process can take them, but nothing orders that against the worker.
     * Like messages, events are dropped when a transaction is committed without a process
       to report it to: when the process that held it open is killed.
   """
@@ -95,6 +104,8 @@ defmodule Yex.EventBuffer do
 
   @doc """
   Takes the events in the buffer, in the order they happened, and empties it.
+
+  Raises `ArgumentError` unless called by the process that created the buffer.
   """
   @spec take(t) :: [event]
   def take(buffer) when is_reference(buffer) do
@@ -112,4 +123,24 @@ defmodule Yex.EventBuffer do
       events -> take_rest(buffer, [events | batches])
     end
   end
+
+  @doc """
+  Returns the number of events in the buffer, without taking them.
+
+  Any process can call it, to watch for a backlog the owner does not take.
+
+  ## Examples
+
+      iex> doc = Yex.Doc.new()
+      iex> buffer = Yex.EventBuffer.new()
+      iex> {:ok, _ref} = Yex.Doc.monitor_update(doc, buffer: buffer)
+      iex> Yex.Array.push(Yex.Doc.get_array(doc, "array"), 1)
+      iex> Yex.EventBuffer.size(buffer)
+      1
+      iex> _ = Yex.EventBuffer.take(buffer)
+      iex> Yex.EventBuffer.size(buffer)
+      0
+  """
+  @spec size(t) :: non_neg_integer()
+  def size(buffer) when is_reference(buffer), do: Yex.Nif.event_buffer_size(buffer)
 end

@@ -128,8 +128,8 @@ fn awareness_monitor_update(
     pid: LocalPid,
     metadata: Term<'_>,
     buffer: Option<ResourceArc<EventBuffer>>,
-) -> NifSubscription {
-    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer));
+) -> NifResult<NifSubscription> {
+    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer)?);
     awareness
         .lock()
         .on_update(sub_key.key.clone(), move |_awareness, event, origin| {
@@ -151,10 +151,10 @@ fn awareness_monitor_update(
                 )
             })
         });
-    NifSubscription::new(
+    Ok(NifSubscription::new(
         sub_key.awareness(awareness.reference.clone(), AwarenessEvent::Update),
         awareness.doc.clone(),
-    )
+    ))
 }
 
 /// Delivers `{:awareness_change, summary, origin, metadata}` to `pid`, or to `buffer` if given.
@@ -164,8 +164,8 @@ fn awareness_monitor_change(
     pid: LocalPid,
     metadata: Term<'_>,
     buffer: Option<ResourceArc<EventBuffer>>,
-) -> NifSubscription {
-    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer));
+) -> NifResult<NifSubscription> {
+    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer)?);
     awareness
         .lock()
         .on_change(sub_key.key.clone(), move |_awareness, event, origin| {
@@ -187,10 +187,10 @@ fn awareness_monitor_change(
                 )
             })
         });
-    NifSubscription::new(
+    Ok(NifSubscription::new(
         sub_key.awareness(awareness.reference.clone(), AwarenessEvent::Change),
         awareness.doc.clone(),
-    )
+    ))
 }
 
 #[rustler::nif]
