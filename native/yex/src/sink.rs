@@ -1,4 +1,3 @@
-use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -64,6 +63,9 @@ enum Event {
 
 #[rustler::resource_impl]
 impl rustler::Resource for EventSink {}
+
+/// The most events one take returns.
+const TAKE_BATCH: usize = 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -142,9 +144,15 @@ impl EventSink {
             return Vec::new();
         }
         let mut buffer = lock(&self.inner);
-        self.pending.store(false, Ordering::Release);
-        self.notified.store(false, Ordering::Release);
-        let events = mem::take(&mut buffer.events);
+        // At most a batch at a time, so that one call holds the lock and its scheduler for a
+        // bounded time; the worker takes again until the sink is empty.
+        let batch = buffer.events.len().min(TAKE_BATCH);
+        let events: Vec<Event> = buffer.events.drain(..batch).collect();
+        let emptied = buffer.events.is_empty();
+        if emptied {
+            self.pending.store(false, Ordering::Release);
+            self.notified.store(false, Ordering::Release);
+        }
         let load = |origin: Origin| match origin {
             Origin::Atom(atom) => atom.encode(env),
             Origin::Pid(pid) => pid.encode(env),
@@ -164,8 +172,8 @@ impl EventSink {
                 }
             })
             .collect();
-        // The saved origins were copied out: free them.
-        if buffer.saved {
+        // Once every saved origin was copied out, free them.
+        if emptied && buffer.saved {
             buffer.saved = false;
             buffer.env.clear();
         }

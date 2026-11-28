@@ -17,6 +17,11 @@ defmodule Yex.DocServer.Worker do
   @sink {__MODULE__, :sink}
   @init_events {__MODULE__, :init_events}
 
+  # A timeout or :hibernate an event handler may return with its state.
+  defguardp is_valid_extra(extra)
+            when extra == :hibernate or extra == :infinity or
+                   (is_integer(extra) and extra >= 0)
+
   @query_awareness_message <<3>>
   def process_message_v1(server, @query_awareness_message, _origin) do
     GenServer.call(server, @query_awareness_call)
@@ -159,22 +164,7 @@ defmodule Yex.DocServer.Worker do
   def terminate(reason, %{module: module} = state) do
     # Events of the change that ended the worker, a failed callback's included: the change
     # stays in the document, so it is still persisted and broadcast.
-    # A handler failing here must not keep the module's own terminate from running.
-    state =
-      try do
-        case handle_events(state, nil) do
-          {:ok, state, _extra} -> state
-          {:stop, _reason, state} -> state
-        end
-      catch
-        kind, error ->
-          Logger.error(
-            "#{inspect(module)}: handling the events left on termination failed: " <>
-              Exception.format(kind, error, __STACKTRACE__)
-          )
-
-          state
-      end
+    state = handle_events_stopping(state)
 
     if function_exported?(module, :terminate, 2) do
       module.terminate(reason, state)
@@ -279,13 +269,8 @@ defmodule Yex.DocServer.Worker do
   defp settle({:noreply, state}), do: settle(state, nil)
   defp settle({:noreply, state, extra}), do: settle(state, extra)
 
-  # The worker stops with the callback's reason either way.
-  defp settle({:stop, reason, state}) do
-    case handle_events(state, nil) do
-      {:ok, state, _extra} -> {:stop, reason, state}
-      {:stop, _reason, state} -> {:stop, reason, state}
-    end
-  end
+  # The worker stops with the callback's reason and state either way.
+  defp settle({:stop, reason, state}), do: {:stop, reason, handle_events_stopping(state)}
 
   defp settle(result), do: result
 
@@ -331,14 +316,80 @@ defmodule Yex.DocServer.Worker do
       {:noreply, state} ->
         dispatch(rest, state, extra)
 
-      {:noreply, state, extra} ->
+      {:noreply, state, extra} when is_valid_extra(extra) ->
         dispatch(rest, state, extra)
 
       {:stop, reason, state} ->
         {:stop, reason, state}
 
       other ->
-        raise "#{inspect(state.module)}: bad return from #{elem(event, 0)} handler: #{inspect(other)}"
+        raise bad_return(event, state, other)
+    end
+  end
+
+  defp bad_return(event, state, result),
+    do: "#{inspect(state.module)}: bad return from #{elem(event, 0)} handler: #{inspect(result)}"
+
+  # Handles the events left when the worker is stopping anyway, each handler on its own: one
+  # that fails is logged and the next event still handled with the last state a handler
+  # returned, so that later changes are still persisted and the module's terminate/2 runs
+  # with that state. A handler that stops the worker drops the events left.
+  defp handle_events_stopping(state) do
+    case Process.get(@sink) do
+      nil -> state
+      sink -> handle_events_stopping(sink, state)
+    end
+  end
+
+  defp handle_events_stopping(sink, state) do
+    case Yex.Nif.event_sink_take(sink) do
+      [] ->
+        state
+
+      events ->
+        case dispatch_stopping(events, state) do
+          {:ok, state} ->
+            handle_events_stopping(sink, state)
+
+          {:stop, state} ->
+            Yex.Nif.event_sink_take(sink)
+            state
+        end
+    end
+  end
+
+  defp dispatch_stopping([], state), do: {:ok, state}
+
+  defp dispatch_stopping([event | rest], state) do
+    result =
+      try do
+        handle_event(event, state)
+      catch
+        kind, error ->
+          Logger.error(
+            "#{inspect(state.module)}: #{elem(event, 0)} handler failed while stopping: " <>
+              Exception.format(kind, error, __STACKTRACE__)
+          )
+
+          :failed
+      end
+
+    case result do
+      {:noreply, state} ->
+        dispatch_stopping(rest, state)
+
+      {:noreply, state, _extra} ->
+        dispatch_stopping(rest, state)
+
+      {:stop, _reason, state} ->
+        {:stop, state}
+
+      :failed ->
+        dispatch_stopping(rest, state)
+
+      other ->
+        Logger.error(bad_return(event, state, other))
+        dispatch_stopping(rest, state)
     end
   end
 
