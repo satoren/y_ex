@@ -97,5 +97,19 @@ defmodule Yex.EventBuffer do
   Takes the events in the buffer, in the order they happened, and empties it.
   """
   @spec take(t) :: [event]
-  def take(buffer) when is_reference(buffer), do: Yex.Nif.event_buffer_take(buffer)
+  def take(buffer) when is_reference(buffer) do
+    # The native take returns at most a batch at a time, so that one call holds the buffer
+    # for a bounded time: take until it returns none.
+    case Yex.Nif.event_buffer_take(buffer) do
+      [] -> []
+      events -> take_rest(buffer, [events])
+    end
+  end
+
+  defp take_rest(buffer, batches) do
+    case Yex.Nif.event_buffer_take(buffer) do
+      [] -> batches |> Enum.reverse() |> Enum.concat()
+      events -> take_rest(buffer, [events | batches])
+    end
+  end
 end

@@ -163,6 +163,17 @@ defmodule Yex.EventBufferTest do
     assert [{:update_v1, _, :own, _}, {:update_v1, _, :foreign, _}] = EventBuffer.take(buffer)
   end
 
+  test "takes every event, more than one native batch included, in order" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+
+    for i <- 1..2_500, do: push(doc, i, i)
+
+    assert Enum.map(EventBuffer.take(buffer), &elem(&1, 2)) == Enum.to_list(1..2_500)
+    assert EventBuffer.take(buffer) == []
+  end
+
   test "rejects a buffer that is not one" do
     assert_raise ArgumentError, fn -> Doc.monitor_update(Doc.new(), buffer: :nope) end
   end

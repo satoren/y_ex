@@ -1,4 +1,3 @@
-use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -129,6 +128,9 @@ impl Delivery {
     }
 }
 
+/// The most events one take returns.
+const TAKE_BATCH: usize = 1024;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -191,9 +193,15 @@ impl EventBuffer {
             return Vec::new();
         }
         let mut buffer = lock(&self.inner);
-        self.pending.store(false, Ordering::Release);
-        self.notified.store(false, Ordering::Release);
-        let events = mem::take(&mut buffer.events);
+        // At most a batch at a time, so that one call holds the lock and its scheduler for a
+        // bounded time; take again until it returns no event.
+        let batch = buffer.events.len().min(TAKE_BATCH);
+        let events: Vec<Event> = buffer.events.drain(..batch).collect();
+        let emptied = buffer.events.is_empty();
+        if emptied {
+            self.pending.store(false, Ordering::Release);
+            self.notified.store(false, Ordering::Release);
+        }
         let terms = events
             .into_iter()
             .map(|event| {
@@ -209,8 +217,8 @@ impl EventBuffer {
                 (event.tag, data, origin, event.metadata.get(env)).encode(env)
             })
             .collect();
-        // The saved origins were copied out: free them.
-        if buffer.saved {
+        // Once every saved origin was copied out, free them.
+        if emptied && buffer.saved {
             buffer.saved = false;
             buffer.env.clear();
         }
