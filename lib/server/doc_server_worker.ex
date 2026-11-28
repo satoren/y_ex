@@ -79,10 +79,7 @@ defmodule Yex.DocServer.Worker do
     Logger.warning(
       "Failed to apply document update: #{inspect(reason)} " <>
         "(module: #{inspect(module)}, doc_name: #{inspect(doc_name)}, " <>
-        "origin: #{inspect(origin)})",
-      yex_module: module,
-      doc_name: doc_name,
-      origin: origin
+        "origin: #{inspect(origin)})"
     )
   end
 
