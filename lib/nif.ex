@@ -67,6 +67,9 @@ defmodule Yex.Nif do
   def doc_monitor_update_v1(_doc, _cur_txn, _pid, _metadata),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def doc_monitor_update_v1_sink(_doc, _cur_txn, _sink),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def doc_monitor_update_v2(_doc, _cur_txn, _pid, _metadata),
     do: :erlang.nif_error(:nif_not_loaded)
 
@@ -109,7 +112,7 @@ defmodule Yex.Nif do
   def sub_unsubscribe(_sub, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
 
   def doc_begin_transaction(_doc, _origin), do: :erlang.nif_error(:nif_not_loaded)
-  def commit_transaction(_doc), do: :erlang.nif_error(:nif_not_loaded)
+  def commit_transaction(_txn, _origin), do: :erlang.nif_error(:nif_not_loaded)
 
   def text_insert(_text, _cur_txn, _index, _content), do: :erlang.nif_error(:nif_not_loaded)
 
@@ -449,6 +452,12 @@ defmodule Yex.Nif do
 
   def awareness_monitor_change(_awareness, _pid, _metadata),
     do: :erlang.nif_error(:nif_not_loaded)
+
+  def awareness_monitor_sink(_awareness, _sink, _update, _change),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def event_sink_new(), do: :erlang.nif_error(:nif_not_loaded)
+  def event_sink_take(_sink), do: :erlang.nif_error(:nif_not_loaded)
 
   def awareness_encode_update_v1(_awareness, _clients), do: :erlang.nif_error(:nif_not_loaded)
 

@@ -151,6 +151,163 @@ defmodule DocServerWithCustomHandleUpdateModule do
   end
 end
 
+defmodule DocServerEventOrderModule do
+  use Yex.DocServer
+
+  # Reports every callback to the test process, in the order they run.
+  @impl true
+  def init(_arg, %{doc: doc} = state) do
+    # Changes the document in init, with the given origin.
+    case state.assigns[:init_change] do
+      nil ->
+        :ok
+
+      origin ->
+        Yex.Doc.transaction(doc, origin, fn ->
+          Yex.Array.push(Yex.Doc.get_array(doc, "array"), "init")
+        end)
+    end
+
+    {:ok, state}
+  end
+
+  @impl true
+  def terminate(reason, state) do
+    send(state.assigns.test_process, {:terminate, reason})
+    if state.assigns[:marked], do: send(state.assigns.test_process, :terminate_saw_mark)
+    :ok
+  end
+
+  @impl true
+  def handle_update_v1(doc, _update, origin, state) do
+    send(state.assigns.test_process, {:update_v1, origin})
+    react(origin, doc, state)
+  end
+
+  # What the handler does for each origin.
+  # Changes the document again from the handler.
+  defp react(:first, doc, state) do
+    Yex.Doc.transaction(doc, :second, fn ->
+      Yex.Array.push(Yex.Doc.get_array(doc, "array"), "second")
+    end)
+
+    {:noreply, state}
+  end
+
+  defp react(:stop, _doc, state), do: {:stop, :normal, state}
+
+  defp react(:wait_for_go, _doc, state) do
+    receive do
+      :go -> send(state.assigns.test_process, :went)
+    after
+      1_000 -> :ok
+    end
+
+    {:noreply, state}
+  end
+
+  defp react(:raise, _doc, _state), do: raise("handler failed")
+  defp react(:hibernate, _doc, state), do: {:noreply, state, :hibernate}
+  defp react(:bad_extra, _doc, state), do: {:noreply, state, :not_a_timeout}
+  defp react(:mark, _doc, state), do: {:noreply, assign(state, :marked, true)}
+  defp react(:bad_return, _doc, _state), do: :not_a_result
+
+  # Changes the document, then stops: the change's event is not handled.
+  defp react(:change_then_stop, doc, state) do
+    Yex.Doc.transaction(doc, :after_stop, fn ->
+      Yex.Array.push(Yex.Doc.get_array(doc, "array"), "after stop")
+    end)
+
+    {:stop, :normal, state}
+  end
+
+  defp react({:conn, conn_doc}, _doc, state) do
+    usable =
+      try do
+        Yex.Doc.root_refs(conn_doc)
+        :usable
+      rescue
+        _ -> :stale
+      end
+
+    send(state.assigns.test_process, {:conn, usable})
+    {:noreply, state}
+  end
+
+  defp react(_origin, _doc, state), do: {:noreply, state}
+
+  @impl true
+  def handle_awareness_change(_awareness, _change, origin, state) do
+    send(state.assigns.test_process, {:awareness_change, origin})
+    # Anything but a plain `{:noreply, state}`: the events left must still be handled.
+    Map.get(state.assigns, :awareness_change_reply, {:noreply, state})
+    |> case do
+      :hibernate -> {:noreply, state, :hibernate}
+      reply -> reply
+    end
+  end
+
+  @impl true
+  def handle_awareness_update(_awareness, _change, origin, state) do
+    send(state.assigns.test_process, {:awareness_update, origin})
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_cast({:ping, ref}, state) do
+    send(state.assigns.test_process, {:ping, ref})
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info({:update_v1, _update, origin, :own_monitor}, state) do
+    send(state.assigns.test_process, {:own_monitor, origin})
+    {:noreply, state}
+  end
+
+  # Changes the document three times, the second change's handler failing, then raises.
+  @impl true
+  def handle_call(:three_changes_then_raise, _from, %{doc: doc}) do
+    for origin <- [:mark, :raise, :after_raise] do
+      Yex.Doc.transaction(doc, origin, fn ->
+        Yex.Array.push(Yex.Doc.get_array(doc, "array"), 1)
+      end)
+    end
+
+    raise "boom"
+  end
+
+  # Changes the document with a failing handler, then stops on purpose.
+  @impl true
+  def handle_call(:failing_change_then_stop, _from, %{doc: doc} = state) do
+    Yex.Doc.transaction(doc, :raise, fn -> Yex.Array.push(Yex.Doc.get_array(doc, "array"), 1) end)
+    {:stop, :requested, :done, assign(state, :marked, true)}
+  end
+
+  @impl true
+  def handle_call(:change_with_failing_handler_then_raise, _from, %{doc: doc}) do
+    Yex.Doc.transaction(doc, :raise, fn ->
+      Yex.Array.push(Yex.Doc.get_array(doc, "array"), "lost?")
+    end)
+
+    raise "boom"
+  end
+
+  @impl true
+  def handle_call(:change_then_raise, _from, %{doc: doc}) do
+    Yex.Doc.transaction(doc, :crash, fn ->
+      Yex.Array.push(Yex.Doc.get_array(doc, "array"), "lost?")
+    end)
+
+    raise "boom"
+  end
+
+  @impl true
+  def handle_call({:monitor_own, doc}, _from, state) do
+    {:reply, Yex.Doc.monitor_update_v1(doc, metadata: :own_monitor), state}
+  end
+end
+
 defmodule Yex.DocServerTest do
   use ExUnit.Case, async: true
   alias Yex.{Array, Doc, Sync}
@@ -578,6 +735,456 @@ defmodule Yex.DocServerTest do
       assert_receive {:awareness_change_result, returned_result}
       assert {:noreply, _state} = returned_result
       assert Process.alive?(pid)
+    end
+  end
+
+  describe "events caused by a message" do
+    defp update_message(text) do
+      doc = Doc.new()
+      Array.insert(Doc.get_array(doc, "array"), 0, text)
+      {:ok, update} = Yex.encode_state_as_update(doc)
+      update
+    end
+
+    @awareness_update <<1, 210, 165, 202, 167, 8, 1, 2, 123, 125>>
+
+    # Queues `messages` on a suspended server, then a ping behind them, and resumes it.
+    defp queue_then_ping(pid, messages) do
+      :sys.suspend(pid)
+
+      for {message, origin} <- messages,
+          do: Yex.DocServer.Worker.process_message_v1(pid, message, origin)
+
+      ref = make_ref()
+      GenServer.cast(pid, {:ping, ref})
+      :sys.resume(pid)
+      ref
+    end
+
+    # The next message, whatever it is: `assert_receive` with a pattern would skip the
+    # messages before a match, so it could not catch reports in the wrong order.
+    defp next_report do
+      receive do
+        message -> message
+      after
+        1_000 -> flunk("no report")
+      end
+    end
+
+    test "are handled right after it, before messages queued behind it" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+
+      ref =
+        queue_then_ping(pid, [
+          {Sync.message_encode!({:sync, {:sync_update, update_message("a")}}), "update"},
+          {Sync.message_encode!({:sync, {:sync_step2, update_message("b")}}), "step2"},
+          {Sync.message_encode!({:awareness, @awareness_update}), "awareness"}
+        ])
+
+      assert next_report() == {:update_v1, "update"}
+      assert next_report() == {:update_v1, "step2"}
+      assert next_report() == {:awareness_change, "awareness"}
+      assert next_report() == {:awareness_update, "awareness"}
+      assert next_report() == {:ping, ref}
+
+      # Each event is handled once: none is left in the mailbox for handle_info.
+      refute_receive {:update_v1, _}, 50
+      refute_receive {:awareness_update, _}
+    end
+
+    test "are handled in order across many queued messages" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+
+      ref =
+        queue_then_ping(
+          pid,
+          for i <- 1..200 do
+            {Sync.message_encode!({:sync, {:sync_update, update_message("#{i}")}}), i}
+          end
+        )
+
+      for i <- 1..200, do: assert(next_report() == {:update_v1, i})
+      assert next_report() == {:ping, ref}
+      refute_receive {:update_v1, _}, 50
+    end
+
+    test "an update that changes nothing causes no event" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      message = Sync.message_encode!({:sync, {:sync_update, update_message("a")}})
+
+      ref = queue_then_ping(pid, [{message, "first"}, {message, "again"}])
+
+      assert next_report() == {:update_v1, "first"}
+      assert next_report() == {:ping, ref}
+      refute_receive {:update_v1, "again"}, 50
+    end
+
+    test "stay in order when a handler returns more than {:noreply, state}" do
+      {:ok, pid} =
+        DocServerEventOrderModule.start_link(
+          assigns: %{test_process: self(), awareness_change_reply: :hibernate}
+        )
+
+      ref =
+        queue_then_ping(pid, [
+          {Sync.message_encode!({:awareness, @awareness_update}), "awareness"},
+          {Sync.message_encode!({:sync, {:sync_update, update_message("a")}}), "update"}
+        ])
+
+      # The awareness update's second event comes before the next message's event.
+      assert next_report() == {:awareness_change, "awareness"}
+      assert next_report() == {:awareness_update, "awareness"}
+      assert next_report() == {:update_v1, "update"}
+      assert next_report() == {:ping, ref}
+    end
+
+    test "left after a callback returns more than {:noreply, state} are still handled" do
+      {:ok, pid} =
+        DocServerEventOrderModule.start_link(
+          assigns: %{test_process: self(), awareness_change_reply: :hibernate}
+        )
+
+      Yex.DocServer.Worker.process_message_v1(
+        pid,
+        Sync.message_encode!({:awareness, @awareness_update}),
+        "awareness"
+      )
+
+      assert_receive {:awareness_change, "awareness"}
+      assert_receive {:awareness_update, "awareness"}
+      refute_receive {:awareness_update, _}, 50
+    end
+
+    test "other monitors of the server's doc still get messages" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = :sys.get_state(pid).doc
+      {:ok, _} = GenServer.call(pid, {:monitor_own, doc})
+      # From this process: the server runs it and the messages come here.
+      {:ok, _} = Doc.monitor_update_v1(doc, metadata: :test_monitor)
+
+      Yex.DocServer.Worker.process_message_v1(
+        pid,
+        Sync.message_encode!({:sync, {:sync_update, update_message("a")}}),
+        "origin"
+      )
+
+      assert_receive {:update_v1, "origin"}
+      assert_receive {:own_monitor, "origin"}
+      assert_receive {:update_v1, _update, "origin", :test_monitor}
+    end
+  end
+
+  describe "events caused by any callback" do
+    defp server_doc(pid), do: :sys.get_state(pid).doc
+
+    # Waits until the server has finished its current callback, events included: a system
+    # message is only handled between callbacks.
+    defp sync(pid), do: :sys.get_state(pid)
+
+    test "of a change made through the server are handled before its next message" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      # From this process: the change runs in the server, through {Yex.Doc, :run, fun}.
+      Doc.transaction(doc, :remote, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
+      ref = make_ref()
+      GenServer.cast(pid, {:ping, ref})
+
+      assert next_report() == {:update_v1, :remote}
+      assert next_report() == {:ping, ref}
+    end
+
+    test "are handled after the reply: a handler can wait on the caller" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      # The handler waits for :go from this process, which it can only send once the call
+      # has returned.
+      Doc.transaction(doc, :wait_for_go, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
+      assert_receive {:update_v1, :wait_for_go}
+      send(pid, :go)
+      assert_receive :went
+    end
+
+    test "caused by a handler are handled too, in the same turn" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      Doc.transaction(doc, :first, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
+      sync(pid)
+
+      assert_received {:update_v1, :first}
+      assert_received {:update_v1, :second}
+      assert Array.to_json(Doc.get_array(doc, "array")) == [1.0, "second"]
+    end
+
+    test "a handler stopping the server keeps the pending reply" do
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      assert :done =
+               GenServer.call(
+                 pid,
+                 {Yex.Doc, :run,
+                  fn ->
+                    Doc.transaction(doc, :stop, fn ->
+                      Array.push(Doc.get_array(doc, "array"), 1)
+                    end)
+
+                    :done
+                  end}
+               )
+
+      assert_receive {:update_v1, :stop}
+      assert_receive {:EXIT, ^pid, :normal}
+    end
+
+    test "left when a handler stops the server are dropped" do
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      Doc.transaction(doc, :change_then_stop, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
+
+      assert_receive {:update_v1, :change_then_stop}
+      assert_receive {:EXIT, ^pid, :normal}
+      refute_received {:update_v1, :after_stop}
+    end
+
+    test "of a callback that fails are handled before the server exits" do
+      {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {{%RuntimeError{message: "boom"}, _}, _} =
+                 catch_exit(GenServer.call(pid, :change_then_raise))
+      end)
+
+      assert_receive {:update_v1, :crash}
+    end
+
+    test "of an undo carry the undo manager as their origin" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      manager =
+        GenServer.call(
+          pid,
+          {Yex.Doc, :run,
+           fn ->
+             array = Doc.get_array(doc, "array")
+             {:ok, manager} = Yex.UndoManager.new(doc, array)
+             Array.push(array, 1)
+             Yex.UndoManager.undo(manager)
+             manager
+           end}
+        )
+
+      sync(pid)
+      assert_received {:update_v1, nil}
+      assert_received {:update_v1, ^manager}
+    end
+
+    test "of a change made in another process through a subdocument are handled" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      server_doc = server_doc(pid)
+
+      # This process's document takes the server's as a subdocument: changes through the
+      # fetched reference run here, not in the server.
+      parent = Doc.new()
+      Yex.Map.set(Doc.get_map(parent, "m"), "sub", server_doc)
+      sub = Yex.Map.fetch!(Doc.get_map(parent, "m"), "sub")
+      assert sub.worker_pid == self()
+
+      Doc.transaction(sub, :foreign, fn -> Array.push(Doc.get_array(sub, "array"), 1) end)
+
+      # The module has no handle_info clause for the wake-up: it would crash the server.
+      assert_receive {:update_v1, :foreign}
+      assert Process.alive?(pid)
+    end
+
+    test "of the module's init are handled, and a stop there still runs terminate" do
+      Process.flag(:trap_exit, true)
+
+      {:ok, pid} =
+        DocServerEventOrderModule.start_link(assigns: %{test_process: self(), init_change: :stop})
+
+      assert_receive {:update_v1, :stop}
+      assert_receive {:terminate, :normal}, 1_000
+      assert_receive {:EXIT, ^pid, :normal}, 1_000
+    end
+
+    test "failing on termination do not keep the module's terminate from running" do
+      {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          catch_exit(GenServer.call(pid, :change_with_failing_handler_then_raise))
+          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 1_000
+        end)
+
+      assert log =~ "handler failed"
+    end
+
+    test "of a change in another process wake the server even with its own events pending" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      server_doc = server_doc(pid)
+
+      # A change in the server outside a callback (through :sys) leaves its event pending.
+      :sys.replace_state(pid, fn state ->
+        Doc.transaction(state.doc, :pending, fn ->
+          Array.push(Doc.get_array(state.doc, "array"), 0)
+        end)
+
+        state
+      end)
+
+      parent = Doc.new()
+      Yex.Map.set(Doc.get_map(parent, "m"), "sub", server_doc)
+      sub = Yex.Map.fetch!(Doc.get_map(parent, "m"), "sub")
+      Doc.transaction(sub, :foreign, fn -> Array.push(Doc.get_array(sub, "array"), 1) end)
+
+      assert_receive {:update_v1, :pending}
+      assert_receive {:update_v1, :foreign}
+    end
+
+    test "left on termination are each handled, past a failing handler, and terminate sees the last state" do
+      {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          catch_exit(GenServer.call(pid, :three_changes_then_raise))
+          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 1_000
+        end)
+
+      assert_received {:update_v1, :mark}
+      assert_received {:update_v1, :raise}
+      assert_received {:update_v1, :after_raise}
+      assert_received :terminate_saw_mark
+      assert log =~ "handler failed"
+    end
+
+    test "a failing handler keeps the reason and state of a callback's stop" do
+      {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
+      ref = Process.monitor(pid)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :done = GenServer.call(pid, :failing_change_then_stop)
+        assert_receive {:DOWN, ^ref, :process, ^pid, :requested}, 1_000
+      end)
+
+      assert_received {:terminate, :requested}
+      assert_received :terminate_saw_mark
+    end
+
+    test "many at once are all handled, in order" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      # More events than the sink returns in one take.
+      GenServer.call(
+        pid,
+        {Yex.Doc, :run,
+         fn ->
+           for i <- 1..2_500,
+               do: Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
+         end}
+      )
+
+      for i <- 1..2_500, do: assert(next_report() == {:update_v1, i})
+    end
+
+    test "left when a handler stops the server are all dropped, beyond a batch too" do
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      # More events after the stopping one than two of the sink's takes return.
+      GenServer.call(
+        pid,
+        {Yex.Doc, :run,
+         fn ->
+           Doc.transaction(doc, :stop, fn -> Array.push(Doc.get_array(doc, "array"), 0) end)
+
+           for i <- 1..3_000,
+               do: Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
+         end}
+      )
+
+      assert_receive {:update_v1, :stop}
+      assert_receive {:EXIT, ^pid, :normal}, 1_000
+      assert_received {:terminate, :normal}
+      refute_received {:update_v1, _}
+    end
+
+    test "a handler's timeout that is not one stops the server with a clear error" do
+      {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
+      ref = Process.monitor(pid)
+      doc = server_doc(pid)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        Doc.transaction(doc, :bad_extra, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
+        assert message =~ "bad return from update_v1 handler: {:noreply,"
+      end)
+    end
+
+    test "a handler's :hibernate applies" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      Doc.transaction(doc, :hibernate, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
+      assert_receive {:update_v1, :hibernate}
+
+      # Hibernating shows as erlang:hibernate/3, or gen_server:loop_hibernate/4 on OTP 28+.
+      assert_eventually(fn ->
+        Process.info(pid, :current_function) in [
+          {:current_function, {:erlang, :hibernate, 3}},
+          {:current_function, {:gen_server, :loop_hibernate, 4}}
+        ]
+      end)
+    end
+
+    test "a handler's bad return stops the server with a clear error" do
+      {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
+      ref = Process.monitor(pid)
+      doc = server_doc(pid)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        Doc.transaction(doc, :bad_return, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
+        # A crashing process formats its crash report before it exits: give it time.
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
+        assert message =~ "bad return from update_v1 handler: :not_a_result"
+      end)
+    end
+
+    defp assert_eventually(fun, tries \\ 100) do
+      cond do
+        fun.() -> :ok
+        tries == 0 -> flunk("condition never held")
+        true -> Process.sleep(10) && assert_eventually(fun, tries - 1)
+      end
+    end
+
+    test "keep the resources of their origin alive" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      GenServer.call(
+        pid,
+        {Yex.Doc, :run,
+         fn ->
+           # The origin's doc is referenced by nothing but the transaction's origin.
+           Doc.transaction(doc, {:conn, Doc.new()}, fn ->
+             Array.push(Doc.get_array(doc, "array"), 1)
+             :erlang.garbage_collect()
+           end)
+         end}
+      )
+
+      sync(pid)
+      assert_received {:update_v1, {:conn, _}}
+      assert_received {:conn, :usable}
     end
   end
 end
