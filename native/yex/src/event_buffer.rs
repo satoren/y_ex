@@ -30,6 +30,10 @@ pub struct EventBuffer {
     inner: Mutex<Buffer>,
     /// Whether `inner` holds events, so taking none costs no lock.
     pending: AtomicBool,
+    /// Whether the owner was sent the message since it last took the events: one is
+    /// enough, whoever pushed the events before it. Kept apart from `pending`, which the
+    /// owner's own events set without sending anything.
+    notified: AtomicBool,
 }
 
 #[rustler::resource_impl]
@@ -141,6 +145,7 @@ impl EventBuffer {
                 events: Vec::new(),
             }),
             pending: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
         }
     }
 
@@ -171,10 +176,11 @@ impl EventBuffer {
             origin,
             metadata: metadata.clone(),
         });
-        let was_pending = this.pending.swap(true, Ordering::AcqRel);
+        this.pending.store(true, Ordering::Release);
+        let notify = env.pid() != this.owner && !this.notified.swap(true, Ordering::AcqRel);
         drop(buffer);
-        // One message per batch: the owner takes every event pending when it handles it.
-        if !was_pending && env.pid() != this.owner {
+        // One message until the owner takes the events: it takes all of them.
+        if notify {
             let _ = env.send(&this.owner, (atoms::yex_event_buffer(), this));
         }
     }
@@ -186,6 +192,7 @@ impl EventBuffer {
         }
         let mut buffer = lock(&self.inner);
         self.pending.store(false, Ordering::Release);
+        self.notified.store(false, Ordering::Release);
         let events = mem::take(&mut buffer.events);
         let terms = events
             .into_iter()

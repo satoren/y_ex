@@ -15,6 +15,7 @@ defmodule Yex.DocServer.Worker do
 
   # Process dictionary key of the worker's `Yex.EventBuffer`, if its module handles events.
   @buffer {__MODULE__, :event_buffer}
+  @init_events {__MODULE__, :init_events}
 
   @query_awareness_message <<3>>
   def process_message_v1(server, @query_awareness_message, _origin) do
@@ -60,7 +61,8 @@ defmodule Yex.DocServer.Worker do
   # before the worker takes its next message: a client's update is persisted and broadcast
   # before a DOWN or a shutdown queued behind it is handled, wherever the change came from
   # (a client message, `update_doc`, another process through `{Yex.Doc, :run, fun}`, the
-  # module's own callbacks). The callback's reply is sent once they have run.
+  # module's own callbacks). A call's reply is sent before them, so that a handler can call
+  # the caller and the caller's timeout does not include them.
 
   @impl true
   def init(arg) do
@@ -71,13 +73,14 @@ defmodule Yex.DocServer.Worker do
 
     awareness = monitor_events(doc, module)
 
-    module.init(arg, %State{
-      assigns: assigns,
-      doc: doc,
-      awareness: awareness,
-      module: module
-    })
-    |> settle()
+    # The events of changes made in the module's init are handled right after it, before
+    # any message, but in handle_continue/2: a handler stopping the worker there still runs
+    # terminate/2, which GenServer skips after a failed init.
+    case module.init(arg, %State{assigns: assigns, doc: doc, awareness: awareness, module: module}) do
+      {:ok, state} -> {:ok, state, {:continue, {@init_events, nil}}}
+      {:ok, state, extra} -> {:ok, state, {:continue, {@init_events, extra}}}
+      other -> other
+    end
   end
 
   # Subscribes the worker's event buffer to the events its module handles, and returns the
@@ -105,6 +108,9 @@ defmodule Yex.DocServer.Worker do
     end
   end
 
+  @impl true
+  def handle_continue({@init_events, extra}, state), do: settle(state, extra)
+
   # The worker's own read-only requests change nothing, so they have no events to handle.
   @impl true
   def handle_call({@sync_step1_raw_call, _} = request, from, state),
@@ -113,15 +119,37 @@ defmodule Yex.DocServer.Worker do
   def handle_call(@query_awareness_call, from, state),
     do: call(@query_awareness_call, from, state)
 
-  def handle_call(request, from, state), do: request |> call(from, state) |> settle()
+  def handle_call(request, from, state) do
+    case call(request, from, state) do
+      {:reply, reply, state} ->
+        GenServer.reply(from, reply)
+        settle({:noreply, state})
+
+      {:reply, reply, state, extra} ->
+        GenServer.reply(from, reply)
+        settle({:noreply, state, extra})
+
+      {:stop, reason, reply, state} ->
+        GenServer.reply(from, reply)
+        settle({:stop, reason, state})
+
+      result ->
+        settle(result)
+    end
+  end
 
   @impl true
   def handle_cast(request, state), do: request |> cast(state) |> settle()
 
   # An event of a change made in another process, through a subdocument reference held by
-  # another document's worker: the buffer tells the worker so that it handles it.
+  # another document's worker: the worker's buffer tells it so that it handles it. A buffer
+  # of the module's own sends the module the same message.
   @impl true
-  def handle_info({:yex_event_buffer, _buffer}, state), do: settle({:noreply, state})
+  def handle_info({:yex_event_buffer, buffer} = msg, %{module: module} = state) do
+    if buffer == Process.get(@buffer),
+      do: settle({:noreply, state}),
+      else: msg |> module.handle_info(state) |> settle()
+  end
 
   def handle_info(msg, %{module: module} = state),
     do: msg |> module.handle_info(state) |> settle()
@@ -130,10 +158,21 @@ defmodule Yex.DocServer.Worker do
   def terminate(reason, %{module: module} = state) do
     # Events of the change that ended the worker, a failed callback's included: the change
     # stays in the document, so it is still persisted and broadcast.
+    # A handler failing here must not keep the module's own terminate from running.
     state =
-      case handle_events(state) do
-        {:ok, state} -> state
-        {:stop, _reason, state} -> state
+      try do
+        case handle_events(state, nil) do
+          {:ok, state, _extra} -> state
+          {:stop, _reason, state} -> state
+        end
+      catch
+        kind, error ->
+          Logger.error(
+            "#{inspect(module)}: handling the events left on termination failed: " <>
+              Exception.format(kind, error, __STACKTRACE__)
+          )
+
+          state
       end
 
     if function_exported?(module, :terminate, 2) do
@@ -234,70 +273,48 @@ defmodule Yex.DocServer.Worker do
   end
 
   # Runs the handlers of the events in the buffer, then returns the callback's result with the
-  # state they leave. A handler that stops the worker turns the result into a stop, which
-  # keeps a pending reply. The usual results come first, without building closures.
-  defp settle({:noreply, state}) do
-    case handle_events(state) do
-      {:ok, state} -> {:noreply, state}
-      {:stop, reason, state} -> {:stop, reason, state}
-    end
-  end
-
-  defp settle({:reply, reply, state}) do
-    case handle_events(state) do
-      {:ok, state} -> {:reply, reply, state}
-      {:stop, reason, state} -> {:stop, reason, reply, state}
-    end
-  end
-
-  defp settle({:ok, state}), do: settle(state, &{:ok, &1}, fn reason, _ -> {:stop, reason} end)
-
-  defp settle({:ok, state, extra}),
-    do: settle(state, &{:ok, &1, extra}, fn reason, _ -> {:stop, reason} end)
-
-  defp settle({:reply, reply, state, extra}),
-    do: settle(state, &{:reply, reply, &1, extra}, &{:stop, &1, reply, &2})
-
-  defp settle({:noreply, state, extra}),
-    do: settle(state, &{:noreply, &1, extra}, &{:stop, &1, &2})
+  # state they leave. A handler that stops the worker turns the result into a stop. A
+  # handler's timeout or :hibernate applies to the result, the last one given winning.
+  defp settle({:noreply, state}), do: settle(state, nil)
+  defp settle({:noreply, state, extra}), do: settle(state, extra)
 
   # The worker stops with the callback's reason either way.
-  defp settle({:stop, reason, reply, state}),
-    do:
-      settle(state, &{:stop, reason, reply, &1}, fn _, state -> {:stop, reason, reply, state} end)
+  defp settle({:stop, reason, state}) do
+    case handle_events(state, nil) do
+      {:ok, state, _extra} -> {:stop, reason, state}
+      {:stop, _reason, state} -> {:stop, reason, state}
+    end
+  end
 
-  defp settle({:stop, reason, state}),
-    do: settle(state, &{:stop, reason, &1}, fn _, state -> {:stop, reason, state} end)
-
-  # :ignore and {:stop, reason} from init: there is no state to handle events with.
   defp settle(result), do: result
 
-  defp settle(state, continue, stop) do
-    case handle_events(state) do
-      {:ok, state} -> continue.(state)
-      {:stop, reason, state} -> stop.(reason, state)
+  defp settle(state, extra) do
+    case handle_events(state, extra) do
+      {:ok, state, nil} -> {:noreply, state}
+      {:ok, state, extra} -> {:noreply, state, extra}
+      {:stop, reason, state} -> {:stop, reason, state}
     end
   end
 
   # Handles the events in the buffer in the order they happened, until it is empty: a
   # handler may change the document again. A handler that stops the worker drops the
   # events left, those its own changes caused included.
-  defp handle_events(state) do
+  defp handle_events(state, extra) do
     case Process.get(@buffer) do
-      nil -> {:ok, state}
-      buffer -> handle_events(buffer, state)
+      nil -> {:ok, state, extra}
+      buffer -> handle_events(buffer, state, extra)
     end
   end
 
-  defp handle_events(buffer, state) do
+  defp handle_events(buffer, state, extra) do
     case Yex.EventBuffer.take(buffer) do
       [] ->
-        {:ok, state}
+        {:ok, state, extra}
 
       events ->
-        case dispatch(events, state) do
-          {:ok, state} ->
-            handle_events(buffer, state)
+        case dispatch(events, state, extra) do
+          {:ok, state, extra} ->
+            handle_events(buffer, state, extra)
 
           stop ->
             Yex.EventBuffer.take(buffer)
@@ -306,14 +323,21 @@ defmodule Yex.DocServer.Worker do
     end
   end
 
-  defp dispatch([], state), do: {:ok, state}
+  defp dispatch([], state, extra), do: {:ok, state, extra}
 
-  defp dispatch([event | rest], state) do
+  defp dispatch([event | rest], state, extra) do
     case handle_event(event, state) do
-      {:noreply, state} -> dispatch(rest, state)
-      # Outside the callbacks' contract, but accepted: the extra is ignored.
-      {:noreply, state, _extra} -> dispatch(rest, state)
-      {:stop, reason, state} -> {:stop, reason, state}
+      {:noreply, state} ->
+        dispatch(rest, state, extra)
+
+      {:noreply, state, extra} ->
+        dispatch(rest, state, extra)
+
+      {:stop, reason, state} ->
+        {:stop, reason, state}
+
+      other ->
+        raise "#{inspect(state.module)}: bad return from #{elem(event, 0)} handler: #{inspect(other)}"
     end
   end
 

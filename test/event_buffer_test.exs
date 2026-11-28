@@ -142,6 +142,27 @@ defmodule Yex.EventBufferTest do
     assert [{:update_v1, _, :first, _}, {:update_v1, _, :second, _}] = EventBuffer.take(buffer)
   end
 
+  test "tells the creating process even when its own events are not taken yet" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+
+    push(doc, 1, :own)
+    test = self()
+
+    spawn_link(fn ->
+      parent = Doc.new()
+      Yex.Map.set(Doc.get_map(parent, "m"), "sub", doc)
+      sub = Yex.Map.fetch!(Doc.get_map(parent, "m"), "sub")
+      push(sub, 2, :foreign)
+      send(test, :changed)
+    end)
+
+    assert_receive :changed
+    assert_received {:yex_event_buffer, ^buffer}
+    assert [{:update_v1, _, :own, _}, {:update_v1, _, :foreign, _}] = EventBuffer.take(buffer)
+  end
+
   test "rejects a buffer that is not one" do
     assert_raise ArgumentError, fn -> Doc.monitor_update(Doc.new(), buffer: :nope) end
   end
