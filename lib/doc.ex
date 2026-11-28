@@ -461,7 +461,8 @@ defmodule Yex.Doc do
         exec.()
       after
         Process.delete(ref)
-        Yex.Nif.commit_transaction(txn)
+        # Passing `origin` keeps it alive until the observers have decoded it on commit.
+        Yex.Nif.commit_transaction(txn, origin)
       end
     end
   end

@@ -813,4 +813,100 @@ defmodule Yex.Sync.SharedDocTest do
       assert receive_awareness_broadcasts(100) == []
     end
   end
+
+  describe "a server-side change and a stop queued behind it" do
+    defmodule PersistenceOrderTest do
+      @behaviour Yex.Sync.SharedDoc.PersistenceBehaviour
+
+      def bind(test_pid, _doc_name, _doc), do: test_pid
+
+      def update_v1(test_pid, _update, _doc_name, _doc) do
+        send(test_pid, :update_v1)
+        test_pid
+      end
+
+      def unbind(test_pid, _doc_name, _doc) do
+        send(test_pid, :unbind)
+        :ok
+      end
+    end
+
+    # Holds the server in a callback until `release/1`, so the next messages queue up.
+    defp hold(pid) do
+      test = self()
+
+      spawn(fn ->
+        GenServer.call(
+          pid,
+          {Yex.Doc, :run,
+           fn ->
+             send(test, :held)
+             receive do: (:release -> :ok)
+           end}
+        )
+      end)
+
+      assert_receive :held
+    end
+
+    defp release(pid), do: send(pid, :release)
+
+    defp wait_queue(pid, len) do
+      wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, len} end)
+    end
+
+    defp update_doc_async(pid) do
+      spawn(fn ->
+        SharedDoc.update_doc(pid, fn doc -> Array.push(Doc.get_array(doc, "array"), 1) end)
+      end)
+    end
+
+    test "is persisted before the last observer leaving stops the server" do
+      {:ok, pid} =
+        SharedDoc.start(doc_name: random_docname(), persistence: {PersistenceOrderTest, self()})
+
+      client = spawn(fn -> receive do: (:leave -> :ok) end)
+      :ok = GenServer.call(pid, {:observe, client})
+      ref = Process.monitor(pid)
+
+      hold(pid)
+      update_doc_async(pid)
+      wait_queue(pid, 1)
+      send(client, :leave)
+      wait_queue(pid, 2)
+      release(pid)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+      assert_received :update_v1
+      assert_received :unbind
+    end
+
+    test "is persisted before a supervisor shutdown" do
+      {:ok, sup} =
+        Supervisor.start_link(
+          [
+            {SharedDoc,
+             doc_name: random_docname(),
+             persistence: {PersistenceOrderTest, self()},
+             auto_exit: false,
+             trap_exit: true}
+          ],
+          strategy: :one_for_one
+        )
+
+      [{_, pid, _, _}] = Supervisor.which_children(sup)
+      ref = Process.monitor(pid)
+
+      hold(pid)
+      update_doc_async(pid)
+      wait_queue(pid, 1)
+      spawn(fn -> Supervisor.stop(sup) end)
+      wait_queue(pid, 2)
+      release(pid)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :shutdown}
+      assert_received :update_v1
+      assert_received :unbind
+    end
+  end
 end

@@ -1,6 +1,7 @@
 use std::{collections::HashMap, sync::Mutex};
 
 use crate::error::Error;
+use crate::sink::EventSink;
 use crate::subscription::{AwarenessEvent, NifSubscription, SubscriptionKey};
 use crate::term_box::TermBox;
 use crate::utils::{client_id, origin_to_term, term_to_origin_binary};
@@ -35,7 +36,7 @@ impl NifAwareness {
 }
 
 #[derive(NifMap)]
-pub struct NifAwarenessUpdateSummary {
+pub(crate) struct NifAwarenessUpdateSummary {
     /// New clients added as part of the update.
     pub added: Vec<u64>,
     /// Existing clients that have been changed by the update.
@@ -195,6 +196,59 @@ fn awareness_monitor_change(
         sub_key.awareness(awareness.reference.clone(), AwarenessEvent::Change),
         awareness.doc.clone(),
     )
+}
+
+/// `awareness_monitor_update` and `awareness_monitor_change` for the document's worker:
+/// the events go to `sink`, as `{:awareness_update | :awareness_change, summary, origin}`,
+/// instead of the mailbox.
+#[rustler::nif]
+fn awareness_monitor_sink(
+    awareness: NifAwareness,
+    sink: ResourceArc<EventSink>,
+    update: bool,
+    change: bool,
+) -> Vec<NifSubscription> {
+    let summary = |event: &yrs::sync::awareness::Event| NifAwarenessUpdateSummary {
+        added: client_ids_to_u64(event.added()),
+        updated: client_ids_to_u64(event.updated()),
+        removed: client_ids_to_u64(event.removed()),
+    };
+    let mut subs = Vec::new();
+    if update {
+        let (sub_key, state) = SubscriptionKey::new(sink.clone());
+        awareness
+            .lock()
+            .on_update(sub_key.key.clone(), move |_awareness, event, origin| {
+                let Some(sink) = state.get() else {
+                    return;
+                };
+                ENV.with(|env| {
+                    sink.push_awareness_update(summary(event), origin_to_term(env, origin))
+                })
+            });
+        subs.push(NifSubscription::new(
+            sub_key.awareness(awareness.reference.clone(), AwarenessEvent::Update),
+            awareness.doc.clone(),
+        ));
+    }
+    if change {
+        let (sub_key, state) = SubscriptionKey::new(sink);
+        awareness
+            .lock()
+            .on_change(sub_key.key.clone(), move |_awareness, event, origin| {
+                let Some(sink) = state.get() else {
+                    return;
+                };
+                ENV.with(|env| {
+                    sink.push_awareness_change(summary(event), origin_to_term(env, origin))
+                })
+            });
+        subs.push(NifSubscription::new(
+            sub_key.awareness(awareness.reference.clone(), AwarenessEvent::Change),
+            awareness.doc.clone(),
+        ));
+    }
+    subs
 }
 
 #[rustler::nif]

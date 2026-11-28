@@ -17,6 +17,7 @@ use crate::{
     atoms,
     deferred::Deferred,
     error::Error,
+    sink::EventSink,
     snapshot::{encode_state_from_snapshot, write_snapshot},
     subscription::{DocEvent, NifSubscription, SubscriptionKey},
     term_box::TermBox,
@@ -465,8 +466,16 @@ fn doc_begin_transaction(
     Ok(TransactionResource(Mutex::new(Some(txn)), doc.reference.clone()).into())
 }
 
+/// `origin` is the one the transaction began with, and is not used: as an argument it stays
+/// reachable until the commit returns. Its encoded copy in the transaction does not keep
+/// resources it holds alive, and observers decode it on commit, so if the term were
+/// collected meanwhile they would get stale resource terms.
 #[rustler::nif]
-fn commit_transaction(env: Env<'_>, current_transaction: ResourceArc<TransactionResource>) {
+fn commit_transaction(
+    env: Env<'_>,
+    current_transaction: ResourceArc<TransactionResource>,
+    _origin: Term<'_>,
+) {
     ENV.set(&mut env.clone(), || {
         take_then_drop(&current_transaction.0);
         current_transaction.1.deferred.release_undo_managers();
@@ -512,6 +521,36 @@ fn doc_monitor_update_v1(
         NifSubscription::new(sub_key.doc(doc.clone(), DocEvent::UpdateV1), doc.clone()),
     ))
 }
+
+/// `doc_monitor_update_v1` for the document's worker: the updates go to `sink`, as
+/// `{:update_v1, update, origin}`, instead of the mailbox.
+#[rustler::nif]
+fn doc_monitor_update_v1_sink(
+    env: Env<'_>,
+    doc: NifDoc,
+    current_transaction: Option<ResourceArc<TransactionResource>>,
+    sink: ResourceArc<EventSink>,
+) -> NifResult<(Atom, NifSubscription)> {
+    let (sub_key, state) = SubscriptionKey::new(sink);
+
+    let key = sub_key.key.clone();
+
+    doc.mutably(env, current_transaction, move |txn| {
+        txn.observe_update_v1(key, move |txn, event| {
+            let Some(sink) = state.get() else {
+                return;
+            };
+            ENV.with(|env| sink.push_update_v1(&event.update, origin_to_term(env, txn.origin())))
+        });
+        Ok(())
+    })?;
+
+    Ok((
+        atoms::ok(),
+        NifSubscription::new(sub_key.doc(doc.clone(), DocEvent::UpdateV1), doc.clone()),
+    ))
+}
+
 #[rustler::nif]
 fn doc_monitor_update_v2(
     env: Env<'_>,

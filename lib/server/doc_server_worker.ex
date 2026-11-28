@@ -13,6 +13,9 @@ defmodule Yex.DocServer.Worker do
   @sync_step1_raw_call :__yex_sync_step1_raw
   @sync_update_raw_cast :__yex_sync_update_raw
 
+  # Process dictionary key of the worker's event sink, if its module handles events.
+  @sink {__MODULE__, :sink}
+
   @query_awareness_message <<3>>
   def process_message_v1(server, @query_awareness_message, _origin) do
     GenServer.call(server, @query_awareness_call)
@@ -51,6 +54,13 @@ defmodule Yex.DocServer.Worker do
   end
 
   ## Callbacks
+  #
+  # The events a callback causes (document updates, awareness changes) go to the worker's
+  # event sink rather than its mailbox, and their handlers run when the callback returns,
+  # before the worker takes its next message: a client's update is persisted and broadcast
+  # before a DOWN or a shutdown queued behind it is handled, wherever the change came from
+  # (a client message, `update_doc`, another process through `{Yex.Doc, :run, fun}`, the
+  # module's own callbacks). The callback's reply is sent once they have run.
 
   @impl true
   def init(arg) do
@@ -59,11 +69,33 @@ defmodule Yex.DocServer.Worker do
     assigns = Keyword.get(arg, :assigns, %{})
     doc = if option, do: Doc.with_options(option), else: Doc.new()
 
-    if function_exported?(module, :handle_update_v1, 4) do
-      Doc.monitor_update_v1(doc, metadata: __MODULE__)
+    handles_update = function_exported?(module, :handle_update_v1, 4)
+    handles_change = function_exported?(module, :handle_awareness_change, 4)
+    handles_awareness_update = function_exported?(module, :handle_awareness_update, 4)
+
+    if handles_update or handles_change or handles_awareness_update do
+      Process.put(@sink, Yex.Nif.event_sink_new())
     end
 
-    awareness = setup_awareness(doc, module)
+    if handles_update do
+      {:ok, sub} = Yex.Nif.doc_monitor_update_v1_sink(doc, cur_txn(doc), Process.get(@sink))
+      Yex.Subscription.register(sub)
+    end
+
+    awareness =
+      if handles_change or handles_awareness_update do
+        {:ok, awareness} = Awareness.new(doc)
+
+        awareness
+        |> Yex.Nif.awareness_monitor_sink(
+          Process.get(@sink),
+          handles_awareness_update,
+          handles_change
+        )
+        |> Enum.each(&Yex.Subscription.register/1)
+
+        awareness
+      end
 
     module.init(arg, %State{
       assigns: assigns,
@@ -71,36 +103,44 @@ defmodule Yex.DocServer.Worker do
       awareness: awareness,
       module: module
     })
+    |> settle()
   end
 
-  defp setup_awareness(doc, module) do
-    if function_exported?(module, :handle_awareness_change, 4) or
-         function_exported?(module, :handle_awareness_update, 4) do
-      case Awareness.new(doc) do
-        {:ok, awareness} ->
-          monitor_awareness_events(awareness, module)
+  # The worker's own read-only requests change nothing, so they have no events to handle.
+  @impl true
+  def handle_call({@sync_step1_raw_call, _} = request, from, state),
+    do: call(request, from, state)
 
-          awareness
-      end
-    end
-  end
+  def handle_call(@query_awareness_call, from, state),
+    do: call(@query_awareness_call, from, state)
 
-  defp monitor_awareness_events(awareness, module) do
-    if function_exported?(module, :handle_awareness_change, 4) do
-      Awareness.monitor_change(awareness, metadata: __MODULE__)
-    end
-
-    if function_exported?(module, :handle_awareness_update, 4) do
-      Awareness.monitor_update(awareness, metadata: __MODULE__)
-    end
-  end
+  def handle_call(request, from, state), do: request |> call(from, state) |> settle()
 
   @impl true
-  def handle_call(
-        {@sync_step1_raw_call, sv_payload},
-        _from,
-        %{doc: doc, awareness: awareness} = state
-      ) do
+  def handle_cast(request, state), do: request |> cast(state) |> settle()
+
+  @impl true
+  def handle_info(msg, %{module: module} = state),
+    do: msg |> module.handle_info(state) |> settle()
+
+  @impl true
+  def terminate(reason, %{module: module} = state) do
+    # Events of the change that ended the worker, a failed callback's included: the change
+    # stays in the document, so it is still persisted and broadcast.
+    state =
+      case handle_events(state) do
+        {:ok, state} -> state
+        {:stop, _reason, state} -> state
+      end
+
+    if function_exported?(module, :terminate, 2) do
+      module.terminate(reason, state)
+    else
+      :ok
+    end
+  end
+
+  defp call({@sync_step1_raw_call, sv_payload}, _from, %{doc: doc, awareness: awareness} = state) do
     reply =
       case Yex.Nif.encode_sync_step1_response_v1(
              doc,
@@ -116,44 +156,24 @@ defmodule Yex.DocServer.Worker do
     {:reply, reply, state}
   end
 
-  @impl true
-  def handle_call(
-        @query_awareness_call,
-        _from,
-        %{awareness: nil} = state
-      ) do
+  defp call(@query_awareness_call, _from, %{awareness: nil} = state) do
     {:reply, {:ok, []}, state}
   end
 
-  @impl true
-  def handle_call(
-        @query_awareness_call,
-        _from,
-        %{awareness: awareness} = state
-      ) do
+  defp call(@query_awareness_call, _from, %{awareness: awareness} = state) do
     {:reply, Yex.Nif.encode_awareness_reply_v1(awareness), state}
   end
 
-  @impl true
-  def handle_call(
-        {Yex.Doc, :run, fun},
-        _from,
-        state
-      ) do
+  defp call({Yex.Doc, :run, fun}, _from, state) do
     {:reply, fun.(), state}
   end
 
-  @impl true
-  def handle_call(request, from, %{module: module} = state) do
+  defp call(request, from, %{module: module} = state) do
     module.handle_call(request, from, state)
   end
 
-  @impl true
-  def handle_cast(
-        {@sync_update_raw_cast, update_payload, origin},
-        %{doc: doc} = state
-      ) do
-    Yex.Doc.transaction(doc, origin, fn ->
+  defp cast({@sync_update_raw_cast, update_payload, origin}, %{doc: doc} = state) do
+    Doc.transaction(doc, origin, fn ->
       result =
         if byte_size(update_payload) > Yex.Nif.dirty_cutoff(),
           do: Yex.Nif.apply_sync_update_payload_v1_dirty(doc, cur_txn(doc), update_payload),
@@ -169,15 +189,11 @@ defmodule Yex.DocServer.Worker do
       end
     end)
 
-    handle_update_v1_immediately(state)
+    {:noreply, state}
   end
 
-  @impl true
-  def handle_cast(
-        {__MODULE__, :document_update, update, origin},
-        %{doc: doc} = state
-      ) do
-    Yex.Doc.transaction(doc, origin, fn ->
+  defp cast({__MODULE__, :document_update, update, origin}, %{doc: doc} = state) do
+    Doc.transaction(doc, origin, fn ->
       case Yex.apply_update(doc, update) do
         :ok ->
           :ok
@@ -188,108 +204,115 @@ defmodule Yex.DocServer.Worker do
       end
     end)
 
-    # Process update messages immediately
-    handle_update_v1_immediately(state)
-  end
-
-  @impl true
-  def handle_cast(
-        {__MODULE__, :awareness_update, _message, _origin},
-        %{awareness: nil} = state
-      ) do
-    #    Logger.warning("Received an awareness message, but ignored it because it is not enabled in this module. ")
     {:noreply, state}
   end
 
-  @impl true
-  def handle_cast(
-        {__MODULE__, :awareness_update, message, origin},
-        %{awareness: awareness} = state
-      ) do
-    Awareness.apply_update(awareness, message, origin)
-
-    # Process update messages immediately
-    handle_awareness_event_immediately(state)
+  defp cast({__MODULE__, :awareness_update, _message, _origin}, %{awareness: nil} = state) do
+    {:noreply, state}
   end
 
-  @impl true
-  def handle_cast(request, %{module: module} = state) do
+  defp cast({__MODULE__, :awareness_update, message, origin}, %{awareness: awareness} = state) do
+    Awareness.apply_update(awareness, message, origin)
+    {:noreply, state}
+  end
+
+  defp cast(request, %{module: module} = state) do
     module.handle_cast(request, state)
   end
 
-  @impl true
-  def handle_info({:update_v1, update, origin, __MODULE__}, %{module: module, doc: doc} = state) do
+  # Runs the handlers of the events in the sink, then returns the callback's result with the
+  # state they leave. A handler that stops the worker turns the result into a stop, which
+  # keeps a pending reply. The usual results come first, without building closures.
+  defp settle({:noreply, state}) do
+    case handle_events(state) do
+      {:ok, state} -> {:noreply, state}
+      {:stop, reason, state} -> {:stop, reason, state}
+    end
+  end
+
+  defp settle({:reply, reply, state}) do
+    case handle_events(state) do
+      {:ok, state} -> {:reply, reply, state}
+      {:stop, reason, state} -> {:stop, reason, reply, state}
+    end
+  end
+
+  defp settle({:ok, state}), do: settle(state, &{:ok, &1}, fn reason, _ -> {:stop, reason} end)
+
+  defp settle({:ok, state, extra}),
+    do: settle(state, &{:ok, &1, extra}, fn reason, _ -> {:stop, reason} end)
+
+  defp settle({:reply, reply, state, extra}),
+    do: settle(state, &{:reply, reply, &1, extra}, &{:stop, &1, reply, &2})
+
+  defp settle({:noreply, state, extra}),
+    do: settle(state, &{:noreply, &1, extra}, &{:stop, &1, &2})
+
+  # The worker stops with the callback's reason either way.
+  defp settle({:stop, reason, reply, state}),
+    do:
+      settle(state, &{:stop, reason, reply, &1}, fn _, state -> {:stop, reason, reply, state} end)
+
+  defp settle({:stop, reason, state}),
+    do: settle(state, &{:stop, reason, &1}, fn _, state -> {:stop, reason, state} end)
+
+  # :ignore and {:stop, reason} from init: there is no state to handle events with.
+  defp settle(result), do: result
+
+  defp settle(state, continue, stop) do
+    case handle_events(state) do
+      {:ok, state} -> continue.(state)
+      {:stop, reason, state} -> stop.(reason, state)
+    end
+  end
+
+  # Handles the events in the sink in the order they happened, until it is empty: a
+  # handler may change the document again. A handler that stops the worker drops the
+  # events left, those its own changes caused included.
+  defp handle_events(state) do
+    case Process.get(@sink) do
+      nil -> {:ok, state}
+      sink -> handle_events(sink, state)
+    end
+  end
+
+  defp handle_events(sink, state) do
+    case Yex.Nif.event_sink_take(sink) do
+      [] ->
+        {:ok, state}
+
+      events ->
+        case dispatch(events, state) do
+          {:ok, state} ->
+            handle_events(sink, state)
+
+          stop ->
+            Yex.Nif.event_sink_take(sink)
+            stop
+        end
+    end
+  end
+
+  defp dispatch([], state), do: {:ok, state}
+
+  defp dispatch([event | rest], state) do
+    case handle_event(event, state) do
+      {:noreply, state} -> dispatch(rest, state)
+      # Outside the callbacks' contract, but accepted: the extra is ignored.
+      {:noreply, state, _extra} -> dispatch(rest, state)
+      {:stop, reason, state} -> {:stop, reason, state}
+    end
+  end
+
+  defp handle_event({:update_v1, update, origin}, %{module: module, doc: doc} = state) do
     module.handle_update_v1(doc, update, origin, state)
   end
 
-  @impl true
-  def handle_info(
-        {:awareness_change, change, origin, __MODULE__},
-        %{module: module, awareness: awareness} = state
-      ) do
-    module.handle_awareness_change(awareness, change, origin, state)
+  defp handle_event({:awareness_change, change, origin}, %{module: module} = state) do
+    module.handle_awareness_change(state.awareness, change, origin, state)
   end
 
-  @impl true
-  def handle_info(
-        {:awareness_update, change, origin, __MODULE__},
-        %{module: module, awareness: awareness} = state
-      ) do
-    module.handle_awareness_update(awareness, change, origin, state)
-  end
-
-  @impl true
-  def handle_info(msg, %{module: module} = state) do
-    module.handle_info(msg, state)
-  end
-
-  @impl true
-  def terminate(reason, %{module: module} = state) do
-    if function_exported?(module, :terminate, 2) do
-      module.terminate(reason, state)
-    else
-      :ok
-    end
-  end
-
-  defp handle_update_v1_immediately(%{doc: doc, module: module} = state) do
-    receive do
-      {:update_v1, update, origin, __MODULE__} ->
-        case module.handle_update_v1(doc, update, origin, state) do
-          {:noreply, state} ->
-            handle_update_v1_immediately(state)
-
-          result ->
-            result
-        end
-    after
-      0 ->
-        {:noreply, state}
-    end
-  end
-
-  defp handle_awareness_event_immediately(%{awareness: awareness, module: module} = state) do
-    receive do
-      {:awareness_change, change, origin, __MODULE__} ->
-        case module.handle_awareness_change(awareness, change, origin, state) do
-          {:noreply, state} ->
-            handle_awareness_event_immediately(state)
-
-          result ->
-            result
-        end
-
-      {:awareness_update, change, origin, __MODULE__} ->
-        case module.handle_awareness_update(awareness, change, origin, state) do
-          {:noreply, state} ->
-            handle_awareness_event_immediately(state)
-
-          result ->
-            result
-        end
-    after
-      0 ->
-        {:noreply, state}
-    end
+  defp handle_event({:awareness_update, change, origin}, %{module: module} = state) do
+    module.handle_awareness_update(state.awareness, change, origin, state)
   end
 end
