@@ -119,7 +119,11 @@ defmodule Yex.DocServer.Worker do
   @impl true
   def handle_cast(request, state), do: request |> cast(state) |> settle()
 
+  # An event of a change made in another process, through a subdocument reference held by
+  # another document's worker: the sink wakes the worker so that it handles it.
   @impl true
+  def handle_info(:__yex_event_sink_wake, state), do: settle({:noreply, state})
+
   def handle_info(msg, %{module: module} = state),
     do: msg |> module.handle_info(state) |> settle()
 

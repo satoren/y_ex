@@ -20,6 +20,10 @@ use crate::{atoms, awareness::NifAwarenessUpdateSummary};
 /// encoded origin does not keep its resources alive. An atom (`nil` included) or a pid, the
 /// usual origins, is kept as such; any other term is saved in the sink's own environment.
 pub struct EventSink {
+    /// The process that takes the events. An event that happens in another process (a
+    /// change through a subdocument reference held by another document's worker) wakes it
+    /// with `:__yex_event_sink_wake`, since nothing else would make it take the event.
+    owner: LocalPid,
     inner: Mutex<Buffer>,
     /// Whether `inner` holds events, so taking none costs no lock.
     pending: AtomicBool,
@@ -64,8 +68,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl EventSink {
-    fn new() -> Self {
+    fn new(owner: LocalPid) -> Self {
         EventSink {
+            owner,
             inner: Mutex::new(Buffer {
                 env: OwnedEnv::new(),
                 saved: false,
@@ -75,7 +80,7 @@ impl EventSink {
         }
     }
 
-    fn push(&self, origin: Term<'_>, event: impl FnOnce(Origin) -> Event) {
+    fn push(&self, env: Env<'_>, origin: Term<'_>, event: impl FnOnce(Origin) -> Event) {
         let mut buffer = lock(&self.inner);
         let origin = if let Ok(atom) = origin.decode::<Atom>() {
             Origin::Atom(atom)
@@ -86,11 +91,16 @@ impl EventSink {
             Origin::Saved(buffer.env.save(origin))
         };
         buffer.events.push(event(origin));
-        self.pending.store(true, Ordering::Release);
+        let was_pending = self.pending.swap(true, Ordering::AcqRel);
+        drop(buffer);
+        // One wake per batch: the owner takes every event pending when it handles it.
+        if !was_pending && env.pid() != self.owner {
+            let _ = env.send(&self.owner, atoms::event_sink_wake());
+        }
     }
 
-    pub(crate) fn push_update_v1(&self, update: &[u8], origin: Term<'_>) {
-        self.push(origin, |origin| Event::UpdateV1 {
+    pub(crate) fn push_update_v1(&self, env: Env<'_>, update: &[u8], origin: Term<'_>) {
+        self.push(env, origin, |origin| Event::UpdateV1 {
             update: OwnedBinary::from_slice(update),
             origin,
         });
@@ -98,18 +108,26 @@ impl EventSink {
 
     pub(crate) fn push_awareness_update(
         &self,
+        env: Env<'_>,
         summary: NifAwarenessUpdateSummary,
         origin: Term<'_>,
     ) {
-        self.push(origin, |origin| Event::AwarenessUpdate { summary, origin });
+        self.push(env, origin, |origin| Event::AwarenessUpdate {
+            summary,
+            origin,
+        });
     }
 
     pub(crate) fn push_awareness_change(
         &self,
+        env: Env<'_>,
         summary: NifAwarenessUpdateSummary,
         origin: Term<'_>,
     ) {
-        self.push(origin, |origin| Event::AwarenessChange { summary, origin });
+        self.push(env, origin, |origin| Event::AwarenessChange {
+            summary,
+            origin,
+        });
     }
 
     /// Takes the events, in the order they happened, as `{tag, data, origin}` tuples.
@@ -149,8 +167,8 @@ impl EventSink {
 }
 
 #[rustler::nif]
-fn event_sink_new() -> ResourceArc<EventSink> {
-    ResourceArc::new(EventSink::new())
+fn event_sink_new(env: Env<'_>) -> ResourceArc<EventSink> {
+    ResourceArc::new(EventSink::new(env.pid()))
 }
 
 #[rustler::nif]

@@ -223,7 +223,8 @@ fn awareness_monitor_sink(
                     return;
                 };
                 ENV.with(|env| {
-                    sink.push_awareness_update(summary(event), origin_to_term(env, origin))
+                    let origin = origin_to_term(env, origin);
+                    sink.push_awareness_update(*env, summary(event), origin)
                 })
             });
         subs.push(NifSubscription::new(
@@ -240,7 +241,8 @@ fn awareness_monitor_sink(
                     return;
                 };
                 ENV.with(|env| {
-                    sink.push_awareness_change(summary(event), origin_to_term(env, origin))
+                    let origin = origin_to_term(env, origin);
+                    sink.push_awareness_change(*env, summary(event), origin)
                 })
             });
         subs.push(NifSubscription::new(

@@ -540,7 +540,10 @@ fn doc_monitor_update_v1_sink(
             let Some(sink) = state.get() else {
                 return;
             };
-            ENV.with(|env| sink.push_update_v1(&event.update, origin_to_term(env, txn.origin())))
+            ENV.with(|env| {
+                let origin = origin_to_term(env, txn.origin());
+                sink.push_update_v1(*env, &event.update, origin)
+            })
         });
         Ok(())
     })?;
