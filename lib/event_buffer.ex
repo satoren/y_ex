@@ -47,6 +47,18 @@ defmodule Yex.EventBuffer do
 
   `Yex.DocServer` does this for every callback.
 
+  ## Changes made in another process
+
+  A document is usually changed in the process that owns it, which takes the events
+  after the change. A document inserted into another document as a subdocument can also be
+  changed through the reference fetched from that parent, in the parent's process. The
+  buffer then sends the process that created it `{:yex_event_buffer, buffer}`, once until
+  its events are taken, so that it takes them:
+
+      def handle_info({:yex_event_buffer, buffer}, state) do
+        {:noreply, handle_events(Yex.EventBuffer.take(buffer), state)}
+      end
+
   ## Notes
 
     * Nothing takes the events but `take/1`, and the buffer has no limit: take them after

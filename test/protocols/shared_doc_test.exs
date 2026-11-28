@@ -851,6 +851,16 @@ defmodule Yex.Sync.SharedDocTest do
 
     defp release(pid), do: send(pid, :release)
 
+    # The next persistence notification, whatever it is: `assert_received` with a pattern
+    # would find one even after the other.
+    defp next_notification do
+      receive do
+        notification when notification in [:update_v1, :unbind] -> notification
+      after
+        0 -> flunk("no notification")
+      end
+    end
+
     defp wait_queue(pid, len) do
       wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, len} end)
     end
@@ -877,8 +887,8 @@ defmodule Yex.Sync.SharedDocTest do
       release(pid)
 
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
-      assert_received :update_v1
-      assert_received :unbind
+      assert next_notification() == :update_v1
+      assert next_notification() == :unbind
     end
 
     test "is persisted before a supervisor shutdown" do
@@ -905,8 +915,8 @@ defmodule Yex.Sync.SharedDocTest do
       release(pid)
 
       assert_receive {:DOWN, ^ref, :process, ^pid, :shutdown}
-      assert_received :update_v1
-      assert_received :unbind
+      assert next_notification() == :update_v1
+      assert next_notification() == :unbind
     end
   end
 end

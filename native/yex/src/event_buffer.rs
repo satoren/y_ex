@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rustler::env::{OwnedEnv, SavedTerm};
 use rustler::{Atom, Encoder, Env, LocalPid, OwnedBinary, ResourceArc, Term};
 
-use crate::{awareness::NifAwarenessUpdateSummary, term_box::TermBox, wrap::SliceIntoBinary};
+use crate::{
+    atoms, awareness::NifAwarenessUpdateSummary, term_box::TermBox, wrap::SliceIntoBinary,
+};
 
 /// `Yex.EventBuffer`: events kept for whoever takes them, instead of sent to a mailbox.
 /// Elixir holds the resource itself, not a struct around it: decoding a struct costs map
@@ -21,6 +23,10 @@ use crate::{awareness::NifAwarenessUpdateSummary, term_box::TermBox, wrap::Slice
 /// origin does not keep its resources alive. An atom (`nil` included) or a pid, the usual
 /// origins, is kept as such; any other term is saved in the buffer's own environment.
 pub struct EventBuffer {
+    /// The process that created the buffer. An event that happens in another process (a
+    /// change through a subdocument reference held by another document's worker) sends it
+    /// `{:yex_event_buffer, buffer}`, since nothing else would make it take the event.
+    owner: LocalPid,
     inner: Mutex<Buffer>,
     /// Whether `inner` holds events, so taking none costs no lock.
     pending: AtomicBool,
@@ -107,7 +113,7 @@ impl Delivery {
     /// Delivers `{tag, payload, origin, metadata}`.
     pub(crate) fn deliver(&self, env: Env<'_>, tag: Atom, payload: Payload<'_>, origin: Term<'_>) {
         match &self.buffer {
-            Some(buffer) => buffer.push(tag, payload, origin, &self.metadata),
+            Some(buffer) => EventBuffer::push(buffer, env, tag, payload, origin, &self.metadata),
             None => {
                 let data = match payload {
                     Payload::Update(update) => SliceIntoBinary::new(update).encode(env),
@@ -126,8 +132,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl EventBuffer {
-    fn new() -> Self {
+    fn new(owner: LocalPid) -> Self {
         EventBuffer {
+            owner,
             inner: Mutex::new(Buffer {
                 env: OwnedEnv::new(),
                 saved: false,
@@ -137,12 +144,19 @@ impl EventBuffer {
         }
     }
 
-    fn push(&self, tag: Atom, payload: Payload<'_>, origin: Term<'_>, metadata: &Metadata) {
+    fn push(
+        this: &ResourceArc<Self>,
+        env: Env<'_>,
+        tag: Atom,
+        payload: Payload<'_>,
+        origin: Term<'_>,
+        metadata: &Metadata,
+    ) {
         let data = match payload {
             Payload::Update(update) => Data::Update(OwnedBinary::from_slice(update)),
             Payload::Summary(summary) => Data::Summary(summary),
         };
-        let mut buffer = lock(&self.inner);
+        let mut buffer = lock(&this.inner);
         let origin = if let Ok(atom) = origin.decode::<Atom>() {
             Origin::Atom(atom)
         } else if let Ok(pid) = origin.decode::<LocalPid>() {
@@ -157,7 +171,12 @@ impl EventBuffer {
             origin,
             metadata: metadata.clone(),
         });
-        self.pending.store(true, Ordering::Release);
+        let was_pending = this.pending.swap(true, Ordering::AcqRel);
+        drop(buffer);
+        // One message per batch: the owner takes every event pending when it handles it.
+        if !was_pending && env.pid() != this.owner {
+            let _ = env.send(&this.owner, (atoms::yex_event_buffer(), this));
+        }
     }
 
     /// Takes the events, in the order they happened, as `{tag, data, origin, metadata}`.
@@ -193,8 +212,8 @@ impl EventBuffer {
 }
 
 #[rustler::nif]
-fn event_buffer_new() -> ResourceArc<EventBuffer> {
-    ResourceArc::new(EventBuffer::new())
+fn event_buffer_new(env: Env<'_>) -> ResourceArc<EventBuffer> {
+    ResourceArc::new(EventBuffer::new(env.pid()))
 }
 
 #[rustler::nif]

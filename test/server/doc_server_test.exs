@@ -899,6 +899,24 @@ defmodule Yex.DocServerTest do
       assert_received {:update_v1, ^manager}
     end
 
+    test "of a change made in another process through a subdocument are handled" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      server_doc = server_doc(pid)
+
+      # This process's document takes the server's as a subdocument: changes through the
+      # fetched reference run here, not in the server.
+      parent = Doc.new()
+      Yex.Map.set(Doc.get_map(parent, "m"), "sub", server_doc)
+      sub = Yex.Map.fetch!(Doc.get_map(parent, "m"), "sub")
+      assert sub.worker_pid == self()
+
+      Doc.transaction(sub, :foreign, fn -> Array.push(Doc.get_array(sub, "array"), 1) end)
+
+      # The module has no handle_info clause for the wake-up: it would crash the server.
+      assert_receive {:update_v1, :foreign}
+      assert Process.alive?(pid)
+    end
+
     test "keep the resources of their origin alive" do
       {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
       doc = server_doc(pid)

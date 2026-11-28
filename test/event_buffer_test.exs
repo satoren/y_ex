@@ -111,6 +111,37 @@ defmodule Yex.EventBufferTest do
     assert_received {:update_v1, _, "origin", :sent}
   end
 
+  test "tells the creating process of events from changes made in another process" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+
+    # A change in the creating process sends nothing.
+    push(doc, 1)
+    refute_received {:yex_event_buffer, _}
+    assert [_] = EventBuffer.take(buffer)
+
+    # Another process's document takes this one as a subdocument and changes it through
+    # the fetched reference, in that process.
+    test = self()
+
+    spawn_link(fn ->
+      parent = Doc.new()
+      Yex.Map.set(Doc.get_map(parent, "m"), "sub", doc)
+      sub = Yex.Map.fetch!(Doc.get_map(parent, "m"), "sub")
+      push(sub, 2, :first)
+      push(sub, 3, :second)
+      send(test, :changed)
+    end)
+
+    assert_receive :changed
+    # Once until the events are taken.
+    assert_received {:yex_event_buffer, ^buffer}
+    refute_received {:yex_event_buffer, _}
+
+    assert [{:update_v1, _, :first, _}, {:update_v1, _, :second, _}] = EventBuffer.take(buffer)
+  end
+
   test "rejects a buffer that is not one" do
     assert_raise ArgumentError, fn -> Doc.monitor_update(Doc.new(), buffer: :nope) end
   end

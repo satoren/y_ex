@@ -71,5 +71,6 @@ rustler::atoms! {
   meta,
   not_found,
   struct_ = "__struct__",
+  yex_event_buffer,
   type_ = "type",
 }

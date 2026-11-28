@@ -118,7 +118,11 @@ defmodule Yex.DocServer.Worker do
   @impl true
   def handle_cast(request, state), do: request |> cast(state) |> settle()
 
+  # An event of a change made in another process, through a subdocument reference held by
+  # another document's worker: the buffer tells the worker so that it handles it.
   @impl true
+  def handle_info({:yex_event_buffer, _buffer}, state), do: settle({:noreply, state})
+
   def handle_info(msg, %{module: module} = state),
     do: msg |> module.handle_info(state) |> settle()
 
