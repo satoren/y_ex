@@ -1004,8 +1004,8 @@ defmodule Yex.DocServerTest do
         DocServerEventOrderModule.start_link(assigns: %{test_process: self(), init_change: :stop})
 
       assert_receive {:update_v1, :stop}
-      assert_receive {:terminate, :normal}
-      assert_receive {:EXIT, ^pid, :normal}
+      assert_receive {:terminate, :normal}, 1_000
+      assert_receive {:EXIT, ^pid, :normal}, 1_000
     end
 
     test "failing on termination do not keep the module's terminate from running" do
@@ -1013,7 +1013,7 @@ defmodule Yex.DocServerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         catch_exit(GenServer.call(pid, :change_with_failing_handler_then_raise))
-        assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}
+        assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 1_000
       end) =~ "handler failed"
     end
 
@@ -1062,7 +1062,8 @@ defmodule Yex.DocServerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         Doc.transaction(doc, :bad_return, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
-        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}
+        # A crashing process formats its crash report before it exits: give it time.
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
         assert message =~ "bad return from update_v1 handler: :not_a_result"
       end)
     end
