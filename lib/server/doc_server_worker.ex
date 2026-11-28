@@ -183,7 +183,7 @@ defmodule Yex.DocServer.Worker do
           :ok
 
         {:error, reason} ->
-          Logger.log(:warning, inspect(reason))
+          log_update_failure(reason, origin, state)
           :ok
       end
     end)
@@ -198,7 +198,7 @@ defmodule Yex.DocServer.Worker do
           :ok
 
         {:error, reason} ->
-          Logger.log(:warning, inspect(reason))
+          log_update_failure(reason, origin, state)
           :ok
       end
     end)
@@ -217,6 +217,16 @@ defmodule Yex.DocServer.Worker do
 
   defp cast(request, %{module: module} = state) do
     module.handle_cast(request, state)
+  end
+
+  defp log_update_failure(reason, origin, %{module: module, assigns: assigns}) do
+    doc_name = Map.get(assigns, :doc_name)
+
+    Logger.warning(
+      "Failed to apply document update: #{inspect(reason)} " <>
+        "(module: #{inspect(module)}, doc_name: #{inspect(doc_name)}, " <>
+        "origin: #{inspect(origin)})"
+    )
   end
 
   # Runs the handlers of the events in the buffer, then returns the callback's result with the
