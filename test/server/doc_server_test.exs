@@ -696,6 +696,16 @@ defmodule Yex.DocServerTest do
       ref
     end
 
+    # The next message, whatever it is: `assert_receive` with a pattern would skip the
+    # messages before a match, so it could not catch reports in the wrong order.
+    defp next_report do
+      receive do
+        message -> message
+      after
+        1_000 -> flunk("no report")
+      end
+    end
+
     test "are handled right after it, before messages queued behind it" do
       {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
 
@@ -706,11 +716,11 @@ defmodule Yex.DocServerTest do
           {Sync.message_encode!({:awareness, @awareness_update}), "awareness"}
         ])
 
-      assert_receive {:update_v1, "update"}
-      assert_receive {:update_v1, "step2"}
-      assert_receive {:awareness_change, "awareness"}
-      assert_receive {:awareness_update, "awareness"}
-      assert_receive {:ping, ^ref}
+      assert next_report() == {:update_v1, "update"}
+      assert next_report() == {:update_v1, "step2"}
+      assert next_report() == {:awareness_change, "awareness"}
+      assert next_report() == {:awareness_update, "awareness"}
+      assert next_report() == {:ping, ref}
 
       # Each event is handled once: none is left in the mailbox for handle_info.
       refute_receive {:update_v1, _}, 50
@@ -728,8 +738,8 @@ defmodule Yex.DocServerTest do
           end
         )
 
-      for i <- 1..200, do: assert_receive({:update_v1, ^i})
-      assert_receive {:ping, ^ref}
+      for i <- 1..200, do: assert(next_report() == {:update_v1, i})
+      assert next_report() == {:ping, ref}
       refute_receive {:update_v1, _}, 50
     end
 
@@ -739,9 +749,28 @@ defmodule Yex.DocServerTest do
 
       ref = queue_then_ping(pid, [{message, "first"}, {message, "again"}])
 
-      assert_receive {:update_v1, "first"}
-      assert_receive {:ping, ^ref}
+      assert next_report() == {:update_v1, "first"}
+      assert next_report() == {:ping, ref}
       refute_receive {:update_v1, "again"}, 50
+    end
+
+    test "stay in order when a handler returns more than {:noreply, state}" do
+      {:ok, pid} =
+        DocServerEventOrderModule.start_link(
+          assigns: %{test_process: self(), awareness_change_reply: :hibernate}
+        )
+
+      ref =
+        queue_then_ping(pid, [
+          {Sync.message_encode!({:awareness, @awareness_update}), "awareness"},
+          {Sync.message_encode!({:sync, {:sync_update, update_message("a")}}), "update"}
+        ])
+
+      # The awareness update's second event comes before the next message's event.
+      assert next_report() == {:awareness_change, "awareness"}
+      assert next_report() == {:awareness_update, "awareness"}
+      assert next_report() == {:update_v1, "update"}
+      assert next_report() == {:ping, ref}
     end
 
     test "left after a callback returns more than {:noreply, state} are still handled" do
