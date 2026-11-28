@@ -15,6 +15,9 @@ defmodule Yex.DocServer.Worker do
 
   # Process dictionary key of the worker's `Yex.EventBuffer`, if its module handles events.
   @buffer {__MODULE__, :event_buffer}
+  # Process dictionary key of the events a failing handler left undispatched, for
+  # terminate/2 to handle before those still in the buffer.
+  @undispatched {__MODULE__, :undispatched}
   @init_events {__MODULE__, :init_events}
 
   # A timeout or :hibernate an event handler may return with its state.
@@ -283,7 +286,8 @@ defmodule Yex.DocServer.Worker do
 
   # Handles the events in the buffer in the order they happened, until it is empty: a
   # handler may change the document again. A handler that stops the worker drops the
-  # events left, those its own changes caused included.
+  # events left, those its own changes caused included. One that fails leaves them to
+  # terminate/2: the events of the batch after it, then the buffer's.
   defp handle_events(state, extra) do
     case Process.get(@buffer) do
       nil -> {:ok, state, extra}
@@ -291,8 +295,10 @@ defmodule Yex.DocServer.Worker do
     end
   end
 
+  # A batch at a time, not all of them as Yex.EventBuffer.take/1 does: the batches after the
+  # current one stay in the buffer.
   defp handle_events(buffer, state, extra) do
-    case Yex.EventBuffer.take(buffer) do
+    case Yex.Nif.event_buffer_take(buffer) do
       [] ->
         {:ok, state, extra}
 
@@ -311,7 +317,7 @@ defmodule Yex.DocServer.Worker do
   defp dispatch([], state, extra), do: {:ok, state, extra}
 
   defp dispatch([event | rest], state, extra) do
-    case handle_event(event, state) do
+    case handle_event_or_leave(event, rest, state) do
       {:noreply, state} ->
         dispatch(rest, state, extra)
 
@@ -322,8 +328,18 @@ defmodule Yex.DocServer.Worker do
         {:stop, reason, state}
 
       other ->
+        Process.put(@undispatched, rest)
         raise bad_return(event, state, other)
     end
+  end
+
+  # Handles the event; if its handler fails, leaves the events after it to terminate/2.
+  defp handle_event_or_leave(event, rest, state) do
+    handle_event(event, state)
+  catch
+    kind, reason ->
+      Process.put(@undispatched, rest)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp bad_return(event, state, result),
@@ -336,24 +352,25 @@ defmodule Yex.DocServer.Worker do
   defp handle_events_stopping(state) do
     case Process.get(@buffer) do
       nil -> state
-      buffer -> handle_events_stopping(buffer, state)
+      buffer -> dispatch_stopping(buffer, Process.delete(@undispatched) || [], state)
     end
   end
 
   defp handle_events_stopping(buffer, state) do
-    case Yex.EventBuffer.take(buffer) do
-      [] ->
+    case Yex.Nif.event_buffer_take(buffer) do
+      [] -> state
+      events -> dispatch_stopping(buffer, events, state)
+    end
+  end
+
+  defp dispatch_stopping(buffer, events, state) do
+    case dispatch_stopping(events, state) do
+      {:ok, state} ->
+        handle_events_stopping(buffer, state)
+
+      {:stop, state} ->
+        Yex.EventBuffer.take(buffer)
         state
-
-      events ->
-        case dispatch_stopping(events, state) do
-          {:ok, state} ->
-            handle_events_stopping(buffer, state)
-
-          {:stop, state} ->
-            Yex.EventBuffer.take(buffer)
-            state
-        end
     end
   end
 

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -43,7 +44,8 @@ struct Buffer {
     env: OwnedEnv,
     /// Whether `env` holds any, so that taking events clears it only then.
     saved: bool,
-    events: Vec<Event>,
+    /// A queue, so that taking a batch does not move the events after it.
+    events: VecDeque<Event>,
 }
 
 struct Event {
@@ -144,7 +146,7 @@ impl EventBuffer {
             inner: Mutex::new(Buffer {
                 env: OwnedEnv::new(),
                 saved: false,
-                events: Vec::new(),
+                events: VecDeque::new(),
             }),
             pending: AtomicBool::new(false),
             notified: AtomicBool::new(false),
@@ -172,7 +174,7 @@ impl EventBuffer {
             buffer.saved = true;
             Origin::Saved(buffer.env.save(origin))
         };
-        buffer.events.push(Event {
+        buffer.events.push_back(Event {
             tag,
             data,
             origin,

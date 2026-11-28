@@ -1110,6 +1110,37 @@ defmodule Yex.DocServerTest do
       for i <- 1..2_500, do: assert(next_report() == {:update_v1, i})
     end
 
+    for failing <- [:raise, :bad_return] do
+      test "left after a #{failing} in a handler are handled on termination, beyond a batch too" do
+        {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
+        ref = Process.monitor(pid)
+        doc = server_doc(pid)
+
+        # The failing event first, then more events than one of the buffer's takes returns.
+        ExUnit.CaptureLog.capture_log(fn ->
+          GenServer.call(
+            pid,
+            {Yex.Doc, :run,
+             fn ->
+               Doc.transaction(doc, unquote(failing), fn ->
+                 Array.push(Doc.get_array(doc, "array"), 0)
+               end)
+
+               for i <- 1..2_500,
+                   do:
+                     Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
+             end}
+          )
+
+          assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 1_000
+        end)
+
+        assert_received {:update_v1, unquote(failing)}
+        for i <- 1..2_500, do: assert_received({:update_v1, ^i})
+        assert_received {:terminate, {%RuntimeError{}, _}}
+      end
+    end
+
     test "left when a handler stops the server are all dropped, beyond a batch too" do
       Process.flag(:trap_exit, true)
       {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
