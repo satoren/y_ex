@@ -303,9 +303,17 @@ defmodule Yex.DocServer.Worker do
             handle_events(sink, state, extra)
 
           stop ->
-            Yex.Nif.event_sink_take(sink)
+            discard_events(sink)
             stop
         end
+    end
+  end
+
+  # Drops every event left: a take returns at most a batch.
+  defp discard_events(sink) do
+    case Yex.Nif.event_sink_take(sink) do
+      [] -> :ok
+      _events -> discard_events(sink)
     end
   end
 
@@ -352,7 +360,7 @@ defmodule Yex.DocServer.Worker do
             handle_events_stopping(sink, state)
 
           {:stop, state} ->
-            Yex.Nif.event_sink_take(sink)
+            discard_events(sink)
             state
         end
     end

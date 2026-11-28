@@ -1094,6 +1094,29 @@ defmodule Yex.DocServerTest do
       for i <- 1..2_500, do: assert(next_report() == {:update_v1, i})
     end
 
+    test "left when a handler stops the server are all dropped, beyond a batch too" do
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      doc = server_doc(pid)
+
+      # More events after the stopping one than two of the sink's takes return.
+      GenServer.call(
+        pid,
+        {Yex.Doc, :run,
+         fn ->
+           Doc.transaction(doc, :stop, fn -> Array.push(Doc.get_array(doc, "array"), 0) end)
+
+           for i <- 1..3_000,
+               do: Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
+         end}
+      )
+
+      assert_receive {:update_v1, :stop}
+      assert_receive {:EXIT, ^pid, :normal}, 1_000
+      assert_received {:terminate, :normal}
+      refute_received {:update_v1, _}
+    end
+
     test "a handler's timeout that is not one stops the server with a clear error" do
       {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
       ref = Process.monitor(pid)
