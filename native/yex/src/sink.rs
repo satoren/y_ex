@@ -27,6 +27,10 @@ pub struct EventSink {
     inner: Mutex<Buffer>,
     /// Whether `inner` holds events, so taking none costs no lock.
     pending: AtomicBool,
+    /// Whether the owner was woken since it last took the events: one wake-up is enough,
+    /// whoever pushed the events before it. Kept apart from `pending`, which the owner's own
+    /// events set without waking it.
+    notified: AtomicBool,
 }
 
 struct Buffer {
@@ -77,6 +81,7 @@ impl EventSink {
                 events: Vec::new(),
             }),
             pending: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
         }
     }
 
@@ -91,10 +96,11 @@ impl EventSink {
             Origin::Saved(buffer.env.save(origin))
         };
         buffer.events.push(event(origin));
-        let was_pending = self.pending.swap(true, Ordering::AcqRel);
+        self.pending.store(true, Ordering::Release);
+        let wake = env.pid() != self.owner && !self.notified.swap(true, Ordering::AcqRel);
         drop(buffer);
-        // One wake per batch: the owner takes every event pending when it handles it.
-        if !was_pending && env.pid() != self.owner {
+        // One wake-up until the owner takes the events: it takes all of them.
+        if wake {
             let _ = env.send(&self.owner, atoms::event_sink_wake());
         }
     }
@@ -137,6 +143,7 @@ impl EventSink {
         }
         let mut buffer = lock(&self.inner);
         self.pending.store(false, Ordering::Release);
+        self.notified.store(false, Ordering::Release);
         let events = mem::take(&mut buffer.events);
         let load = |origin: Origin| match origin {
             Origin::Atom(atom) => atom.encode(env),
