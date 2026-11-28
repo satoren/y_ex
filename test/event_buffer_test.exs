@@ -1,0 +1,117 @@
+defmodule Yex.EventBufferTest do
+  use ExUnit.Case, async: true
+  alias Yex.{Array, Awareness, Doc, EventBuffer, UndoManager}
+  doctest Yex.EventBuffer
+
+  @awareness_update <<1, 210, 165, 202, 167, 8, 1, 2, 123, 125>>
+
+  defp push(doc, value, origin \\ nil) do
+    Doc.transaction(doc, origin, fn -> Array.push(Doc.get_array(doc, "array"), value) end)
+  end
+
+  test "takes the updates instead of sending them" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update_v1(doc, buffer: buffer)
+    {:ok, _} = Doc.monitor_update_v2(doc, buffer: buffer, metadata: :v2)
+
+    push(doc, 1, "origin")
+
+    assert [{:update_v1, v1, "origin", ^doc}, {:update_v2, v2, "origin", :v2}] =
+             EventBuffer.take(buffer)
+
+    refute_received {:update_v1, _, _, _}
+    refute_received {:update_v2, _, _, _}
+
+    for {update, apply} <- [{v1, &Yex.apply_update/2}, {v2, &Yex.apply_update_v2/2}] do
+      other = Doc.new()
+      :ok = apply.(other, update)
+      assert Array.to_json(Doc.get_array(other, "array")) == [1.0]
+    end
+
+    assert EventBuffer.take(buffer) == []
+  end
+
+  test "keeps the events of several subscriptions in the order they happened" do
+    doc = Doc.with_options(%Doc.Options{client_id: 10})
+    {:ok, awareness} = Awareness.new(doc)
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer, metadata: :doc)
+    Awareness.monitor_change(awareness, buffer: buffer, metadata: :change)
+    Awareness.monitor_update(awareness, buffer: buffer, metadata: :update)
+
+    push(doc, 1, :first)
+    Awareness.apply_update(awareness, @awareness_update, :second)
+    push(doc, 2, :third)
+
+    assert [
+             {:update_v1, _, :first, :doc},
+             {:awareness_change, %{added: [2_230_489_810], updated: [], removed: []}, :second,
+              :change},
+             {:awareness_update, %{added: [2_230_489_810]}, :second, :update},
+             {:update_v1, _, :third, :doc}
+           ] = EventBuffer.take(buffer)
+  end
+
+  test "keeps origins of every kind" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+
+    origins = [nil, :atom, self(), "binary", 42, {:tuple, [1, 2]}, %{"map" => true}]
+    for {origin, i} <- Enum.with_index(origins), do: push(doc, i, origin)
+
+    assert Enum.map(EventBuffer.take(buffer), &elem(&1, 2)) == origins
+  end
+
+  test "an undo carries its undo manager as the origin" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, manager} = UndoManager.new(doc, Doc.get_array(doc, "array"))
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+
+    push(doc, 1)
+    UndoManager.undo(manager)
+
+    assert [{:update_v1, _, nil, _}, {:update_v1, _, ^manager, _}] = EventBuffer.take(buffer)
+  end
+
+  test "keeps the resources of the origin and the metadata alive until taken" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer, metadata: {:meta, Doc.new()})
+
+    # Nothing but the event references the origin's doc once the transaction is over.
+    push(doc, 1, {:conn, Doc.new()})
+    :erlang.garbage_collect()
+
+    assert [{:update_v1, _, {:conn, origin_doc}, {:meta, meta_doc}}] = EventBuffer.take(buffer)
+    assert Doc.root_refs(origin_doc) == []
+    assert Doc.root_refs(meta_doc) == []
+  end
+
+  test "an unsubscribed subscription adds no more events" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, ref} = Doc.monitor_update(doc, buffer: buffer)
+
+    push(doc, 1)
+    :ok = Yex.Subscription.unsubscribe(ref)
+    push(doc, 2)
+
+    assert [{:update_v1, _, nil, _}] = EventBuffer.take(buffer)
+  end
+
+  test "without the option, events are still sent" do
+    doc = Doc.new()
+    {:ok, _} = Doc.monitor_update(doc, metadata: :sent)
+
+    push(doc, 1, "origin")
+
+    assert_received {:update_v1, _, "origin", :sent}
+  end
+
+  test "rejects a buffer that is not one" do
+    assert_raise ArgumentError, fn -> Doc.monitor_update(Doc.new(), buffer: :nope) end
+  end
+end

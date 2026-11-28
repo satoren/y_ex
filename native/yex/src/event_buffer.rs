@@ -1,0 +1,203 @@
+use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rustler::env::{OwnedEnv, SavedTerm};
+use rustler::{Atom, Encoder, Env, LocalPid, OwnedBinary, ResourceArc, Term};
+
+use crate::{awareness::NifAwarenessUpdateSummary, term_box::TermBox, wrap::SliceIntoBinary};
+
+/// `Yex.EventBuffer`: events kept for whoever takes them, instead of sent to a mailbox.
+/// Elixir holds the resource itself, not a struct around it: decoding a struct costs map
+/// lookups, and a worker takes its buffer after every callback.
+///
+/// A process that changes a document and handles the events of its change before its next
+/// message would otherwise have to pick them out of its mailbox, where they land behind
+/// every message already queued.
+///
+/// Updates and awareness summaries are kept as native data. Origins are turned into terms
+/// when the event happens: an undo manager origin can only be resolved during the undo or
+/// redo, and decoding an origin later could give stale resource terms, since the encoded
+/// origin does not keep its resources alive. An atom (`nil` included) or a pid, the usual
+/// origins, is kept as such; any other term is saved in the buffer's own environment.
+pub struct EventBuffer {
+    inner: Mutex<Buffer>,
+    /// Whether `inner` holds events, so taking none costs no lock.
+    pending: AtomicBool,
+}
+
+#[rustler::resource_impl]
+impl rustler::Resource for EventBuffer {}
+
+struct Buffer {
+    /// Holds the saved origins.
+    env: OwnedEnv,
+    /// Whether `env` holds any, so that taking events clears it only then.
+    saved: bool,
+    events: Vec<Event>,
+}
+
+struct Event {
+    tag: Atom,
+    data: Data,
+    origin: Origin,
+    metadata: Metadata,
+}
+
+enum Data {
+    Update(OwnedBinary),
+    Summary(NifAwarenessUpdateSummary),
+}
+
+enum Origin {
+    Atom(Atom),
+    Pid(LocalPid),
+    Saved(SavedTerm),
+}
+
+/// What an event carries, as the observer gets it.
+pub(crate) enum Payload<'a> {
+    Update(&'a [u8]),
+    Summary(NifAwarenessUpdateSummary),
+}
+
+/// A subscription's metadata, the fourth element of its events.
+#[derive(Clone)]
+enum Metadata {
+    Atom(Atom),
+    Term(Arc<TermBox>),
+}
+
+impl Metadata {
+    fn new(term: Term<'_>) -> Self {
+        match term.decode::<Atom>() {
+            Ok(atom) => Metadata::Atom(atom),
+            Err(_) => Metadata::Term(Arc::new(TermBox::new(term))),
+        }
+    }
+
+    fn get<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match self {
+            Metadata::Atom(atom) => atom.encode(env),
+            Metadata::Term(term) => term.get(env),
+        }
+    }
+}
+
+/// Where an observer delivers its events: to `pid` as messages, or to a buffer.
+pub(crate) struct Delivery {
+    pid: LocalPid,
+    metadata: Metadata,
+    buffer: Option<ResourceArc<EventBuffer>>,
+}
+
+impl Delivery {
+    pub(crate) fn new(
+        pid: LocalPid,
+        metadata: Term<'_>,
+        buffer: Option<ResourceArc<EventBuffer>>,
+    ) -> Self {
+        Delivery {
+            pid,
+            metadata: Metadata::new(metadata),
+            buffer,
+        }
+    }
+
+    /// Delivers `{tag, payload, origin, metadata}`.
+    pub(crate) fn deliver(&self, env: Env<'_>, tag: Atom, payload: Payload<'_>, origin: Term<'_>) {
+        match &self.buffer {
+            Some(buffer) => buffer.push(tag, payload, origin, &self.metadata),
+            None => {
+                let data = match payload {
+                    Payload::Update(update) => SliceIntoBinary::new(update).encode(env),
+                    Payload::Summary(summary) => summary.encode(env),
+                };
+                let _ = env.send(&self.pid, (tag, data, origin, self.metadata.get(env)));
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl EventBuffer {
+    fn new() -> Self {
+        EventBuffer {
+            inner: Mutex::new(Buffer {
+                env: OwnedEnv::new(),
+                saved: false,
+                events: Vec::new(),
+            }),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, tag: Atom, payload: Payload<'_>, origin: Term<'_>, metadata: &Metadata) {
+        let data = match payload {
+            Payload::Update(update) => Data::Update(OwnedBinary::from_slice(update)),
+            Payload::Summary(summary) => Data::Summary(summary),
+        };
+        let mut buffer = lock(&self.inner);
+        let origin = if let Ok(atom) = origin.decode::<Atom>() {
+            Origin::Atom(atom)
+        } else if let Ok(pid) = origin.decode::<LocalPid>() {
+            Origin::Pid(pid)
+        } else {
+            buffer.saved = true;
+            Origin::Saved(buffer.env.save(origin))
+        };
+        buffer.events.push(Event {
+            tag,
+            data,
+            origin,
+            metadata: metadata.clone(),
+        });
+        self.pending.store(true, Ordering::Release);
+    }
+
+    /// Takes the events, in the order they happened, as `{tag, data, origin, metadata}`.
+    fn take<'a>(&self, env: Env<'a>) -> Vec<Term<'a>> {
+        if !self.pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut buffer = lock(&self.inner);
+        self.pending.store(false, Ordering::Release);
+        let events = mem::take(&mut buffer.events);
+        let terms = events
+            .into_iter()
+            .map(|event| {
+                let data = match event.data {
+                    Data::Update(update) => update.release(env).encode(env),
+                    Data::Summary(summary) => summary.encode(env),
+                };
+                let origin = match event.origin {
+                    Origin::Atom(atom) => atom.encode(env),
+                    Origin::Pid(pid) => pid.encode(env),
+                    Origin::Saved(origin) => buffer.env.run(|saved| origin.load(saved).in_env(env)),
+                };
+                (event.tag, data, origin, event.metadata.get(env)).encode(env)
+            })
+            .collect();
+        // The saved origins were copied out: free them.
+        if buffer.saved {
+            buffer.saved = false;
+            buffer.env.clear();
+        }
+        terms
+    }
+}
+
+#[rustler::nif]
+fn event_buffer_new() -> ResourceArc<EventBuffer> {
+    ResourceArc::new(EventBuffer::new())
+}
+
+#[rustler::nif]
+fn event_buffer_take<'a>(env: Env<'a>, buffer: ResourceArc<EventBuffer>) -> Vec<Term<'a>> {
+    buffer.take(env)
+}

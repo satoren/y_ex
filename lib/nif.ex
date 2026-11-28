@@ -64,13 +64,10 @@ defmodule Yex.Nif do
 
   def doc_root_refs(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
 
-  def doc_monitor_update_v1(_doc, _cur_txn, _pid, _metadata),
+  def doc_monitor_update_v1(_doc, _cur_txn, _pid, _metadata, _buffer),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  def doc_monitor_update_v1_sink(_doc, _cur_txn, _sink),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_monitor_update_v2(_doc, _cur_txn, _pid, _metadata),
+  def doc_monitor_update_v2(_doc, _cur_txn, _pid, _metadata, _buffer),
     do: :erlang.nif_error(:nif_not_loaded)
 
   def doc_monitor_subdocs(_doc, _cur_txn, _pid, _metadata),
@@ -447,17 +444,14 @@ defmodule Yex.Nif do
   def awareness_set_local_state(_awareness, _map), do: :erlang.nif_error(:nif_not_loaded)
   def awareness_clean_local_state(_awareness), do: :erlang.nif_error(:nif_not_loaded)
 
-  def awareness_monitor_update(_awareness, _pid, _metadata),
+  def awareness_monitor_update(_awareness, _pid, _metadata, _buffer),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  def awareness_monitor_change(_awareness, _pid, _metadata),
+  def awareness_monitor_change(_awareness, _pid, _metadata, _buffer),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  def awareness_monitor_sink(_awareness, _sink, _update, _change),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def event_sink_new(), do: :erlang.nif_error(:nif_not_loaded)
-  def event_sink_take(_sink), do: :erlang.nif_error(:nif_not_loaded)
+  def event_buffer_new(), do: :erlang.nif_error(:nif_not_loaded)
+  def event_buffer_take(_buffer), do: :erlang.nif_error(:nif_not_loaded)
 
   def awareness_encode_update_v1(_awareness, _clients), do: :erlang.nif_error(:nif_not_loaded)
 

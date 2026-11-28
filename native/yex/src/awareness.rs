@@ -1,9 +1,8 @@
 use std::{collections::HashMap, sync::Mutex};
 
 use crate::error::Error;
-use crate::sink::EventSink;
+use crate::event_buffer::{Delivery, EventBuffer, Payload};
 use crate::subscription::{AwarenessEvent, NifSubscription, SubscriptionKey};
-use crate::term_box::TermBox;
 use crate::utils::{client_id, origin_to_term, term_to_origin_binary};
 use crate::{
     atoms,
@@ -122,36 +121,34 @@ fn awareness_clean_local_state(env: Env<'_>, awareness: NifAwareness) -> NifResu
     })
 }
 
+/// Delivers `{:awareness_update, summary, origin, metadata}` to `pid`, or to `buffer` if given.
 #[rustler::nif]
 fn awareness_monitor_update(
     awareness: NifAwareness,
     pid: LocalPid,
     metadata: Term<'_>,
+    buffer: Option<ResourceArc<EventBuffer>>,
 ) -> NifSubscription {
-    let (sub_key, state) = SubscriptionKey::new((pid, TermBox::new(metadata)));
+    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer));
     awareness
         .lock()
         .on_update(sub_key.key.clone(), move |_awareness, event, origin| {
-            let Some(state) = state.get() else {
+            let Some(delivery) = state.get() else {
                 return;
             };
-            let (pid, metadata) = &*state;
             let summary = NifAwarenessUpdateSummary {
                 added: client_ids_to_u64(event.added()),
                 updated: client_ids_to_u64(event.updated()),
                 removed: client_ids_to_u64(event.removed()),
             };
             ENV.with(|env| {
-                let metadata = metadata.get(*env);
-                let _ = env.send(
-                    pid,
-                    (
-                        atoms::awareness_update(),
-                        summary,
-                        origin_to_term(env, origin),
-                        metadata,
-                    ),
-                );
+                let origin = origin_to_term(env, origin);
+                delivery.deliver(
+                    *env,
+                    atoms::awareness_update(),
+                    Payload::Summary(summary),
+                    origin,
+                )
             })
         });
     NifSubscription::new(
@@ -160,95 +157,40 @@ fn awareness_monitor_update(
     )
 }
 
+/// Delivers `{:awareness_change, summary, origin, metadata}` to `pid`, or to `buffer` if given.
 #[rustler::nif]
 fn awareness_monitor_change(
     awareness: NifAwareness,
     pid: LocalPid,
     metadata: Term<'_>,
+    buffer: Option<ResourceArc<EventBuffer>>,
 ) -> NifSubscription {
-    let (sub_key, state) = SubscriptionKey::new((pid, TermBox::new(metadata)));
+    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer));
     awareness
         .lock()
         .on_change(sub_key.key.clone(), move |_awareness, event, origin| {
-            let Some(state) = state.get() else {
+            let Some(delivery) = state.get() else {
                 return;
             };
-            let (pid, metadata) = &*state;
             let summary = NifAwarenessUpdateSummary {
                 added: client_ids_to_u64(event.added()),
                 updated: client_ids_to_u64(event.updated()),
                 removed: client_ids_to_u64(event.removed()),
             };
             ENV.with(|env| {
-                let metadata = metadata.get(*env);
-                let _ = env.send(
-                    pid,
-                    (
-                        atoms::awareness_change(),
-                        summary,
-                        origin_to_term(env, origin),
-                        metadata,
-                    ),
-                );
+                let origin = origin_to_term(env, origin);
+                delivery.deliver(
+                    *env,
+                    atoms::awareness_change(),
+                    Payload::Summary(summary),
+                    origin,
+                )
             })
         });
     NifSubscription::new(
         sub_key.awareness(awareness.reference.clone(), AwarenessEvent::Change),
         awareness.doc.clone(),
     )
-}
-
-/// `awareness_monitor_update` and `awareness_monitor_change` for the document's worker:
-/// the events go to `sink`, as `{:awareness_update | :awareness_change, summary, origin}`,
-/// instead of the mailbox.
-#[rustler::nif]
-fn awareness_monitor_sink(
-    awareness: NifAwareness,
-    sink: ResourceArc<EventSink>,
-    update: bool,
-    change: bool,
-) -> Vec<NifSubscription> {
-    let summary = |event: &yrs::sync::awareness::Event| NifAwarenessUpdateSummary {
-        added: client_ids_to_u64(event.added()),
-        updated: client_ids_to_u64(event.updated()),
-        removed: client_ids_to_u64(event.removed()),
-    };
-    let mut subs = Vec::new();
-    if update {
-        let (sub_key, state) = SubscriptionKey::new(sink.clone());
-        awareness
-            .lock()
-            .on_update(sub_key.key.clone(), move |_awareness, event, origin| {
-                let Some(sink) = state.get() else {
-                    return;
-                };
-                ENV.with(|env| {
-                    sink.push_awareness_update(summary(event), origin_to_term(env, origin))
-                })
-            });
-        subs.push(NifSubscription::new(
-            sub_key.awareness(awareness.reference.clone(), AwarenessEvent::Update),
-            awareness.doc.clone(),
-        ));
-    }
-    if change {
-        let (sub_key, state) = SubscriptionKey::new(sink);
-        awareness
-            .lock()
-            .on_change(sub_key.key.clone(), move |_awareness, event, origin| {
-                let Some(sink) = state.get() else {
-                    return;
-                };
-                ENV.with(|env| {
-                    sink.push_awareness_change(summary(event), origin_to_term(env, origin))
-                })
-            });
-        subs.push(NifSubscription::new(
-            sub_key.awareness(awareness.reference.clone(), AwarenessEvent::Change),
-            awareness.doc.clone(),
-        ));
-    }
-    subs
 }
 
 #[rustler::nif]
