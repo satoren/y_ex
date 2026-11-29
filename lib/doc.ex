@@ -476,6 +476,10 @@ defmodule Yex.Doc do
   by `Yex.UndoManager.undo/1` or `Yex.UndoManager.redo/1`.
 
   Works inside `transaction/3`; that transaction is reported when it commits.
+
+  With the `:buffer` option, a `Yex.EventBuffer`, the updates go to the buffer instead of
+  the calling process. The calling process must be the one that created the
+  buffer, or this raises `ArgumentError`. See `Yex.EventBuffer`.
   """
   @spec monitor_update(t, keyword) :: {:ok, reference()} | {:error, term()}
   def monitor_update(%__MODULE__{} = doc, opt \\ []) do
@@ -486,8 +490,8 @@ defmodule Yex.Doc do
   Monitor document updates encoded with the v1 format.
 
   The calling process receives `{:update_v1, update, origin, metadata}` messages.
-  See `monitor_update/2` for the meaning of `origin`, the `:metadata` option and use
-  inside `transaction/3`.
+  See `monitor_update/2` for the meaning of `origin`, the `:metadata` and `:buffer`
+  options and use inside `transaction/3`.
   """
   @spec monitor_update_v1(t, keyword) :: {:ok, reference()} | {:error, term()}
   def monitor_update_v1(%__MODULE__{} = doc, opt \\ []) do
@@ -499,7 +503,8 @@ defmodule Yex.Doc do
                doc,
                cur_txn(doc),
                notify_pid,
-               Keyword.get(opt, :metadata, doc)
+               Keyword.get(opt, :metadata, doc),
+               Keyword.get(opt, :buffer)
              )
          ) do
       {:ok, sub} ->
@@ -514,8 +519,8 @@ defmodule Yex.Doc do
   Monitor document updates encoded with the v2 format.
 
   The calling process receives `{:update_v2, update, origin, metadata}` messages.
-  See `monitor_update/2` for the meaning of `origin`, the `:metadata` option and use
-  inside `transaction/3`.
+  See `monitor_update/2` for the meaning of `origin`, the `:metadata` and `:buffer`
+  options and use inside `transaction/3`.
   """
   @spec monitor_update_v2(t, keyword) :: {:ok, reference()} | {:error, term()}
   def monitor_update_v2(%__MODULE__{} = doc, opt \\ []) do
@@ -527,7 +532,8 @@ defmodule Yex.Doc do
                doc,
                cur_txn(doc),
                notify_pid,
-               Keyword.get(opt, :metadata, doc)
+               Keyword.get(opt, :metadata, doc),
+               Keyword.get(opt, :buffer)
              )
          ) do
       {:ok, sub} ->

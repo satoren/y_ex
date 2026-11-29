@@ -97,6 +97,10 @@ defmodule Yex.Awareness do
    Monitor to remote and local awareness changes. This event is called even when the awareness state does not change but is only updated to notify other users that this client is still online. Use this event if you want to propagate awareness state to other users.
    You can pass metadata as an option. This value is passed as the fourth element of the message.If omitted, it will be passed as a structure of awareness itself.
 
+  With the `:buffer` option, a `Yex.EventBuffer`, the events go to the buffer instead of
+  the calling process. The calling process must be the one that created the
+  buffer, or this raises `ArgumentError`. See `Yex.EventBuffer`.
+
   ## Examples
       iex> {:ok, awareness} = Yex.Awareness.new(Yex.Doc.with_options(%Yex.Doc.Options{ client_id: 10 }))
       iex> Yex.Awareness.monitor_update(awareness)
@@ -106,7 +110,12 @@ defmodule Yex.Awareness do
   @spec monitor_update(t, keyword()) :: reference()
   def monitor_update(%__MODULE__{} = awareness, opt \\ []) do
     sub =
-      Yex.Nif.awareness_monitor_update(awareness, self(), Keyword.get(opt, :metadata, awareness))
+      Yex.Nif.awareness_monitor_update(
+        awareness,
+        self(),
+        Keyword.get(opt, :metadata, awareness),
+        Keyword.get(opt, :buffer)
+      )
 
     Yex.Subscription.register(sub)
   end
@@ -123,6 +132,10 @@ defmodule Yex.Awareness do
    Listen to remote and local state changes. Get notified when a state is either added, updated, or removed.
    You can pass metadata as an option. This value is passed as the fourth element of the message.If omitted, it will be passed as a structure of awareness itself.
 
+  With the `:buffer` option, a `Yex.EventBuffer`, the events go to the buffer instead of
+  the calling process. The calling process must be the one that created the
+  buffer, or this raises `ArgumentError`. See `Yex.EventBuffer`.
+
   ## Examples
       iex> {:ok, awareness} = Yex.Awareness.new(Yex.Doc.with_options(%Yex.Doc.Options{ client_id: 10 }))
       iex> Yex.Awareness.monitor_change(awareness, metadata: %{ "key" => "value" })
@@ -132,7 +145,12 @@ defmodule Yex.Awareness do
   @spec monitor_change(t, keyword()) :: reference()
   def monitor_change(%__MODULE__{} = awareness, opt \\ []) do
     sub =
-      Yex.Nif.awareness_monitor_change(awareness, self(), Keyword.get(opt, :metadata, awareness))
+      Yex.Nif.awareness_monitor_change(
+        awareness,
+        self(),
+        Keyword.get(opt, :metadata, awareness),
+        Keyword.get(opt, :buffer)
+      )
 
     Yex.Subscription.register(sub)
   end

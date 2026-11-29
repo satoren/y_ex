@@ -302,6 +302,22 @@ defmodule DocServerEventOrderModule do
     raise "boom"
   end
 
+  # The module's own buffer, besides the worker's.
+  @impl true
+  def handle_info({:yex_event_buffer, buffer}, state) do
+    for event <- Yex.EventBuffer.take(buffer),
+        do: send(state.assigns.test_process, {:own_buffer, event})
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_call({:own_buffer, doc}, _from, state) do
+    buffer = Yex.EventBuffer.new()
+    {:ok, _} = Yex.Doc.monitor_update_v1(doc, buffer: buffer, metadata: :own_buffer)
+    {:reply, buffer, state}
+  end
+
   @impl true
   def handle_call({:monitor_own, doc}, _from, state) do
     {:reply, Yex.Doc.monitor_update_v1(doc, metadata: :own_monitor), state}
@@ -1094,6 +1110,37 @@ defmodule Yex.DocServerTest do
       for i <- 1..2_500, do: assert(next_report() == {:update_v1, i})
     end
 
+    for failing <- [:raise, :bad_return] do
+      test "left after a #{failing} in a handler are handled on termination, beyond a batch too" do
+        {:ok, pid} = DocServerEventOrderModule.start(assigns: %{test_process: self()})
+        ref = Process.monitor(pid)
+        doc = server_doc(pid)
+
+        # The failing event first, then more events than one of the buffer's takes returns.
+        ExUnit.CaptureLog.capture_log(fn ->
+          GenServer.call(
+            pid,
+            {Yex.Doc, :run,
+             fn ->
+               Doc.transaction(doc, unquote(failing), fn ->
+                 Array.push(Doc.get_array(doc, "array"), 0)
+               end)
+
+               for i <- 1..2_500,
+                   do:
+                     Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
+             end}
+          )
+
+          assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 1_000
+        end)
+
+        assert_received {:update_v1, unquote(failing)}
+        for i <- 1..2_500, do: assert_received({:update_v1, ^i})
+        assert_received {:terminate, {%RuntimeError{}, _}}
+      end
+    end
+
     test "left when a handler stops the server are all dropped, beyond a batch too" do
       Process.flag(:trap_exit, true)
       {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
@@ -1164,6 +1211,22 @@ defmodule Yex.DocServerTest do
         tries == 0 -> flunk("condition never held")
         true -> Process.sleep(10) && assert_eventually(fun, tries - 1)
       end
+    end
+
+    test "of a module's own buffer reach the module's handle_info" do
+      {:ok, pid} = DocServerEventOrderModule.start_link(assigns: %{test_process: self()})
+      server_doc = server_doc(pid)
+      buffer = GenServer.call(pid, {:own_buffer, server_doc})
+
+      parent = Doc.new()
+      Yex.Map.set(Doc.get_map(parent, "m"), "sub", server_doc)
+      sub = Yex.Map.fetch!(Doc.get_map(parent, "m"), "sub")
+      Doc.transaction(sub, :foreign, fn -> Array.push(Doc.get_array(sub, "array"), 1) end)
+
+      # The worker handles its own buffer's events, and leaves the module's buffer to it.
+      assert_receive {:update_v1, :foreign}
+      assert_receive {:own_buffer, {:update_v1, _, :foreign, :own_buffer}}
+      assert Yex.EventBuffer.size(buffer) == 0
     end
 
     test "keep the resources of their origin alive" do

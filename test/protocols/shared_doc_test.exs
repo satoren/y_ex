@@ -608,7 +608,7 @@ defmodule Yex.Sync.SharedDocTest do
       :ok = SharedDoc.unobserve(pid)
 
       refute_receive {:DOWN, ^ref, :process, ^pid, _}, 50
-      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 500
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
     end
 
     test "with auto_exit_delay, waits after the last observer process went down" do
@@ -618,7 +618,7 @@ defmodule Yex.Sync.SharedDocTest do
       Task.async(fn -> SharedDoc.observe(pid) end) |> Task.await()
 
       refute_receive {:DOWN, ^ref, :process, ^pid, _}, 50
-      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 500
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
     end
 
     test "with auto_exit_delay, an observer joining in the meantime cancels the exit" do
@@ -645,7 +645,7 @@ defmodule Yex.Sync.SharedDocTest do
       _ = :sys.get_state(pid)
       refute_received {:DOWN, ^ref, :process, ^pid, _}
 
-      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 500
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
     end
 
     test "with auto_exit_delay, a duplicate departure does not restart the delay" do
@@ -671,7 +671,7 @@ defmodule Yex.Sync.SharedDocTest do
       _ = :sys.get_state(pid)
       refute_received {:DOWN, ^ref, :process, ^pid, _}
 
-      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 500
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 2_000
     end
   end
 

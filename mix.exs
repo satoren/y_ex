@@ -38,7 +38,8 @@ defmodule Yex.MixProject do
           Yex.Doc.Options,
           Yex.Snapshot,
           Yex.StickyIndex,
-          Yex.Subscription
+          Yex.Subscription,
+          Yex.EventBuffer
         ],
         "Shared types": [
           Yex.SharedType,

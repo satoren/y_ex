@@ -71,6 +71,6 @@ rustler::atoms! {
   meta,
   not_found,
   struct_ = "__struct__",
-  event_sink_wake = "__yex_event_sink_wake",
+  yex_event_buffer,
   type_ = "type",
 }

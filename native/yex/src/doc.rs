@@ -17,7 +17,7 @@ use crate::{
     atoms,
     deferred::Deferred,
     error::Error,
-    sink::EventSink,
+    event_buffer::{Delivery, EventBuffer, Payload},
     snapshot::{encode_state_from_snapshot, write_snapshot},
     subscription::{DocEvent, NifSubscription, SubscriptionKey},
     term_box::TermBox,
@@ -482,6 +482,7 @@ fn commit_transaction(
     })
 }
 
+/// Delivers `{:update_v1, update, origin, metadata}` to `pid`, or to `buffer` if given.
 #[rustler::nif]
 fn doc_monitor_update_v1(
     env: Env<'_>,
@@ -489,60 +490,25 @@ fn doc_monitor_update_v1(
     current_transaction: Option<ResourceArc<TransactionResource>>,
     pid: LocalPid,
     metadata: Term<'_>,
+    buffer: Option<ResourceArc<EventBuffer>>,
 ) -> NifResult<(Atom, NifSubscription)> {
-    let (sub_key, state) = SubscriptionKey::new((pid, TermBox::new(metadata)));
+    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer)?);
 
     let key = sub_key.key.clone();
 
     doc.mutably(env, current_transaction, move |txn| {
         txn.observe_update_v1(key, move |txn, event| {
-            let Some(state) = state.get() else {
-                return;
-            };
-            let (pid, metadata) = &*state;
-            ENV.with(|env| {
-                let metadata = metadata.get(*env);
-                let _ = env.send(
-                    pid,
-                    (
-                        atoms::update_v1(),
-                        SliceIntoBinary::new(event.update.as_slice()),
-                        origin_to_term(env, txn.origin()),
-                        metadata,
-                    ),
-                );
-            })
-        });
-        Ok(())
-    })?;
-
-    Ok((
-        atoms::ok(),
-        NifSubscription::new(sub_key.doc(doc.clone(), DocEvent::UpdateV1), doc.clone()),
-    ))
-}
-
-/// `doc_monitor_update_v1` for the document's worker: the updates go to `sink`, as
-/// `{:update_v1, update, origin}`, instead of the mailbox.
-#[rustler::nif]
-fn doc_monitor_update_v1_sink(
-    env: Env<'_>,
-    doc: NifDoc,
-    current_transaction: Option<ResourceArc<TransactionResource>>,
-    sink: ResourceArc<EventSink>,
-) -> NifResult<(Atom, NifSubscription)> {
-    let (sub_key, state) = SubscriptionKey::new(sink);
-
-    let key = sub_key.key.clone();
-
-    doc.mutably(env, current_transaction, move |txn| {
-        txn.observe_update_v1(key, move |txn, event| {
-            let Some(sink) = state.get() else {
+            let Some(delivery) = state.get() else {
                 return;
             };
             ENV.with(|env| {
                 let origin = origin_to_term(env, txn.origin());
-                sink.push_update_v1(*env, &event.update, origin)
+                delivery.deliver(
+                    *env,
+                    atoms::update_v1(),
+                    Payload::Update(&event.update),
+                    origin,
+                )
             })
         });
         Ok(())
@@ -554,6 +520,7 @@ fn doc_monitor_update_v1_sink(
     ))
 }
 
+/// Delivers `{:update_v2, update, origin, metadata}` to `pid`, or to `buffer` if given.
 #[rustler::nif]
 fn doc_monitor_update_v2(
     env: Env<'_>,
@@ -561,28 +528,25 @@ fn doc_monitor_update_v2(
     current_transaction: Option<ResourceArc<TransactionResource>>,
     pid: LocalPid,
     metadata: Term<'_>,
+    buffer: Option<ResourceArc<EventBuffer>>,
 ) -> NifResult<(Atom, NifSubscription)> {
-    let (sub_key, state) = SubscriptionKey::new((pid, TermBox::new(metadata)));
+    let (sub_key, state) = SubscriptionKey::new(Delivery::new(pid, metadata, buffer)?);
 
     let key = sub_key.key.clone();
 
     doc.mutably(env, current_transaction, move |txn| {
         txn.observe_update_v2(key, move |txn, event| {
-            let Some(state) = state.get() else {
+            let Some(delivery) = state.get() else {
                 return;
             };
-            let (pid, metadata) = &*state;
             ENV.with(|env| {
-                let metadata = metadata.get(*env);
-                let _ = env.send(
-                    pid,
-                    (
-                        atoms::update_v2(),
-                        SliceIntoBinary::new(event.update.as_slice()),
-                        origin_to_term(env, txn.origin()),
-                        metadata,
-                    ),
-                );
+                let origin = origin_to_term(env, txn.origin());
+                delivery.deliver(
+                    *env,
+                    atoms::update_v2(),
+                    Payload::Update(&event.update),
+                    origin,
+                )
             })
         });
         Ok(())
