@@ -453,6 +453,7 @@ defmodule Yex.Nif do
   def event_buffer_new(), do: :erlang.nif_error(:nif_not_loaded)
   def event_buffer_take(_buffer), do: :erlang.nif_error(:nif_not_loaded)
   def event_buffer_size(_buffer), do: :erlang.nif_error(:nif_not_loaded)
+  def event_buffer_clear(_buffer), do: :erlang.nif_error(:nif_not_loaded)
 
   def awareness_encode_update_v1(_awareness, _clients), do: :erlang.nif_error(:nif_not_loaded)
 

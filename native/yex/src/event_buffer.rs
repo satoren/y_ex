@@ -210,6 +210,24 @@ impl EventBuffer {
         lock(&self.inner).events.len()
     }
 
+    /// Drops the events without turning them into terms, and returns how many there were.
+    fn clear(&self) -> usize {
+        if !self.pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut buffer = lock(&self.inner);
+        let events = std::mem::take(&mut buffer.events);
+        self.pending.store(false, Ordering::Release);
+        self.notified.store(false, Ordering::Release);
+        if buffer.saved {
+            buffer.saved = false;
+            buffer.env.clear();
+        }
+        drop(buffer);
+        // The updates are freed outside the lock.
+        events.len()
+    }
+
     /// Takes the events, in the order they happened, as `{tag, data, origin, metadata}`.
     fn take<'a>(&self, env: Env<'a>) -> Vec<Term<'a>> {
         if !self.pending.load(Ordering::Acquire) {
@@ -266,6 +284,17 @@ fn event_buffer_take<'a>(
         ));
     }
     Ok(buffer.take(env))
+}
+
+/// Raises `ArgumentError` outside the process that created the buffer.
+#[rustler::nif]
+fn event_buffer_clear(env: Env<'_>, buffer: ResourceArc<EventBuffer>) -> NifResult<usize> {
+    if env.pid() != buffer.owner {
+        return Err(ArgumentError::raise(
+            "a Yex.EventBuffer can only be cleared by the process that created it",
+        ));
+    }
+    Ok(buffer.clear())
 }
 
 #[rustler::nif]

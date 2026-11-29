@@ -188,6 +188,80 @@ defmodule Yex.EventBufferTest do
     assert EventBuffer.size(buffer) == 0
   end
 
+  test "clear drops the events, saved origins included, and keeps the subscriptions" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+    assert EventBuffer.clear(buffer) == 0
+
+    for i <- 1..2_500, do: push(doc, i, {:origin, i})
+    assert EventBuffer.clear(buffer) == 2_500
+    assert EventBuffer.size(buffer) == 0
+    assert EventBuffer.take(buffer) == []
+
+    push(doc, 1, :after)
+    assert [{:update_v1, _, :after, _}] = EventBuffer.take(buffer)
+  end
+
+  test "after clear, a change in another process tells the creating process again" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+    test = self()
+
+    # Another process's document takes this one as a subdocument once, then changes it
+    # through the fetched reference, in that process, whenever it is asked to.
+    other =
+      spawn_link(fn ->
+        parent = Doc.new()
+        Yex.Map.set(Doc.get_map(parent, "m"), "sub", doc)
+        sub = Yex.Map.fetch!(Doc.get_map(parent, "m"), "sub")
+
+        Stream.repeatedly(fn ->
+          receive do
+            {:push, origin} -> push(sub, 1, origin)
+          end
+
+          send(test, :changed)
+        end)
+        |> Stream.run()
+      end)
+
+    change_in_another_process = fn origin ->
+      send(other, {:push, origin})
+      assert_receive :changed
+    end
+
+    change_in_another_process.(:first)
+    assert_received {:yex_event_buffer, ^buffer}
+    assert EventBuffer.clear(buffer) == 1
+
+    change_in_another_process.(:second)
+    assert_received {:yex_event_buffer, ^buffer}
+    assert [{:update_v1, _, :second, _}] = EventBuffer.take(buffer)
+  end
+
+  test "only the creating process can clear the buffer" do
+    doc = Doc.new()
+    buffer = EventBuffer.new()
+    {:ok, _} = Doc.monitor_update(doc, buffer: buffer)
+    push(doc, 1, :kept)
+
+    assert {:raised, %ArgumentError{message: message}} =
+             Task.await(
+               Task.async(fn ->
+                 try do
+                   EventBuffer.clear(buffer)
+                 rescue
+                   e -> {:raised, e}
+                 end
+               end)
+             )
+
+    assert message =~ "process that created it"
+    assert [{:update_v1, _, :kept, _}] = EventBuffer.take(buffer)
+  end
+
   test "only the creating process can take the events" do
     doc = Doc.new()
     buffer = EventBuffer.new()

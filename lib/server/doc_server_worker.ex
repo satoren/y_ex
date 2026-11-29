@@ -308,7 +308,7 @@ defmodule Yex.DocServer.Worker do
             handle_events(buffer, state, extra)
 
           stop ->
-            Yex.EventBuffer.take(buffer)
+            Yex.EventBuffer.clear(buffer)
             stop
         end
     end
@@ -369,7 +369,7 @@ defmodule Yex.DocServer.Worker do
         handle_events_stopping(buffer, state)
 
       {:stop, state} ->
-        Yex.EventBuffer.take(buffer)
+        Yex.EventBuffer.clear(buffer)
         state
     end
   end
