@@ -70,7 +70,8 @@ defmodule Yex.EventBuffer do
   ## Notes
 
     * Nothing takes the events but `take/1`, and the buffer has no limit: take them after
-      every change, or stop the subscriptions with `Yex.Subscription.unsubscribe/1`.
+      every change, drop them with `clear/1`, or stop the subscriptions with
+      `Yex.Subscription.unsubscribe/1`.
       Unlike a backlog of messages, a backlog of events shows in neither
       `Process.info(pid, :message_queue_len)` nor the process's memory: check it with
       `size/1`, which any process can call.
@@ -123,6 +124,28 @@ defmodule Yex.EventBuffer do
       events -> take_rest(buffer, [events | batches])
     end
   end
+
+  @doc """
+  Drops the events in the buffer without taking them, and returns how many it dropped.
+
+  Cheaper than discarding what `take/1` returns: the events are never turned into terms.
+  The subscriptions stay, so later events still fill the buffer.
+
+  Raises `ArgumentError` unless called by the process that created the buffer.
+
+  ## Examples
+
+      iex> doc = Yex.Doc.new()
+      iex> buffer = Yex.EventBuffer.new()
+      iex> {:ok, _ref} = Yex.Doc.monitor_update(doc, buffer: buffer)
+      iex> Yex.Array.push(Yex.Doc.get_array(doc, "array"), 1)
+      iex> Yex.EventBuffer.clear(buffer)
+      1
+      iex> Yex.EventBuffer.take(buffer)
+      []
+  """
+  @spec clear(t) :: non_neg_integer()
+  def clear(buffer) when is_reference(buffer), do: Yex.Nif.event_buffer_clear(buffer)
 
   @doc """
   Returns the number of events in the buffer, without taking them.
