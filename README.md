@@ -120,17 +120,17 @@ See also `Yex.SharedType.observe_deep/2` for nested types.
 
 ### Running a document on the server
 
-* `Yex.Sync.SharedDoc` – a ready-made process that owns one document and speaks the
-  [y-protocols](https://github.com/yjs/y-protocols) sync and awareness messages.
-  Use it when Yjs clients connect over a socket: each connection calls
-  `Yex.Sync.SharedDoc.start_sync/2` and `Yex.Sync.SharedDoc.send_yjs_message/2`, and
-  receives `{:yjs, message, shared_doc}` to send back. It supports persistence
-  (`Yex.Sync.SharedDoc.PersistenceBehaviour`) and stops automatically when no client is left.
-* `Yex.DocServer` – the behaviour `SharedDoc` is built on. `use Yex.DocServer` when you need
-  your own process around a document, with custom handling of updates and awareness.
+To serve Yjs clients, run each document in its own process with `Yex.DocServer`.
+`use Yex.DocServer` in a module, pass the [y-protocols](https://github.com/yjs/y-protocols)
+sync and awareness messages your clients send to `process_message_v1/3` (it returns any
+the replies for that client), and implement `handle_update_v1/4` and
+`handle_awareness_update/4` to broadcast changes to the other clients or persist them.
+
+`Yex.Sync.SharedDoc`, a ready-made server built on `Yex.DocServer`, is soft-deprecated:
+it keeps working for existing code, but new code should use `Yex.DocServer`.
 
 The [y-phoenix-channel](https://github.com/satoren/y-phoenix-channel) demo shows
-`Yex.Sync.SharedDoc` behind a Phoenix Channel with Yjs editors in the browser.
+a document server behind a Phoenix Channel with Yjs editors in the browser.
 
 
 ## Feature parity
