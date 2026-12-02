@@ -1,20 +1,33 @@
-# NIF for Elixir.yex
+# yex NIF
 
-## To build the NIF module:
+The Rust NIF behind [y_ex](https://github.com/satoren/y_ex). It wraps
+[yrs](https://github.com/y-crdt/y-crdt) with [Rustler](https://github.com/rusterlium/rustler)
+and is loaded by `Yex.Nif` (`lib/nif.ex`).
 
-- Your NIF will now build along with your project.
+## Precompiled and local builds
 
-## To load the NIF:
+Releases ship precompiled NIFs through
+[rustler_precompiled](https://github.com/philss/rustler_precompiled), so users of the
+Hex package do not need Rust. To build the NIF from source instead, add `:rustler` to
+your dependencies and set:
 
 ```elixir
-defmodule yex do
-  use Rustler, otp_app: :y_ex, crate: "yex"
-
-  # When your NIF is loaded, it will override this function.
-  def add(_a, _b), do: :erlang.nif_error(:nif_not_loaded)
-end
+config :rustler_precompiled, :force_build, y_ex: true
 ```
 
-## Examples
+or set the environment variable `RUSTLER_PRECOMPILATION_YEX_BUILD=true`. This repository
+itself always builds from source (see `config/config.exs`). The Rust version used by CI
+and releases is pinned in `.tool-versions`.
 
-[This](https://github.com/rusterlium/NifIo) is a complete example of a NIF written in Rust.
+## Version
+
+The crate version in `Cargo.toml` is not used for releases: the precompiled NIFs are
+published under the version in `mix.exs`.
+
+## Tests
+
+```sh
+cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
+```
