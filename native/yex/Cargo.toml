@@ -1,5 +1,6 @@
 [package]
 name = "yex"
+# Not the release version: the precompiled NIFs are published under @version in mix.exs.
 version = "0.7.2"
 authors = []
 edition = "2021"
