@@ -29,7 +29,11 @@ jobs:
       # Let every combination finish, so one failing OTP or OS does not hide the others.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2022, macos-latest]
+        # Every OTP and Elixir pair runs on Ubuntu. Windows and macOS only run the newest
+        # pair and the oldest supported one (see include): what differs by OS is mostly
+        # building and linking the NIF, which those two ends already cover, and running
+        # all 14 pairs there would triple the matrix.
+        os: [ubuntu-latest]
         pair:
           - { otp: "29", elixir: "1.20", latest: true }
           - { otp: "28", elixir: "1.20" }
@@ -50,9 +54,16 @@ jobs:
         exclude:
           - { os: ubuntu-latest, pair: { otp: "25", elixir: "1.17" } }
           - { os: ubuntu-latest, pair: { otp: "25", elixir: "1.16" } }
+        # Each entry sets an os that no combination above has, so it adds a job of its
+        # own. Keep the Windows and macOS pairs in step with the newest (latest: true)
+        # and the oldest pair of the list above.
         include:
           - { os: ubuntu-24.04, pair: { otp: "25", elixir: "1.17" } }
           - { os: ubuntu-24.04, pair: { otp: "25", elixir: "1.16" } }
+          - { os: windows-2022, pair: { otp: "29", elixir: "1.20", latest: true } }
+          - { os: windows-2022, pair: { otp: "25", elixir: "1.16" } }
+          - { os: macos-latest, pair: { otp: "29", elixir: "1.20", latest: true } }
+          - { os: macos-latest, pair: { otp: "25", elixir: "1.16" } }
 
     env:
       MIX_ENV: test
