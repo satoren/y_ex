@@ -123,7 +123,7 @@ See also `Yex.SharedType.observe_deep/2` for nested types.
 To serve Yjs clients, run each document in its own process with `Yex.DocServer`.
 `use Yex.DocServer` in a module, pass the [y-protocols](https://github.com/yjs/y-protocols)
 sync and awareness messages your clients send to `process_message_v1/3` (it returns any
-the replies for that client), and implement `handle_update_v1/4` and
+replies for that client), and implement `handle_update_v1/4` and
 `handle_awareness_update/4` to broadcast changes to the other clients or persist them.
 
 `Yex.Sync.SharedDoc`, a ready-made server built on `Yex.DocServer`, is soft-deprecated:
