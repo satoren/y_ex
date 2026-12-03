@@ -1,7 +1,7 @@
 defmodule Yex.MixProject do
   use Mix.Project
 
-  @version "0.13.0"
+  @version "0.14.0"
   @repo "https://github.com/satoren/y_ex"
 
   @description """

@@ -17,7 +17,7 @@ A demo using the phoenix framework can be found [here](https://github.com/satore
 ```elixir
 def deps do
   [
-    {:y_ex, "~> 0.13.0"}
+    {:y_ex, "~> 0.14.0"}
   ]
 end
 ```
@@ -26,7 +26,7 @@ end
 ## Feature parity
 
 
-|                                         |                  yjs <br/>(13.6)                  |               yrs<br/>(0.28)               |                y_ex<br/>(0.13)               | 
+|                                         |                  yjs <br/>(13.6)                  |               yrs<br/>(0.28)               |                y_ex<br/>(0.14)               | 
 |-----------------------------------------|:-------------------------------------------------:|:------------------------------------------:|:------------------------------------------:|
 | YText: insert/delete                    |                     &#x2705;                      |                  &#x2705;                  |                  &#x2705;                  |
 | YText: formatting attributes and deltas |                     &#x2705;                      |                  &#x2705;                  |                  &#x2705;                  |
