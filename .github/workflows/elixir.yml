@@ -128,6 +128,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Set up Elixir
+        id: beam
         uses: erlef/setup-beam@v1
         with:
           version-file: '.tool-versions'
@@ -155,6 +156,29 @@ jobs:
         run: mix format --check-formatted
       - name: Run credo
         run: mix credo
+      # The PLTs live in priv/plts (dialyzer: in mix.exs). They depend on the OTP and
+      # Elixir versions, which setup-beam read from .tool-versions, and on the deps in
+      # mix.lock. A restore-keys match is an older PLT that dialyxir updates in place.
+      # Restore and save are separate steps so that only main saves the cache, as with
+      # the Rust cache: pull requests reuse main's entry instead of each storing a copy
+      # that evicts the others. Saving before "Run dialyzer" keeps the PLT even when
+      # dialyzer reports warnings.
+      - name: Restore PLT cache
+        id: plt-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: priv/plts
+          key: ${{ runner.os }}-plt-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('**/mix.lock') }}
+          restore-keys: ${{ runner.os }}-plt-otp-${{ steps.beam.outputs.otp-version }}-elixir-${{ steps.beam.outputs.elixir-version }}-
+      - name: Create PLTs
+        if: steps.plt-cache.outputs.cache-hit != 'true'
+        run: mix dialyzer --plt
+      - name: Save PLT cache
+        if: steps.plt-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: priv/plts
+          key: ${{ steps.plt-cache.outputs.cache-primary-key }}
       - name: Run dialyzer
         run: mix dialyzer
       - name: gen docs
