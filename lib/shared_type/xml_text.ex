@@ -110,6 +110,7 @@ defmodule Yex.XmlText do
   @doc """
   Returns the text content as a delta format, including any formatting attributes.
   """
+  @spec to_delta(t) :: delta()
   def to_delta(%__MODULE__{doc: doc} = xml_text) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.xml_text_to_delta(xml_text, cur_txn(xml_text))

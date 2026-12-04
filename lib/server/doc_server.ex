@@ -183,14 +183,20 @@ defmodule Yex.DocServer do
         Supervisor.child_spec(default, unquote(Macro.escape(opts)))
       end
 
+      @spec start_link(Yex.DocServer.options(), GenServer.options()) ::
+              {:ok, pid()} | {:error, term()}
       def start_link(arg, opt \\ []) do
         GenServer.start_link(Yex.DocServer.Worker, [{:module, __MODULE__} | arg], opt)
       end
 
+      @spec start(Yex.DocServer.options(), GenServer.options()) ::
+              {:ok, pid()} | {:error, term()}
       def start(arg, opt \\ []) do
         GenServer.start(Yex.DocServer.Worker, [{:module, __MODULE__} | arg], opt)
       end
 
+      @spec process_message_v1(GenServer.server(), binary(), term()) ::
+              :ok | {:ok, [binary()]} | {:error, term()}
       def process_message_v1(server, message, origin \\ nil) do
         Yex.DocServer.Worker.process_message_v1(server, message, origin)
       end

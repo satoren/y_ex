@@ -46,6 +46,7 @@ defmodule Yex.Sync.SharedDoc do
   message mus be represented in the Yjs protocol default format.
   type supports sync and awareness.
   """
+  @spec send_yjs_message(GenServer.server(), binary()) :: :ok | {:error, term()}
   def send_yjs_message(server, message) when is_binary(message) do
     process_message_v1(server, message, self())
     |> handle_process_message_result(server)
@@ -55,6 +56,7 @@ defmodule Yex.Sync.SharedDoc do
   Start the initial state exchange.
 
   """
+  @spec start_sync(GenServer.server(), binary()) :: :ok | {:error, term()}
   def start_sync(server, step1_message) do
     process_message_v1(server, step1_message, self())
     |> handle_process_message_result(server)
@@ -77,6 +79,7 @@ defmodule Yex.Sync.SharedDoc do
   @doc """
   Receive doc update notifications in the calling process.
   """
+  @spec observe(GenServer.server()) :: :ok
   def observe(server) do
     GenServer.call(server, {:observe, self()})
   end
@@ -86,6 +89,7 @@ defmodule Yex.Sync.SharedDoc do
 
   If auto_exit is started with true(default), the SharedDoc process will automatically stop when there is no longer a process to receive update notifications.
   """
+  @spec unobserve(GenServer.server()) :: :ok
   def unobserve(server) do
     GenServer.call(server, {:unobserve, self()})
   end
@@ -96,6 +100,7 @@ defmodule Yex.Sync.SharedDoc do
   Returns the Doc struct that represents the current state of the shared document.
   Note: If you manipulate the structure obtained with this function from a different Node (Erlang VM node), some features may not work (e.g., observe). Please be careful.
   """
+  @spec get_doc(GenServer.server()) :: Doc.t()
   def get_doc(server), do: GenServer.call(server, :get_doc)
 
   @doc """
@@ -118,6 +123,8 @@ defmodule Yex.Sync.SharedDoc do
       iex> SharedDoc.get_doc(shared_doc) |> Yex.Doc.get_array("array") |> Yex.Array.to_json() # check the update
       ["updated_data"]
   """
+  @spec update_doc(GenServer.server(), (Doc.t() -> term()), timeout()) ::
+          :ok | {:error, term()}
   def update_doc(server, fun, timeout \\ 5000) do
     GenServer.call(server, {:update_doc, fun}, timeout)
   end

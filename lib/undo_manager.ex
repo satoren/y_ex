@@ -224,6 +224,7 @@ defmodule Yex.UndoManager do
   After the first included origin, transactions with a `nil` origin are no longer
   captured. See "Tracked origins" in the module documentation.
   """
+  @spec include_origin(t, term()) :: :ok | {:error, term()}
   def include_origin(%{doc: doc} = undo_manager, origin) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.undo_manager_include_origin(undo_manager, origin)
@@ -238,6 +239,7 @@ defmodule Yex.UndoManager do
   Excluding the last tracked origin makes the manager capture `nil`-origin
   transactions again.
   """
+  @spec exclude_origin(t, term()) :: :ok | {:error, term()}
   def exclude_origin(%{doc: doc} = undo_manager, origin) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.undo_manager_exclude_origin(undo_manager, origin)
@@ -323,6 +325,7 @@ defmodule Yex.UndoManager do
   Raises `Yex.TransactionAcqError` when a transaction on the document is open, and
   `ArgumentError` when `scope` belongs to a document other than the manager's.
   """
+  @spec expand_scope(t, struct()) :: :ok | {:error, term()}
   def expand_scope(%{doc: doc} = undo_manager, scope)
       when is_valid_scope(scope) or is_struct(scope, Yex.WeakLink) do
     Doc.run_in_worker_process doc do
@@ -346,6 +349,7 @@ defmodule Yex.UndoManager do
       UndoManager.undo(undo_manager)
       # Text.to_string(text) will be "a" (only "b" was removed)
   """
+  @spec stop_capturing(t) :: :ok | {:error, term()}
   def stop_capturing(%{doc: doc} = undo_manager) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.undo_manager_stop_capturing(undo_manager)
