@@ -22,7 +22,20 @@ defmodule Yex.MixProject do
       source_url: @repo,
       homepage_url: @repo,
       docs: docs(),
-      test_coverage: [tool: ExCoveralls]
+      test_coverage: [tool: ExCoveralls],
+      dialyzer: dialyzer()
+    ]
+  end
+
+  # Both options name a directory: dialyxir writes the core Erlang and Elixir PLTs
+  # (dialyxir_erlang-*.plt) to plt_core_path and the project PLT to plt_local_path,
+  # instead of MIX_HOME and _build. Keeping them all in one directory lets CI cache it
+  # (see the lint job in .github/workflows/elixir.yml). priv/plts is git-ignored and
+  # not in the package files.
+  defp dialyzer do
+    [
+      plt_core_path: "priv/plts",
+      plt_local_path: "priv/plts"
     ]
   end
 

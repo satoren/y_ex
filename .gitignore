@@ -27,6 +27,9 @@ y_ex-*.tar
 
 priv/native/*.so
 
+# Dialyzer PLTs (dialyzer: in mix.exs), cached by CI
+/priv/plts/
+
 .DS_Store
 
 checksum-*.exs
