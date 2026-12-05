@@ -607,6 +607,8 @@ defmodule Yex do
   @doc """
   Normalize a number to a format that can be used in Yjs.
   """
+  @spec normalize(number()) :: number()
+  @spec normalize(term()) :: term()
   def normalize(number) when is_number(number) do
     Yex.Nif.normalize_number(number)
   end

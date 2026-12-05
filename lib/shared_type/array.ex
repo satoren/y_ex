@@ -151,6 +151,7 @@ defmodule Yex.Array do
     * `array` - The array to modify
     * `content` - The content to prepend
   """
+  @spec unshift(t, Yex.input_type()) :: :ok
   def unshift(%__MODULE__{} = array, content) do
     insert(array, 0, content)
   end
@@ -316,6 +317,7 @@ defmodule Yex.Array do
       iex> ["Hello", "World", %Yex.Array{}] = Yex.Array.to_list(array)
 
   """
+  @spec to_list(t) :: [value()]
   def to_list(%__MODULE__{doc: doc} = array) do
     Doc.run_in_worker_process doc do
       Yex.Nif.array_to_list(array, cur_txn(array))
@@ -325,6 +327,7 @@ defmodule Yex.Array do
   @doc """
    slices the array from start_index for amount of elements, then gets them back as Elixir List.
   """
+  @spec slice(t, non_neg_integer(), non_neg_integer()) :: [value()]
   def slice(array, start_index, amount) do
     slice_take_every(array, start_index, amount, 1)
   end
@@ -332,6 +335,8 @@ defmodule Yex.Array do
   @doc """
     slices the array from start_index for amount of elements, then gets them back as Elixir List and takes every `step` element.
   """
+  @spec slice_take_every(t, non_neg_integer(), non_neg_integer(), non_neg_integer()) ::
+          [value()]
   def slice_take_every(_array, _start_index, _amount, 0) do
     []
   end
@@ -354,6 +359,7 @@ defmodule Yex.Array do
       iex> Yex.Array.length(array)
       2
   """
+  @spec length(t) :: non_neg_integer()
   def length(%__MODULE__{doc: doc} = array) do
     Doc.run_in_worker_process doc do
       Yex.Nif.array_length(array, cur_txn(array))

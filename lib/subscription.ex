@@ -46,6 +46,7 @@ defmodule Yex.Subscription do
   ## Returns
     * The subscription reference
   """
+  @spec register(t(), reference()) :: reference()
   def register(%__MODULE__{} = sub, ref \\ make_ref()) do
     # Subscription should not be automatically released by gc, so put it in the process dictionary
     Process.put(ref, sub)
@@ -63,6 +64,7 @@ defmodule Yex.Subscription do
   ## Returns
     * `:ok` - If unsubscription was successful
   """
+  @spec unsubscribe(reference()) :: :ok
   def unsubscribe(ref) do
     case Process.get(ref) do
       %__MODULE__{doc: %Doc{} = doc} = sub ->
