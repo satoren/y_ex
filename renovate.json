@@ -5,5 +5,17 @@
   ],
   "constraints": {
     "erlang": "^29"
-  }
+  },
+  "packageRules": [
+    {
+      "description": "Update the rustler Hex package (mix) and the rustler crate (cargo) together in one PR, so the Elixir and Rust sides stay on the same version.",
+      "matchManagers": ["mix", "cargo"],
+      "matchPackageNames": ["rustler"],
+      "groupName": "rustler",
+      "separateMajorMinor": false,
+      "prBodyNotes": [
+        ":warning: The rustler Hex package and the rustler crate are released separately. Before merging, check that both moved to the same version (mix.lock and native/yex/Cargo.lock); if only one of them has the new release, wait for the other."
+      ]
+    }
+  ]
 }
