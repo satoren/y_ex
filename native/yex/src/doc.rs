@@ -21,7 +21,7 @@ use crate::{
     snapshot::{encode_state_from_snapshot, write_snapshot},
     subscription::{DocEvent, NifSubscription, SubscriptionKey},
     term_box::TermBox,
-    transaction::{take_then_drop, ReadTransaction, TransactionResource},
+    transaction::{self, ReadTransaction, TransactionResource},
     utils::{client_id, origin_to_term, term_to_origin_binary},
     wire,
     wrap::SliceIntoBinary,
@@ -348,10 +348,11 @@ impl DocOperations for NifDoc {
         F: FnOnce(&mut TransactionMut) -> NifResult<T>,
     {
         let result = {
-            let mut txn =
-                yrs::Transact::try_transact_mut(&self.reference.doc).map_err(Error::from)?;
+            let mut txn = transaction::try_open(&self.reference.doc, None).map_err(Error::from)?;
             self.reference.deferred.run_unobserves(&txn);
-            f(&mut txn)
+            let result = f(&mut txn);
+            transaction::commit(txn);
+            result
         };
         self.reference.deferred.release_undo_managers();
         result
@@ -454,11 +455,8 @@ fn doc_begin_transaction(
     doc: NifDoc,
     origin: Term<'_>,
 ) -> NifResult<ResourceArc<TransactionResource>> {
-    let txn = match term_to_origin_binary(origin) {
-        Some(origin) => yrs::Transact::try_transact_mut_with(&doc.reference.doc, origin.as_slice()),
-        None => yrs::Transact::try_transact_mut(&doc.reference.doc),
-    }
-    .map_err(Error::from)?;
+    let origin = term_to_origin_binary(origin);
+    let txn = transaction::try_open(&doc.reference.doc, origin.as_deref()).map_err(Error::from)?;
     doc.reference.deferred.run_unobserves(&txn);
     // SAFETY: the transaction borrows `doc.reference.doc`, which the resource keeps alive
     // through its second field, and fields drop in order, so it ends before the document.
@@ -477,7 +475,7 @@ fn commit_transaction(
     _origin: Term<'_>,
 ) {
     ENV.set(&mut env.clone(), || {
-        take_then_drop(&current_transaction.0);
+        current_transaction.commit();
         current_transaction.1.deferred.release_undo_managers();
     })
 }
@@ -1140,16 +1138,17 @@ fn doc_load(env: Env<'_>, doc: NifDoc) -> NifResult<Atom> {
         match try_parent_doc(&doc)? {
             Some(parent) => {
                 // Committing the parent transaction emits the `loaded` subdocs event.
-                let mut parent_txn =
-                    yrs::Transact::try_transact_mut(&parent).map_err(Error::from)?;
+                let mut parent_txn = transaction::try_open(&parent, None).map_err(Error::from)?;
                 doc.reference.doc.load(&mut parent_txn);
+                transaction::commit(parent_txn);
             }
             None => {
                 // A root document has no parent to notify. Doc::load still needs a write
                 // transaction, so a throwaway one only serves to set `should_load`.
                 let scratch = Doc::new();
-                let mut scratch_txn = yrs::Transact::transact_mut(&scratch);
+                let mut scratch_txn = transaction::try_open(&scratch, None).map_err(Error::from)?;
                 doc.reference.doc.load(&mut scratch_txn);
+                transaction::commit(scratch_txn);
             }
         }
         Ok(atoms::ok())
@@ -1166,14 +1165,14 @@ fn doc_destroy(env: Env<'_>, doc: NifDoc) -> NifResult<Atom> {
         // first if any of them is held.
         // This closes the same-process case; another process can still take one of these
         // locks before Doc::destroy re-acquires them (see the Yex.Doc moduledoc).
-        drop(yrs::Transact::try_transact_mut(&doc.reference.doc).map_err(Error::from)?);
+        transaction::commit(transaction::try_open(&doc.reference.doc, None).map_err(Error::from)?);
         try_probe_subdocs(&doc.reference.doc)?;
         match parent {
             Some(parent) => {
                 // Committing the parent transaction emits the `removed`/`added` subdocs event.
-                let mut parent_txn =
-                    yrs::Transact::try_transact_mut(&parent).map_err(Error::from)?;
+                let mut parent_txn = transaction::try_open(&parent, None).map_err(Error::from)?;
                 doc.reference.doc.destroy(Some(&mut parent_txn));
+                transaction::commit(parent_txn);
             }
             None => doc.reference.doc.destroy(None),
         }

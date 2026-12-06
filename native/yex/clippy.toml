@@ -13,4 +13,10 @@ disallowed-methods = [
   { path = "yrs::diff_updates_v1", reason = "use crate::wire::diff_update_v1" },
   { path = "yrs::diff_updates_v2", reason = "use crate::wire::diff_update_v2" },
   { path = "crate::snapshot::read_snapshot", reason = "use crate::wire::snapshot" },
+  # Read-write transactions are opened and committed only through src/transaction.rs, so that
+  # every commit goes through one place (see the comment there).
+  { path = "yrs::Transact::transact_mut", reason = "use crate::transaction::try_open" },
+  { path = "yrs::Transact::transact_mut_with", reason = "use crate::transaction::try_open" },
+  { path = "yrs::Transact::try_transact_mut", reason = "use crate::transaction::try_open" },
+  { path = "yrs::Transact::try_transact_mut_with", reason = "use crate::transaction::try_open" },
 ]
