@@ -242,6 +242,7 @@ defmodule Yex.Doc do
   @doc """
   Get or insert the xml fragment type.
   """
+  @spec get_xml_fragment(t, String.t()) :: Yex.XmlFragment.t()
   def get_xml_fragment(%__MODULE__{} = doc, name) do
     run_in_worker_process(doc,
       do: Yex.Nif.doc_get_or_insert_xml_fragment(doc, cur_txn(doc), name)

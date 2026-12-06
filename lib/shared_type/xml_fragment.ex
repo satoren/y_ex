@@ -26,6 +26,7 @@ defmodule Yex.XmlFragment do
   Returns the first child node of the XML fragment.
   Returns nil if the fragment has no children.
   """
+  @spec first_child(t) :: Yex.XmlElement.t() | Yex.XmlText.t() | nil
   def first_child(%__MODULE__{} = xml_fragment) do
     fetch(xml_fragment, 0)
     |> case do
@@ -140,6 +141,7 @@ defmodule Yex.XmlFragment do
   @doc """
   Returns the number of child nodes in the XML fragment.
   """
+  @spec length(t) :: non_neg_integer()
   def length(%__MODULE__{doc: doc} = xml_fragment) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.xml_fragment_length(xml_fragment, cur_txn(xml_fragment))
@@ -150,6 +152,7 @@ defmodule Yex.XmlFragment do
   Inserts a new child node at the specified index.
   Returns :ok on success, :error on failure.
   """
+  @spec insert(t, integer(), Yex.XmlElementPrelim.t() | Yex.XmlTextPrelim.t()) :: :ok
   def insert(%__MODULE__{doc: doc} = xml_fragment, index, content) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.xml_fragment_insert(xml_fragment, cur_txn(xml_fragment), index, content)
@@ -227,6 +230,7 @@ defmodule Yex.XmlFragment do
   Deletes a range of child nodes starting at the specified index.
   Returns :ok on success, :error on failure.
   """
+  @spec delete(t, integer(), non_neg_integer()) :: :ok
   def delete(%__MODULE__{doc: doc} = xml_fragment, index, length) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.xml_fragment_delete_range(xml_fragment, cur_txn(xml_fragment), index, length)
@@ -237,6 +241,7 @@ defmodule Yex.XmlFragment do
   Appends a new child node at the end of the children list.
   Returns :ok on success, :error on failure.
   """
+  @spec push(t, Yex.XmlElementPrelim.t() | Yex.XmlTextPrelim.t()) :: :ok
   def push(xml_fragment, content) do
     insert(xml_fragment, @u32_max, content)
   end
@@ -257,6 +262,7 @@ defmodule Yex.XmlFragment do
   Inserts a new child node at the beginning of the children list.
   Returns :ok on success, :error on failure.
   """
+  @spec unshift(t, Yex.XmlElementPrelim.t() | Yex.XmlTextPrelim.t()) :: :ok
   def unshift(%__MODULE__{} = xml_fragment, content) do
     insert(xml_fragment, 0, content)
   end
@@ -421,6 +427,7 @@ defmodule Yex.XmlFragmentPrelim do
   ## Returns
     * A new XmlFragmentPrelim struct containing the provided children
   """
+  @spec new(Enumerable.t(Yex.XmlElementPrelim.t() | Yex.XmlTextPrelim.t())) :: t
   def new(children) do
     %__MODULE__{
       children: Enum.to_list(children)
