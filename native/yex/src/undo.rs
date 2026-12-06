@@ -130,10 +130,11 @@ pub(crate) fn try_release(manager: YexUndoManager, home: &yrs::Doc) -> Result<()
     let home_listed = manager.docs().any(|doc| yrs::Doc::ptr_eq(doc, home));
     let unlisted_home = (!home_listed).then_some(home);
     for doc in manager.docs().chain(unlisted_home) {
-        match yrs::Transact::try_transact_mut(doc) {
+        match crate::transaction::try_open(doc, None) {
             Ok(txn) => {
                 txn.unobserve_destroy(origin.clone());
                 txn.unobserve_after_transaction(origin.clone());
+                crate::transaction::commit(txn);
             }
             Err(_) => detached = false,
         }
