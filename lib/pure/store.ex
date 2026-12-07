@@ -24,12 +24,14 @@ defmodule Yex.Pure.Store do
             txn: nil,
             subs: %{},
             next_sub: 1,
-            extra: %{}
+            extra: %{},
+            # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
+            dsx: {%{}, []}
 
   # ---------------------------------------------------------------- branches
 
   def new_branch(kind, tag \\ nil, item \\ nil),
-    do: %{start: nil, map: %{}, len: 0, kind: kind, tag: tag, item: item}
+    do: %{start: nil, map: %{}, len: 0, ilen: 0, kind: kind, tag: tag, item: item}
 
   def branch(s, bid), do: Map.get(s.branches, bid)
   def put_branch(s, bid, b), do: %{s | branches: Map.put(s.branches, bid, b)}
@@ -110,6 +112,9 @@ defmodule Yex.Pure.Store do
       else
         Map.put(s.index, client, :gb_trees.insert(-clock, true, Map.get(s.index, client, :gb_trees.empty())))
       end
+
+    s =
+      if it.deleted and not Map.has_key?(s.items, id), do: note_deleted(s, client, clock, len), else: s
 
     %{
       s
@@ -343,7 +348,7 @@ defmodule Yex.Pure.Store do
 
     b =
       if it.parent_sub == nil and countable?(it) and not it.deleted,
-        do: %{b | len: b.len + it.len},
+        do: %{b | len: b.len + it.len, ilen: b.ilen + Yex.Pure.Text.index_len(s, it)},
         else: b
 
     s = put_branch(s, parent, b)
@@ -424,7 +429,7 @@ defmodule Yex.Pure.Store do
 
   defp integrate_content(s, %{content: {:deleted}, id: {c, k}, len: len}) do
     # ContentDeleted integrates as a deletion
-    s = add_to_ds(s, c, k, len)
+    s = add_to_ds(s, c, k, len) |> note_deleted(c, k, len)
     update_item(s, {c, k}, &%{&1 | deleted: true})
   end
 
@@ -449,12 +454,13 @@ defmodule Yex.Pure.Store do
     else
       s =
         if countable?(it) and it.parent_sub == nil do
-          update_branch(s, it.parent, fn b -> %{b | len: b.len - it.len} end)
+          update_branch(s, it.parent, fn b -> %{b | len: b.len - it.len, ilen: b.ilen - Yex.Pure.Text.index_len(s, it)} end)
         else
           s
         end
 
-      s = put_item(s, %{it | deleted: true})
+      {c, k} = it.id
+      s = put_item(note_deleted(s, c, k, it.len), %{it | deleted: true})
       {c, k} = it.id
       s = add_to_ds(s, c, k, it.len)
       s = add_changed(s, it.parent, it.parent_sub)
@@ -547,29 +553,52 @@ defmodule Yex.Pure.Store do
     Enum.any?(Map.get(ds, c, []), fn {rk, rl} -> k >= rk and k < rk + rl end)
   end
 
-  @doc "Delete set computed from the struct store."
-  def ds_from_store(s) do
-    Enum.reduce(s.index, %{}, fn {client, _}, acc ->
-      ranges =
-        client_structs(s, client)
-        |> Enum.reduce([], fn id, acc ->
-          it = item(s, id)
+  # The store's delete set is kept incrementally: every path that marks a struct
+  # deleted calls note_deleted/4, and commit folds the pending ranges in.
+  def note_deleted(%{dsx: {ds, pend}} = s, c, k, len) when len > 0, do: %{s | dsx: {ds, [{c, k, len} | pend]}}
+  def note_deleted(s, _c, _k, _len), do: s
 
-          if it.deleted do
-            {_, k} = id
+  def compact_ds(%{dsx: {_, []}} = s), do: s
+  def compact_ds(s), do: %{s | dsx: {ds_from_store(s), []}}
 
-            case acc do
-              [{pk, pl} | rest] when pk + pl == k -> [{pk, pl + it.len} | rest]
-              _ -> [{k, it.len} | acc]
-            end
-          else
-            acc
-          end
-        end)
-        |> Enum.reverse()
+  @doc "Delete set of the struct store."
+  def ds_from_store(%{dsx: {ds, []}}), do: ds
 
-      if ranges == [], do: acc, else: Map.put(acc, client, ranges)
+  def ds_from_store(%{dsx: {ds, pend}}) do
+    pend
+    |> Enum.group_by(&elem(&1, 0), fn {_, k, l} -> {k, l} end)
+    |> Enum.reduce(ds, fn {c, ranges}, acc -> Map.put(acc, c, merge_ranges(ranges ++ Map.get(acc, c, []))) end)
+  end
+
+  @doc "Delete set recomputed by walking every struct (reference for ds_from_store/1)."
+  def ds_from_walk(%{items: items} = s) do
+    Enum.reduce(s.index, %{}, fn {client, tree}, acc ->
+      # keys are -clock, so the iterator walks from the newest struct down
+      case ds_walk(:gb_trees.next(:gb_trees.iterator(tree)), client, items, []) do
+        [] -> acc
+        ranges -> Map.put(acc, client, ranges)
+      end
     end)
+  end
+
+  defp ds_walk(:none, _client, _items, acc), do: acc
+
+  defp ds_walk({neg, _, iter}, client, items, acc) do
+    k = -neg
+
+    acc =
+      case items do
+        %{{^client, ^k} => %{deleted: true, len: len}} ->
+          case acc do
+            [{pk, pl} | rest] when k + len == pk -> [{k, pl + len} | rest]
+            _ -> [{k, len} | acc]
+          end
+
+        _ ->
+          acc
+      end
+
+    ds_walk(:gb_trees.next(iter), client, items, acc)
   end
 
   @doc "Iterates over the structs inside a delete range, splitting as needed, calling fun."
@@ -701,7 +730,12 @@ defmodule Yex.Pure.Store do
 
       it ->
         next = Map.get(it, dir)
-        s = if it.content == {:gc}, do: s, else: gc_item(s, %{it | deleted: true}, true)
+        s =
+          cond do
+            it.content == {:gc} -> s
+            it.deleted -> gc_item(s, it, true)
+            true -> gc_item(note_deleted(s, elem(it.id, 0), elem(it.id, 1), it.len), %{it | deleted: true}, true)
+          end
         gc_chain(s, next, dir)
     end
   end

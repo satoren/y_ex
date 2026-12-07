@@ -143,7 +143,17 @@ defmodule Yex.Pure.Content do
   defp fix(<<c::16, rest::binary>>, acc), do: fix(rest, [<<c::16>> | acc])
 
   # utf16 units of the first `n` bytes of the utf8 version / conversions for offset kinds
-  def utf8_len_of_utf16(u), do: byte_size(to_utf8(u))
+  # byte length of the UTF-8 form, counted without converting (lone surrogates
+  # become U+FFFD, 3 bytes, as in to_utf8/1)
+  def utf8_len_of_utf16(u), do: u8len(u, 0)
+
+  defp u8len(<<h::16, l::16, rest::binary>>, n) when h in 0xD800..0xDBFF and l in 0xDC00..0xDFFF,
+    do: u8len(rest, n + 4)
+
+  defp u8len(<<c::16, rest::binary>>, n) when c < 0x80, do: u8len(rest, n + 1)
+  defp u8len(<<c::16, rest::binary>>, n) when c < 0x800, do: u8len(rest, n + 2)
+  defp u8len(<<_::16, rest::binary>>, n), do: u8len(rest, n + 3)
+  defp u8len(_, n), do: n
 
   # Given utf16 binary and a utf8 byte offset, return utf16 unit offset
   def utf16_offset_for_bytes(u, byte_off) do

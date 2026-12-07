@@ -105,3 +105,38 @@ end, fn {d1, t1, d2, t2} ->
 end)
 
 measure.("Doc.new x1,000", 7, none, fn _ -> for _ <- 1..1_000, do: Doc.new() end)
+
+# --- sync-oriented scenarios on a large document ---
+synced_pair = fn ->
+  d1 = big_doc.()
+  {:ok, full} = Yex.encode_state_as_update(d1)
+  d2 = Doc.new()
+  :ok = Yex.apply_update(d2, full)
+  {d1, d2}
+end
+
+measure.("sync: encode_state_vector (large doc) x100", 7, big_doc, fn d ->
+  for _ <- 1..100, do: Yex.encode_state_vector(d)
+end)
+
+measure.("sync: diff update after 1 edit (large doc) x100", 7, synced_pair, fn {d1, d2} ->
+  t1 = Doc.get_text(d1, "t")
+  for i <- 1..100 do
+    Text.insert(t1, i, "z")
+    {:ok, sv2} = Yex.encode_state_vector(d2)
+    {:ok, u} = Yex.encode_state_as_update(d1, sv2)
+    :ok = Yex.apply_update(d2, u)
+  end
+end)
+
+measure.("sync: apply 100 small remote updates (large doc)", 7, fn ->
+  {d1, d2} = synced_pair.()
+  t1 = Doc.get_text(d1, "t")
+  us = for i <- 1..100 do
+    {:ok, sv} = Yex.encode_state_vector(d1)
+    Text.insert(t1, i * 7, "q")
+    {:ok, u} = Yex.encode_state_as_update(d1, sv)
+    u
+  end
+  {d2, us}
+end, fn {d2, us} -> for u <- us, do: :ok = Yex.apply_update(d2, u) end)

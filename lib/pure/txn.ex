@@ -68,6 +68,8 @@ defmodule Yex.Pure.Txn do
     end
 
     s = Yex.Pure.Subdocs.after_commit(s, t)
+    s = Store.compact_ds(s)
+
     s
   end
 

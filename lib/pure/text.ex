@@ -21,17 +21,12 @@ defmodule Yex.Pure.Text do
   defp block_offset(%{offset_kind: :utf16}, _u, n), do: n
   defp block_offset(_s, u, n), do: Content.utf16_offset_for_bytes(u, n)
 
+  # visible length in offset-kind units, kept up to date by Store.integrate / delete
   def length(s, bid) do
-    b = Store.branch(s, bid)
-    sum_len(s, b && b.start, 0)
-  end
-
-  defp sum_len(_s, nil, acc), do: acc
-
-  defp sum_len(s, id, acc) do
-    it = Store.item(s, id)
-    acc = if not it.deleted and Store.countable?(it), do: acc + index_len(s, it), else: acc
-    sum_len(s, it.right, acc)
+    case Store.branch(s, bid) do
+      nil -> 0
+      b -> b.ilen
+    end
   end
 
   def to_string(s, bid) do
