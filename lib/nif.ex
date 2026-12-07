@@ -271,7 +271,7 @@ defmodule Yex.Nif do
   end
 
   def doc_load(%Yex.Doc{reference: ref}) do
-    case DocProc.raw(ref, fn cs -> {{cs.should_load, Map.get(cs.extra, :parent)}, cs} end) do
+    case DocProc.raw(ref, fn cs -> {{cs.should_load, Map.get(cs.extra, :parent)}, no_txn!(cs)} end) do
       {_, nil} ->
         DocProc.raw(ref, fn cs -> {:ok, %{cs | should_load: true}} end)
 
@@ -817,6 +817,8 @@ defmodule Yex.Nif do
       err -> err
     end
   end
+
+  defp check_clients!(clients) when not is_list(clients), do: :ok
 
   defp check_clients!(clients) do
     Enum.each(clients, fn c ->
@@ -1388,8 +1390,10 @@ defmodule Yex.Nif do
     s
   end
 
-  defp same_doc!(%Yex.Doc{reference: pid}, %{doc: %Yex.Doc{reference: pid}}), do: :ok
-  defp same_doc!(_, _), do: raise(ArgumentError, "scope belongs to a different document")
+  defp same_doc!(%Yex.Doc{reference: a}, %{doc: %Yex.Doc{reference: b}}) do
+    if DocProc.proc(a) != DocProc.proc(b), do: raise(ArgumentError, "scope belongs to a different document")
+    :ok
+  end
 
   defp um_raw(%Yex.UndoManager{doc: doc, reference: ref}, fun),
     do: DocProc.raw(doc.reference, fn s -> fun.(s, ref) end)

@@ -257,8 +257,13 @@ defmodule Yex.Pure.Subdocs do
         should_load: cs.should_load
       }
 
-      extra = cs.extra |> Map.delete(:parent) |> Map.delete(:undo)
-      {%{store_opts: store_opts}, %{cs | subs: %{}, extra: extra}}
+      undo =
+        Map.new(Map.get(cs.extra, :undo, %{}), fn {k, um} -> {k, %{um | undo: [], redo: []}} end)
+
+      extra = cs.extra |> Map.delete(:parent) |> Map.put(:undo, undo)
+      # document-level subscriptions are dropped; shared type observers stay
+      subs = Map.reject(cs.subs, fn {_, sub} -> sub.kind in [:update_v1, :update_v2, :transaction_cleanup, :destroy, :subdocs] end)
+      {%{store_opts: store_opts}, %{cs | subs: subs, extra: extra}}
     end)
   end
 
@@ -272,7 +277,10 @@ defmodule Yex.Pure.Subdocs do
   end
 
   def active(s) do
+    pending = if s.txn, do: s.txn.subdocs_added, else: []
+
     subdocs(s)
+    |> Enum.reject(fn {id, _} -> id in pending end)
     |> Enum.filter(fn {id, _} ->
       case Store.get_item(s, id) do
         %{deleted: false} -> true
