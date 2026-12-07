@@ -107,7 +107,10 @@ defmodule Yex.Pure.UpdateV2 do
     %{key_clock: [], client: [], left: [], right: [], info: [], str: [], parent: [], type_ref: [], len: [], rest: [], keys: 0}
   end
 
-  defp push(e, col, v), do: Map.update!(e, col, &[v | &1])
+  # one clause per column: a literal-key map update is much cheaper than Map.update!/3
+  for col <- [:key_clock, :client, :left, :right, :info, :str, :parent, :type_ref, :len] do
+    defp push(%{unquote(col) => l} = e, unquote(col), v), do: %{e | unquote(col) => [v | l]}
+  end
   defp rest(e, io), do: %{e | rest: [io | e.rest]}
 
   defp finish(e) do
@@ -138,7 +141,56 @@ defmodule Yex.Pure.UpdateV2 do
     encode_decoded(clients, ds)
   end
 
-  def encode_decoded(clients, ds) do
+  @doc "Encodes the structs newer than `remote_sv` plus the delete set, straight from the store."
+  def encode_state_as_update(%Store{} = s, remote_sv) do
+    clients =
+      for {c, k} <- s.sv, k > Map.get(remote_sv, c, 0), into: %{} do
+        clock = max(Map.get(remote_sv, c, 0), Store.first_clock(s, c) || 0)
+
+        structs =
+          s
+          |> Store.client_structs_from(c, clock)
+          |> Enum.map(fn
+            {_, sk} = id when sk >= clock -> stored(Store.item(s, id))
+            {_, sk} = id -> item_struct(Store.item(s, id), clock - sk)
+          end)
+
+        {c, structs}
+      end
+
+    encode_decoded(clients, Store.ds_from_store(s), true)
+  end
+
+  # store items carry the fields write_struct reads, so they are written as they are
+  defp stored(%{content: {:gc}, id: id, len: len}), do: %{kind: :gc, id: id, len: len}
+  defp stored(it), do: it
+
+  defp item_struct(%{content: {:gc}, id: {c, k}, len: len}, off), do: %{kind: :gc, id: {c, k + off}, len: len - off}
+
+  defp item_struct(it, 0) do
+    %{
+      kind: :item,
+      id: it.id,
+      len: it.len,
+      origin: it.origin,
+      right_origin: it.right_origin,
+      parent: it.parent,
+      parent_sub: it.parent_sub,
+      content: it.content
+    }
+  end
+
+  defp item_struct(%{id: {c, k}} = it, off) do
+    content =
+      case it.content do
+        {:deleted} -> {:deleted}
+        other -> elem(Content.split(other, off), 1)
+      end
+
+    %{item_struct(it, 0) | id: {c, k + off}, len: it.len - off, origin: {c, k + off - 1}, content: content}
+  end
+
+  def encode_decoded(clients, ds, sorted \\ false) do
     clients =
       clients
       |> Enum.reject(fn {_, l} -> l == [] end)
@@ -148,7 +200,7 @@ defmodule Yex.Pure.UpdateV2 do
 
     e =
       Enum.reduce(clients, e, fn {c, structs}, e ->
-        structs = Enum.sort_by(structs, fn %{id: {_, k}} -> k end)
+        structs = if sorted, do: structs, else: Enum.sort_by(structs, fn %{id: {_, k}} -> k end)
         [%{id: {_, k0}} | _] = structs
 
         e =
@@ -166,7 +218,7 @@ defmodule Yex.Pure.UpdateV2 do
   defp write_struct(e, %{kind: :gc, len: len}), do: e |> push(:info, 0) |> push(:len, len)
   defp write_struct(e, %{kind: :skip, len: len}), do: e |> push(:info, 10) |> rest(Lib0.var_uint(len))
 
-  defp write_struct(e, %{kind: :item} = st) do
+  defp write_struct(e, st) do
     content = st.content
 
     info =
@@ -333,14 +385,16 @@ defmodule Yex.Pure.UpdateV2 do
       parent: dec_rle(pi),
       type_ref: dec_uint(tr),
       len: dec_uint(ln),
-      keys: [],
+      keys: %{},
       rest: r
     }
   end
 
-  defp rd(d, col) do
-    {v, c} = col_read(Map.fetch!(d, col))
-    {v, Map.put(d, col, c)}
+  for col <- [:key_clock, :client, :left, :right, :info, :parent, :type_ref, :len] do
+    defp rd(%{unquote(col) => c} = d, unquote(col)) do
+      {v, c} = col_read(c)
+      {v, %{d | unquote(col) => c}}
+    end
   end
 
   defp rd_str(d) do
@@ -373,11 +427,13 @@ defmodule Yex.Pure.UpdateV2 do
   defp rd_key(d) do
     {kc, d} = rd(d, :key_clock)
 
-    if kc < length(d.keys) do
-      {Enum.at(d.keys, kc), d}
-    else
-      {key, d} = rd_str(d)
-      {key, %{d | keys: d.keys ++ [key]}}
+    case d.keys do
+      %{^kc => key} ->
+        {key, d}
+
+      keys ->
+        {key, d} = rd_str(d)
+        {key, %{d | keys: Map.put(keys, map_size(keys), key)}}
     end
   end
 

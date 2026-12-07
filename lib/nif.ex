@@ -1140,7 +1140,7 @@ defmodule Yex.Nif do
       r(doc, txn, fn s ->
         if exceeds?(s, limit),
           do: {:dirty, s},
-          else: {{:ok, UpdateV2.from_v1(Update.encode_state_as_update(s, remote))}, s}
+          else: {{:ok, UpdateV2.encode_state_as_update(s, remote)}, s}
       end)
     end
   end
