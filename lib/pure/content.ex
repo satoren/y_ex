@@ -93,6 +93,8 @@ defmodule Yex.Pure.Content do
   # ---- utf16 helpers ----
   # Binary comprehensions are much faster than :unicode for the short strings of
   # an update; :unicode stays as the fallback for invalid input.
+  def to_utf16(s) when byte_size(s) > 64, do: to_utf16_slow(s)
+
   def to_utf16(s) when is_binary(s) do
     case u8to16(s, <<>>) do
       :error -> to_utf16_slow(s)
@@ -114,6 +116,8 @@ defmodule Yex.Pure.Content do
       _ -> :unicode.characters_to_binary(String.replace_invalid(s), :utf8, {:utf16, :big})
     end
   end
+
+  def to_utf8(u) when byte_size(u) > 128, do: to_utf8_slow(u)
 
   def to_utf8(u) when is_binary(u) do
     case u16to8(u, <<>>) do
