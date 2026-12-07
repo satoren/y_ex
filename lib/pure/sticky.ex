@@ -1,0 +1,294 @@
+defmodule Yex.Pure.Sticky do
+  @moduledoc false
+  # Port of yrs StickyIndex (Yjs RelativePosition). A sticky index is
+  # {scope, assoc} with scope {:relative, id} | {:nested, id} | {:root, name}.
+
+  alias Yex.Pure.{Content, Lib0, Store, Text, UpdateV2}
+
+  # ------------------------------------------------------------------ creation
+
+  def at(s, bid, index, assoc) do
+    if assoc == :before and index == 0 do
+      {from_branch(bid), assoc}
+    else
+      index = if assoc == :before, do: index - 1, else: index
+      len = Text.length(s, bid)
+      b = Store.branch(s, bid)
+
+      cond do
+        index > len ->
+          nil
+
+        b == nil or b.start == nil ->
+          {from_branch(bid), assoc}
+
+        true ->
+          case forward(s, b.start, index) do
+            :error ->
+              nil
+
+            {:end, last} ->
+              if assoc == :before,
+                do: {{:relative, Store.last_id(Store.item(s, last))}, assoc},
+                else: {from_branch(bid), assoc}
+
+            {:at, id, rel} ->
+              it = Store.item(s, id)
+              {c, k} = id
+
+              off =
+                case it.content do
+                  {:string, u} when s.offset_kind != :utf16 -> Content.utf16_offset_for_bytes(u, rel)
+                  _ -> rel
+                end
+
+              {{:relative, {c, k + off}}, assoc}
+          end
+      end
+    end
+  end
+
+  defp from_branch({:root, name}), do: {:root, name}
+  defp from_branch({:item, id}), do: {:nested, id}
+
+  defp forward(s, id, rem) do
+    it = Store.item(s, id)
+    visible = not it.deleted and Store.countable?(it)
+
+    cond do
+      visible and rem > 0 ->
+        l = Text.index_len(s, it)
+        if l > rem, do: {:at, id, rem}, else: advance(s, it, rem - l)
+
+      visible ->
+        {:at, id, 0}
+
+      true ->
+        advance(s, it, rem)
+    end
+  end
+
+  defp advance(s, it, rem) do
+    case it.right do
+      nil -> if rem > 0, do: :error, else: {:end, it.id}
+      r -> forward(s, r, rem)
+    end
+  end
+
+  # ------------------------------------------------------------------ resolution
+
+  @doc "Returns {:ok, %{index, assoc}} or :error."
+  def get_offset(s, {scope, assoc}) do
+    case scope do
+      {:relative, {c, k} = id} ->
+        if Store.get_state(s, c) <= k do
+          :error
+        else
+          case follow_redone(s, id) do
+            nil ->
+              :error
+
+            {it, start} ->
+              case it.parent do
+                {_, _} = pbid ->
+                  if Store.branch(s, pbid) == nil do
+                    :error
+                  else
+                    parent_deleted =
+                      case pbid do
+                        {:item, pid} -> Store.item(s, pid).deleted
+                        _ -> false
+                      end
+
+                    index =
+                      if parent_deleted do
+                        0
+                      else
+                        base =
+                          if it.deleted or not Store.countable?(it) do
+                            0
+                          else
+                            st = if assoc == :after, do: start, else: start + 1
+
+                            case it.content do
+                              {:string, u} -> units_to_index(s, u, st)
+                              _ -> st
+                            end
+                          end
+
+                        base + left_len(s, it.left, 0)
+                      end
+
+                    {:ok, %{index: index, assoc: assoc}}
+                  end
+
+                _ ->
+                  :error
+              end
+          end
+        end
+
+      {:nested, {c, k} = id} ->
+        if Store.get_state(s, c) <= k do
+          :error
+        else
+          case follow_redone(s, id) do
+            {%{content: {:type, _, _}, id: tid}, _} ->
+              bid = {:item, tid}
+              index = if assoc == :after, do: Text.length(s, bid), else: 0
+              {:ok, %{index: index, assoc: assoc}}
+
+            _ ->
+              :error
+          end
+        end
+
+      {:root, name} ->
+        bid = {:root, name}
+
+        case Store.branch(s, bid) do
+          nil -> :error
+          _ -> {:ok, %{index: if(assoc == :after, do: Text.length(s, bid), else: 0), assoc: assoc}}
+        end
+    end
+  end
+
+  defp units_to_index(%{offset_kind: :utf16}, _u, n), do: n
+
+  defp units_to_index(_s, u, n) do
+    n = min(n, div(byte_size(u), 2))
+    byte_size(Content.to_utf8(binary_part(u, 0, n * 2)))
+  end
+
+  defp left_len(_s, nil, acc), do: acc
+
+  defp left_len(s, id, acc) do
+    it = Store.item(s, id)
+    acc = if not it.deleted and Store.countable?(it), do: acc + Text.index_len(s, it), else: acc
+    left_len(s, it.left, acc)
+  end
+
+  # {item, offset within the item} following redone links, or nil for gc'd structs
+  defp follow_redone(s, {_c, k} = id) do
+    case Store.find_start(s, id) do
+      nil ->
+        nil
+
+      {_, sk} = start ->
+        it = Store.item(s, start)
+
+        cond do
+          it.content == {:gc} -> nil
+          it.redone != nil -> follow_redone(s, (fn {rc, rk} -> {rc, rk + (k - sk)} end).(it.redone))
+          true -> {it, k - sk}
+        end
+    end
+  end
+
+  # ------------------------------------------------------------------ codecs
+
+  def encode_v1({scope, assoc}) do
+    IO.iodata_to_binary([scope_bytes(scope), assoc_bytes(assoc)])
+  end
+
+  def encode_v2({{:root, name}, assoc}), do: UpdateV2.frame([1, assoc_bytes(assoc)], [name])
+  def encode_v2({scope, assoc}), do: UpdateV2.frame([scope_bytes(scope), assoc_bytes(assoc)])
+
+  defp scope_bytes({:relative, {c, k}}), do: [0, Lib0.var_uint(c), Lib0.var_uint(k)]
+  defp scope_bytes({:nested, {c, k}}), do: [2, Lib0.var_uint(c), Lib0.var_uint(k)]
+  defp scope_bytes({:root, name}), do: [1, Lib0.var_string(name)]
+
+  defp assoc_bytes(:before), do: <<0x41>>
+  defp assoc_bytes(:after), do: <<0>>
+
+  def decode_v1(bin) do
+    {tag, r} = Lib0.read_var_uint(bin)
+
+    {scope, r} =
+      case tag do
+        0 -> read_id(r, :relative)
+        2 -> read_id(r, :nested)
+        1 -> (fn {n, r} -> {{:root, n}, r} end).(Lib0.read_var_string(r))
+        _ -> throw(:unexpected_value)
+      end
+
+    {scope, read_assoc(r)}
+  end
+
+  def decode_v2(bin) do
+    {r, d} = UpdateV2.unframe(bin)
+    {tag, r} = Lib0.read_var_uint(r)
+
+    {scope, r} =
+      case tag do
+        0 -> read_id(r, :relative)
+        2 -> read_id(r, :nested)
+        1 -> (fn {n, _d} -> {{:root, n}, r} end).(UpdateV2.next_string(d))
+        _ -> throw(:unexpected_value)
+      end
+
+    {scope, read_assoc(r)}
+  end
+
+  defp read_id(r, kind) do
+    {c, r} = Lib0.read_var_uint(r)
+    {k, r} = Lib0.read_var_uint(r)
+    {{kind, {c, k}}, r}
+  end
+
+  defp read_assoc(r) do
+    {v, _} = Lib0.read_var_int(r)
+    if v >= 0, do: :after, else: :before
+  end
+
+  # ------------------------------------------------------------------ JSON
+
+  def to_json({scope, assoc}) do
+    a = if assoc == :before, do: -1, else: 0
+
+    case scope do
+      {:relative, {c, k}} -> ~s({"item":{"client":#{c},"clock":#{k}},"assoc":#{a}})
+      {:nested, {c, k}} -> ~s({"type":{"client":#{c},"clock":#{k}},"assoc":#{a}})
+      {:root, name} -> ~s({"tname":#{JSON.encode!(name)},"assoc":#{a}})
+    end
+  end
+
+  def from_json(json) do
+    case JSON.decode(json) do
+      {:ok, m} when is_map(m) ->
+        if Enum.any?(Map.keys(m), &(&1 not in ["item", "type", "tname", "assoc"])), do: throw(:bad)
+
+        scope =
+          cond do
+            Map.get(m, "item") != nil -> {:relative, json_id(m["item"])}
+            Map.get(m, "tname") != nil -> {:root, json_str(m["tname"])}
+            Map.get(m, "type") != nil -> {:nested, json_id(m["type"])}
+            true -> throw(:bad)
+          end
+
+        assoc =
+          case Map.get(m, "assoc") do
+            nil -> :after
+            0 -> :after
+            -1 -> :before
+            _ -> throw(:bad)
+          end
+
+        {:ok, {scope, assoc}}
+
+      _ ->
+        :error
+    end
+  catch
+    _, _ -> :error
+  end
+
+  defp json_id(%{"client" => c, "clock" => k} = m)
+       when is_integer(c) and c >= 0 and is_integer(k) and k >= 0 and map_size(m) == 2,
+       do: {c, k}
+
+  defp json_id(_), do: throw(:bad)
+
+  defp json_str(s) when is_binary(s), do: s
+  defp json_str(_), do: throw(:bad)
+end

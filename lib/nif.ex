@@ -1141,6 +1141,77 @@ defmodule Yex.Nif do
     "Update {\n blocks: [\n" <> Enum.join(blocks, "\n") <> "\n ],\n delete_set: #{inspect(ds)}\n}"
   end
 
+  # ------------------------------------------------------------------ sticky index
+
+  alias Yex.Pure.Sticky
+
+  defp sticky_ref!(%Yex.StickyIndex{reference: ref}) when is_binary(ref) do
+    Sticky.decode_v1(ref)
+  catch
+    _, _ -> raise ArgumentError, "argument error"
+  end
+
+  defp sticky_ref!(_), do: :erlang.error({:invalid_struct, Yex.StickyIndex})
+
+  def sticky_index_new(%{doc: doc} = t, txn, index, assoc)
+      when assoc in [:before, :after] and is_integer(index) do
+    if not match?(%Yex.Text{}, t) and not match?(%Yex.Array{}, t) and not match?(%Yex.XmlText{}, t) and
+         not match?(%Yex.XmlFragment{}, t) and not match?(%Yex.XmlElement{}, t),
+       do: raise(ArgumentError, "argument error")
+
+    sticky =
+      tr(t, txn, fn s ->
+        b = bid(t)
+        len = Yex.Pure.Text.length(s, b)
+        index = if index < 0, do: len + index, else: index
+        if index < 0, do: nil, else: Sticky.at(s, b, index, assoc)
+      end)
+
+    case sticky do
+      nil -> raise ArgumentError, "argument error"
+      st -> %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: assoc}
+    end
+  end
+
+  def sticky_index_new(_, _, _, _), do: raise(ArgumentError, "argument error")
+
+  def sticky_index_get_offset(%Yex.StickyIndex{doc: doc} = si, txn) do
+    st = sticky_ref!(si)
+    r(doc, txn, fn s -> {Sticky.get_offset(s, st), s} end)
+  end
+
+  def sticky_index_encode(si), do: sticky_index_encode_v1(si)
+  def sticky_index_decode(doc, bin), do: sticky_index_decode_v1(doc, bin)
+
+  def sticky_index_encode_v1(si), do: {:ok, Sticky.encode_v1(sticky_ref!(si))}
+  def sticky_index_encode_v2(si), do: {:ok, Sticky.encode_v2(sticky_ref!(si))}
+
+  def sticky_index_decode_v1(doc, bin) do
+    case guard_decode(fn -> {:ok, Sticky.decode_v1(bin)} end) do
+      {:ok, st} -> %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: :after}
+      err -> err
+    end
+  end
+
+  def sticky_index_decode_v2(doc, bin) do
+    case guard_decode(fn -> {:ok, Sticky.decode_v2(bin)} end) do
+      {:ok, st} -> %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: :after}
+      err -> err
+    end
+  end
+
+  def sticky_index_to_json(si), do: Sticky.to_json(sticky_ref!(si))
+
+  def sticky_index_from_json(json, doc) do
+    case Sticky.from_json(json) do
+      {:ok, {_, assoc} = st} -> {:ok, %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: assoc}}
+      :error -> {:error, :invalid_json}
+    end
+  end
+
+  def sticky_index_assoc(%Yex.StickyIndex{assoc: :before}), do: -1
+  def sticky_index_assoc(%Yex.StickyIndex{assoc: :after}), do: 0
+
   # ------------------------------------------------------------------ snapshots
 
   alias Yex.Pure.Snapshot, as: Snap
