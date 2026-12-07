@@ -1,0 +1,135 @@
+defmodule Yex.Pure.Txn do
+  @moduledoc false
+  alias Yex.Pure.{Store, Update, Events}
+
+  def begin(%Store{} = s, origin, ref) do
+    %{
+      s
+      | txn: %{
+          ref: ref,
+          origin: origin,
+          before_state: s.sv,
+          ds: %{},
+          changed: %{},
+          merge: [],
+          format_cleanup: MapSet.new(),
+          subdocs_added: [],
+          subdocs_removed: [],
+          subdocs_loaded: [],
+          local: true
+        }
+    }
+  end
+
+  def commit(%Store{txn: nil} = s), do: s
+
+  def commit(%Store{txn: t} = s) do
+    ds = Store.normalize_ds(t.ds)
+    s = %{s | txn: %{t | ds: ds}}
+    after_state = s.sv
+
+    s = if MapSet.size(t.format_cleanup) > 0, do: Yex.Pure.Text.cleanup_formatting(s), else: s
+    t = s.txn
+    ds = Store.normalize_ds(t.ds)
+    s = %{s | txn: %{t | ds: ds}}
+
+    changed? = after_state != t.before_state or ds != %{}
+
+    # observer events (computed before gc)
+    s = Events.emit(s)
+
+    # update messages
+    update =
+      if changed? and has_subs?(s, [:update_v1, :update_v2]) do
+        Update.encode_txn_update(s, t.before_state, ds)
+      end
+
+    # gc + merge
+    s = if s.skip_gc, do: s, else: Store.gc_ds(s, ds)
+    s = merge_all(s, t, ds, after_state)
+
+    s = %{s | txn: nil}
+
+    if changed? do
+      notify(s, :update_v1, fn -> update end, t.origin)
+      notify(s, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
+
+      if has_subs?(s, [:transaction_cleanup]) do
+        ev = %Yex.TransactionCleanupEvent{
+          before_state: t.before_state,
+          after_state: after_state,
+          delete_set: ds_to_public(ds)
+        }
+
+        notify(s, :transaction_cleanup, fn -> ev end, t.origin)
+      end
+    end
+
+    s = Yex.Pure.Subdocs.after_commit(s, t)
+    s
+  end
+
+  def ds_to_public(ds), do: Map.new(ds, fn {c, r} -> {c, Enum.map(r, fn {k, l} -> {k, l} end)} end)
+
+  defp merge_all(s, t, ds, after_state) do
+    s =
+      Enum.reduce(ds, s, fn {client, ranges}, s ->
+        Enum.reduce(ranges, s, fn {k, l}, s ->
+          ids =
+            Store.client_structs_from(s, client, k)
+            |> Enum.take_while(fn {_, ck} -> ck < k + l + 1 end)
+
+          Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
+        end)
+      end)
+
+    s =
+      Enum.reduce(after_state, s, fn {client, clock}, s ->
+        before = Map.get(t.before_state, client, 0)
+
+        if before != clock do
+          ids = Store.client_structs_from(s, client, max(before - 1, 0))
+          Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
+        else
+          s
+        end
+      end)
+
+    Enum.reduce(t.merge, s, fn {c, k}, s ->
+      case Store.find_start(s, {c, k}) do
+        nil ->
+          s
+
+        start ->
+          it = Store.item(s, start)
+          {_, sk} = start
+          next = {c, sk + it.len}
+          s = if Map.has_key?(s.items, next), do: Store.try_merge_left(s, next), else: s
+
+          case Store.find_start(s, {c, k}) do
+            nil -> s
+            st -> Store.try_merge_left(s, st)
+          end
+      end
+    end)
+  end
+
+  def has_subs?(s, kinds), do: Enum.any?(s.subs, fn {_, sub} -> sub.kind in kinds end)
+
+  def notify(s, kind, payload_fun, origin) do
+    subs = Enum.filter(s.subs, fn {_, sub} -> sub.kind == kind end) |> Enum.sort_by(&elem(&1, 0))
+
+    if subs != [] do
+      payload = payload_fun.()
+
+      Enum.each(subs, fn {_, sub} ->
+        deliver(sub, {kind, payload, origin, sub.metadata})
+      end)
+    end
+
+    :ok
+  end
+
+  def deliver(%{buffer: nil, pid: pid}, msg), do: send(pid, msg)
+  def deliver(%{buffer: buffer}, msg), do: Yex.Pure.EventBuffer.push(buffer, msg)
+end

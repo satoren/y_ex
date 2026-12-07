@@ -1,501 +1,681 @@
 defmodule Yex.Nif do
   @moduledoc false
-  # Do not use directly
+  # Pure Elixir replacement of the former Rust NIF. Same function names and arities, so
+  # the public modules keep calling `Yex.Nif.*`. Functions that are not implemented yet
+  # raise `Yex.Pure.NotImplementedError` (see the bottom of the module).
 
-  version = Mix.Project.config()[:version]
+  alias Yex.Pure.{DocProc, Store, Types, Text, Update, Lib0}
 
-  force_build =
-    if System.get_env("RUSTLER_PRECOMPILATION_YEX_BUILD") != nil do
-      [force_build: System.get_env("RUSTLER_PRECOMPILATION_YEX_BUILD") in ["1", "true"]]
-    else
-      []
-    end
-
-  use RustlerPrecompiled,
-      [
-        otp_app: :y_ex,
-        crate: "yex",
-        base_url: "https://github.com/satoren/y_ex/releases/download/v#{version}",
-        version: version,
-        # Set explicitly so the release does not depend on the rustler_precompiled default
-        # (2.15 and 2.16 before 0.7.0). Keep in sync with the release workflow's matrix.
-        # 2.15 loads on OTP 22 and later.
-        nif_versions: ["2.15"]
-      ] ++ force_build
-
-  # Inputs above this take the DirtyCpu twins. Dirty CPU schedulers are a fixed pool
-  # (one per normal scheduler by default) and a call holds a slot for its whole
-  # duration, so keeping small updates off it stops them queueing behind large
-  # applies. 16_384 is the largest power of two below the smallest map update whose
-  # normal-scheduler median passes 1 ms (26.8 KB). See benchmark/dirty_cutoff.exs.
   def dirty_cutoff(), do: 16_384
-
-  # The encoders and to_json readers cost what the document costs, which Elixir cannot
-  # measure before the call. Their normal NIFs check the doc's item count (the sum of its
-  # state vector, O(clients)) under their own read transaction and return :dirty without
-  # doing the work above these limits; callers then use the DirtyCpu twin. The encode
-  # limit is the largest power of two below the smallest item count whose normal-scheduler
-  # median passes 1 ms (20_000), and the JSON limit follows the same rule for map_to_json
-  # (2_000). Arrays are about 20x cheaper per item and share the JSON limit to keep one
-  # rule. See benchmark/dirty_encoders.exs.
   def dirty_encode_items(), do: 16_384
   def dirty_json_items(), do: 1_024
-
-  # The XML children readers return :dirty without reading above this many children; callers
-  # then use the DirtyCpu twin. The largest power of two below the smallest child count whose
-  # normal-scheduler median passes 1 ms (4_000).
   def dirty_xml_children(), do: 2_048
-
-  # map_clear deletes every entry and nested item, and its auto-commit builds one
-  # observer event entry per removed key, so it also costs what the document costs. Its
-  # normal NIF returns :dirty above this many doc items. With observe and observe_deep
-  # attached, the smallest item count whose normal-scheduler median passes 1 ms is about
-  # 500 (about 2_250 with no observers). See benchmark/dirty_map_clear.exs.
   def dirty_clear_items(), do: 256
 
-  def doc_new(), do: :erlang.nif_error(:nif_not_loaded)
-  def doc_with_options(_option), do: :erlang.nif_error(:nif_not_loaded)
-  def doc_get_or_insert_text(_doc, _cur_txn, _name), do: :erlang.nif_error(:nif_not_loaded)
-  def doc_get_or_insert_array(_doc, _cur_txn, _name), do: :erlang.nif_error(:nif_not_loaded)
-  def doc_get_or_insert_map(_doc, _cur_txn, _name), do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_get_or_insert_xml_fragment(_doc, _cur_txn, _name),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_root_refs(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_monitor_update_v1(_doc, _cur_txn, _pid, _metadata, _buffer),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_monitor_update_v2(_doc, _cur_txn, _pid, _metadata, _buffer),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_monitor_subdocs(_doc, _cur_txn, _pid, _metadata),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_monitor_transaction_cleanup(_doc, _cur_txn, _pid, _metadata),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_monitor_destroy(_doc, _cur_txn, _pid, _metadata),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_subdocs(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_client_id(_doc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_guid(_doc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_collection_id(_doc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_skip_gc(_doc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_auto_load(_doc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_should_load(_doc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_offset_kind(_doc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_force_gc(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def doc_load(_doc), do: :erlang.nif_error(:nif_not_loaded)
-  def doc_destroy(_doc), do: :erlang.nif_error(:nif_not_loaded)
-
-  def sub_unsubscribe(_sub, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def doc_begin_transaction(_doc, _origin), do: :erlang.nif_error(:nif_not_loaded)
-  def commit_transaction(_txn, _origin), do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_insert(_text, _cur_txn, _index, _content), do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_insert_with_attributes(_text, _cur_txn, _index, _content, _attr),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_insert_embed(_text, _cur_txn, _index, _embed),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_insert_embed_with_attributes(_text, _cur_txn, _index, _embed, _attr),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_quote(_text, _cur_txn, _index, _len), do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_apply_delta(_text, _cur_txn, _delta),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_to_delta(_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_to_delta_with_snapshots(_text, _cur_txn, _snapshot, _prev_snapshot),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def text_delete(_text, _cur_txn, _index, _len), do: :erlang.nif_error(:nif_not_loaded)
-  def text_format(_text, _cur_txn, _index, _len, _attr), do: :erlang.nif_error(:nif_not_loaded)
-  def text_to_string(_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def text_length(_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def array_insert(_array, _cur_txn, _index, _value), do: :erlang.nif_error(:nif_not_loaded)
-  def array_insert_list(_array, _cur_txn, _index, _values), do: :erlang.nif_error(:nif_not_loaded)
-
-  def array_insert_and_get(_array, _cur_txn, _index, _value),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def array_length(_array, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def array_to_list(_array, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def array_slice(_array, _cur_txn, _start_index, _amount, _step),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def array_get(_array, _cur_txn, _index), do: :erlang.nif_error(:nif_not_loaded)
-
-  def array_delete_range(_array, _cur_txn, _index, _length),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def array_quote(_array, _cur_txn, _index, _len), do: :erlang.nif_error(:nif_not_loaded)
-
-  def array_to_json(_array, _cur_txn, _item_limit), do: :erlang.nif_error(:nif_not_loaded)
-  def array_to_json_dirty(_array, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def map_set(_map, _cur_txn, _key, _value), do: :erlang.nif_error(:nif_not_loaded)
-  def map_size(_map, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def map_get(_map, _cur_txn, _key), do: :erlang.nif_error(:nif_not_loaded)
-  def map_contains_key(_map, _cur_txn, _key), do: :erlang.nif_error(:nif_not_loaded)
-  def map_delete(_map, _cur_txn, _key), do: :erlang.nif_error(:nif_not_loaded)
-  def map_clear(_map, _cur_txn, _item_limit), do: :erlang.nif_error(:nif_not_loaded)
-  def map_clear_dirty(_map, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def map_to_map(_map, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def map_keys(_map, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def map_values(_map, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def map_to_json(_map, _cur_txn, _item_limit), do: :erlang.nif_error(:nif_not_loaded)
-  def map_to_json_dirty(_map, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def map_link(_map, _cur_txn, _key), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_insert(_xml_fragment, _cur_txn, _index, _content),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_insert_and_get(_xml_fragment, _cur_txn, _index, _content),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_delete_range(_xml_fragment, _cur_txn, _index, _length),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_get(_xml_fragment, _cur_txn, _index), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_fragment_to_string(_xml_fragment, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_fragment_length(_xml_fragment, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_tree_walker(_xml_fragment, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_element_tree_walker(_xml_element, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_children(_xml_fragment, _cur_txn, _child_limit),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_children_dirty(_xml_fragment, _cur_txn),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_children(_xml_element, _cur_txn, _child_limit),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_children_dirty(_xml_element, _cur_txn),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_child_index(_xml_fragment, _cur_txn, _node),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_child_index(_xml_element, _cur_txn, _node),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_query_selector(_xml_fragment, _cur_txn, _tag, _first_only),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_query_selector(_xml_element, _cur_txn, _tag, _first_only),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_insert_attribute(_xml_text, _cur_txn, _key, _value),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_remove_attribute(_xml_text, _cur_txn, _key),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_get_attribute(_xml_text, _cur_txn, _key), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_text_get_attributes(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_fragment_parent(_xml_fragment, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_insert(_xml_element, _cur_txn, _index, _content),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_insert_and_get(_xml_element, _cur_txn, _index, _content),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_delete_range(_xml_element, _cur_txn, _index, _length),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_get(_xml_element, _cur_txn, _index), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_element_length(_xml_element, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_insert_attribute(_xml_element, _cur_txn, _key, _value),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_remove_attribute(_xml_element, _cur_txn, _key),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_get_attribute(_xml_element, _cur_txn, _key),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_get_tag(_xml_element, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_element_get_attributes(_xml_element, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_element_next_sibling(_xml_element, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_element_prev_sibling(_xml_element, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_element_to_string(_xml_element, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_element_parent(_xml_element, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_insert(_xml_text, _cur_txn, _index, _content),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_insert_with_attributes(_xml_text, _cur_txn, _index, _content, _attr),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_insert_embed(_xml_text, _cur_txn, _index, _embed),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_insert_embed_with_attributes(_xml_text, _cur_txn, _index, _embed, _attr),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_delete(_xml_text, _cur_txn, _index, _length),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_format(_xml_text, _cur_txn, _index, _length, _attr),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_apply_delta(_xml_text, _cur_txn, _delta), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_text_length(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_next_sibling(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_text_prev_sibling(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_text_to_delta(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_to_delta_with_snapshots(_xml_text, _cur_txn, _snapshot, _prev_snapshot),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_to_string(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def xml_text_parent(_xml_text, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def xml_text_quote(_xml_text, _cur_txn, _index, _len), do: :erlang.nif_error(:nif_not_loaded)
-
-  def shared_type_observe(_map, _cur_txn, _pid, _ref, _metadata),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def shared_type_observe_deep(_map, _cur_txn, _pid, _ref, _metadata),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def shared_type_branch_id(_shared_type), do: :erlang.nif_error(:nif_not_loaded)
-  def shared_type_alive(_shared_type, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def shared_type_resolve(_doc, _cur_txn, _branch_id),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_new(_shared_type, _cur_txn, _index, _assoc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_get_offset(_sticky_index, _cur_txn),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_encode(sticky_index),
-    do: sticky_index_encode_v1(sticky_index)
-
-  def sticky_index_decode(doc, binary),
-    do: sticky_index_decode_v1(doc, binary)
-
-  def sticky_index_to_json(_sticky_index),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_from_json(_json, _doc),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_assoc(_sticky_index),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_encode_v1(_sticky_index),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_decode_v1(_doc, _binary),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_encode_v2(_sticky_index),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sticky_index_decode_v2(_doc, _binary),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_vector_v1(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_as_update_v1(_doc, _cur_txn, _diff, _item_limit),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_as_update_v1_dirty(_doc, _cur_txn, _diff),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_diff_and_state_vector_v1(_doc, _cur_txn, _remote_sv, _item_limit),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_diff_and_state_vector_v1_dirty(_doc, _cur_txn, _remote_sv),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def apply_update_v1(_doc, _cur_txn, _update), do: :erlang.nif_error(:nif_not_loaded)
-  def apply_update_v1_dirty(_doc, _cur_txn, _update), do: :erlang.nif_error(:nif_not_loaded)
-  def merge_updates_v1(_updates), do: :erlang.nif_error(:nif_not_loaded)
-  def merge_updates_v1_dirty(_updates), do: :erlang.nif_error(:nif_not_loaded)
-  def update_debug_v1(_update), do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_vector_v2(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_as_update_v2(_doc, _cur_txn, _diff, _item_limit),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_as_update_v2_dirty(_doc, _cur_txn, _diff),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def apply_update_v2(_doc, _cur_txn, _update), do: :erlang.nif_error(:nif_not_loaded)
-  def apply_update_v2_dirty(_doc, _cur_txn, _update), do: :erlang.nif_error(:nif_not_loaded)
-  def merge_updates_v2(_updates), do: :erlang.nif_error(:nif_not_loaded)
-  def merge_updates_v2_dirty(_updates), do: :erlang.nif_error(:nif_not_loaded)
-  def update_debug_v2(_update), do: :erlang.nif_error(:nif_not_loaded)
-
-  def diff_update_v1(_update, _sv), do: :erlang.nif_error(:nif_not_loaded)
-  def diff_update_v1_dirty(_update, _sv), do: :erlang.nif_error(:nif_not_loaded)
-  def diff_update_v2(_update, _sv), do: :erlang.nif_error(:nif_not_loaded)
-  def diff_update_v2_dirty(_update, _sv), do: :erlang.nif_error(:nif_not_loaded)
-  def encode_state_vector_from_update_v1(_update), do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_vector_from_update_v1_dirty(_update),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_vector_from_update_v2(_update), do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_state_vector_from_update_v2_dirty(_update),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def convert_update_format_v1_to_v2(_update), do: :erlang.nif_error(:nif_not_loaded)
-  def convert_update_format_v1_to_v2_dirty(_update), do: :erlang.nif_error(:nif_not_loaded)
-  def convert_update_format_v2_to_v1(_update), do: :erlang.nif_error(:nif_not_loaded)
-  def convert_update_format_v2_to_v1_dirty(_update), do: :erlang.nif_error(:nif_not_loaded)
-  def parse_update_meta_v1(_update), do: :erlang.nif_error(:nif_not_loaded)
-  def parse_update_meta_v1_dirty(_update), do: :erlang.nif_error(:nif_not_loaded)
-  def parse_update_meta_v2(_update), do: :erlang.nif_error(:nif_not_loaded)
-  def parse_update_meta_v2_dirty(_update), do: :erlang.nif_error(:nif_not_loaded)
-  def decode_state_vector(_state_vector), do: :erlang.nif_error(:nif_not_loaded)
-  def decode_state_vector_dirty(_state_vector), do: :erlang.nif_error(:nif_not_loaded)
-
-  def get_pending_update_v1(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def get_pending_ds_v1(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def prune_pending_v1(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-  def transaction_snapshot(_doc, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def transaction_encode_state_from_snapshot_v1(_doc, _cur_txn, _snapshot),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def transaction_encode_state_from_snapshot_v2(_doc, _cur_txn, _snapshot),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def snapshot_decode_v1(_bytes), do: :erlang.nif_error(:nif_not_loaded)
-  def snapshot_decode_v2(_bytes), do: :erlang.nif_error(:nif_not_loaded)
-  def snapshot_encode_v1(_reference), do: :erlang.nif_error(:nif_not_loaded)
-  def snapshot_encode_v2(_reference), do: :erlang.nif_error(:nif_not_loaded)
-
-  def transaction_json_path_all(_doc, _cur_txn, _path),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sync_message_decode_v1(_message), do: :erlang.nif_error(:nif_not_loaded)
-  def sync_message_encode_v1(_message), do: :erlang.nif_error(:nif_not_loaded)
-  def sync_messages_encode_v1(_messages), do: :erlang.nif_error(:nif_not_loaded)
-
-  def sync_step1_replies_encode_v1(_diff, _state_vector, _awareness_update),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def awareness_message_encode_v1(_update), do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_sync_step1_response_v1(_doc, _current_txn, _sv_payload, _awareness, _item_limit),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_sync_step1_response_v1_dirty(_doc, _current_txn, _sv_payload, _awareness),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def encode_awareness_reply_v1(_awareness), do: :erlang.nif_error(:nif_not_loaded)
-
-  def apply_sync_update_payload_v1(_doc, _cur_txn, _payload),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def apply_sync_update_payload_v1_dirty(_doc, _cur_txn, _payload),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def sync_message_decode_v2(_message), do: :erlang.nif_error(:nif_not_loaded)
-  def sync_message_encode_v2(_message), do: :erlang.nif_error(:nif_not_loaded)
-
-  def awareness_new(_doc), do: :erlang.nif_error(:nif_not_loaded)
-  def awareness_client_id(_awareness), do: :erlang.nif_error(:nif_not_loaded)
-  def awareness_get_client_ids(_awareness), do: :erlang.nif_error(:nif_not_loaded)
-  def awareness_get_states(_awareness), do: :erlang.nif_error(:nif_not_loaded)
-
-  def awareness_get_local_state(_awareness), do: :erlang.nif_error(:nif_not_loaded)
-  def awareness_set_local_state(_awareness, _map), do: :erlang.nif_error(:nif_not_loaded)
-  def awareness_clean_local_state(_awareness), do: :erlang.nif_error(:nif_not_loaded)
-
-  def awareness_monitor_update(_awareness, _pid, _metadata, _buffer),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def awareness_monitor_change(_awareness, _pid, _metadata, _buffer),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def event_buffer_new(), do: :erlang.nif_error(:nif_not_loaded)
-  def event_buffer_take(_buffer), do: :erlang.nif_error(:nif_not_loaded)
-  def event_buffer_size(_buffer), do: :erlang.nif_error(:nif_not_loaded)
-  def event_buffer_clear(_buffer), do: :erlang.nif_error(:nif_not_loaded)
-
-  def awareness_encode_update_v1(_awareness, _clients), do: :erlang.nif_error(:nif_not_loaded)
-
-  def awareness_apply_update_v1(_awareness, _update, _origin),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def awareness_remove_states(_awareness, _clients), do: :erlang.nif_error(:nif_not_loaded)
-
-  def undo_manager_new(_doc, _scope), do: :erlang.nif_error(:nif_not_loaded)
-
-  def undo_manager_new_with_options(_doc, _scope, _options),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def undo_manager_include_origin(_undo_manager, _origin), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_undo(_undo_manager), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_redo(_undo_manager), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_can_undo(_undo_manager), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_can_redo(_undo_manager), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_expand_scope(_undo_manager, _scope), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_exclude_origin(_undo_manager, _origin), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_stop_capturing(_undo_manager), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_clear(_undo_manager), do: :erlang.nif_error(:nif_not_loaded)
-
-  def undo_manager_observe(_undo_manager, _pid, _ref, _metadata),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def undo_manager_undo_stack_size(_undo_manager), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_redo_stack_size(_undo_manager), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_get_meta(_undo_manager, _item), do: :erlang.nif_error(:nif_not_loaded)
-  def undo_manager_put_meta(_undo_manager, _item, _meta), do: :erlang.nif_error(:nif_not_loaded)
-
-  def weak_string(_weak, _cur_txn), do: :erlang.nif_error(:nif_not_loaded)
-
-  def weak_unquote(_weak, _cur_txn),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def weak_deref(_weak, _cur_txn),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def weak_as_prelim(_weak, _cur_txn),
-    do: :erlang.nif_error(:nif_not_loaded)
-
-  def normalize_number(_number),
-    do: :erlang.nif_error(:nif_not_loaded)
+  @max_client_id 9_007_199_254_740_991
+
+  # ------------------------------------------------------------------ helpers
+
+  defp w(%Yex.Doc{reference: pid}, txn, fun), do: DocProc.write(pid, txn, fun)
+  defp r(%Yex.Doc{reference: pid}, txn, fun), do: DocProc.read(pid, txn, fun)
+
+  defp deleted_msg(%Yex.Text{}), do: "Text has been deleted"
+  defp deleted_msg(%Yex.Array{}), do: "Array has been deleted"
+  defp deleted_msg(%Yex.Map{}), do: "Map has been deleted"
+  defp deleted_msg(%Yex.XmlFragment{}), do: "XmlFragment has been deleted"
+  defp deleted_msg(%Yex.XmlElement{}), do: "XmlElement has been deleted"
+  defp deleted_msg(%Yex.XmlText{}), do: "XmlText has been deleted"
+  defp deleted_msg(%Yex.WeakLink{}), do: "WeakLink has been deleted"
+  defp deleted_msg(_), do: "Shared type has been deleted"
+
+  @doc false
+  def ensure_alive(s, t) do
+    bid = bid(t)
+
+    case bid do
+      {:root, name} ->
+        case Store.branch(s, bid) do
+          nil -> elem(Store.get_or_create_root(s, name, kind_of(t)), 0)
+          _ -> s
+        end
+
+      {:item, id} ->
+        case {Store.branch(s, bid), Store.get_item(s, id)} do
+          {nil, _} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
+          {_, %{deleted: true}} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
+          {_, nil} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
+          _ -> s
+        end
+    end
+  end
+
+  @doc false
+  def bid(%{reference: ref}), do: Yex.Pure.Ref.decode(ref)
+
+  defp kind_of(%Yex.Text{}), do: :text
+  defp kind_of(%Yex.Array{}), do: :array
+  defp kind_of(%Yex.Map{}), do: :map
+  defp kind_of(%Yex.XmlFragment{}), do: :xml_fragment
+  defp kind_of(%Yex.XmlElement{}), do: :xml_element
+  defp kind_of(%Yex.XmlText{}), do: :xml_text
+  defp kind_of(_), do: :undefined
+
+  # write on a shared type: fun.(s) -> {reply, s}
+  defp tw(%{doc: doc} = t, txn, fun) do
+    w(doc, txn, fn s ->
+      s = ensure_alive(s, t)
+      fun.(s)
+    end)
+  end
+
+  defp tr(%{doc: doc} = t, txn, fun) do
+    r(doc, txn, fn s ->
+      s = ensure_alive(s, t)
+      {fun.(s), s}
+    end)
+  end
+
+  defp norm_insert_index(len, index) when index < 0, do: max(0, min(len, len + index + 1))
+  defp norm_insert_index(len, index), do: max(0, min(len, index))
+
+  defp norm_index(len, index) when index < 0, do: len + index
+  defp norm_index(_len, index), do: index
+
+  defp capped(len, index, length) do
+    index = norm_index(len, index)
+    remaining = max(len - max(index, 0), 0)
+    actual = min(length, remaining)
+    if actual <= 0 or index < 0, do: nil, else: {index, actual}
+  end
+
+  defp encoding_error(msg), do: {:error, {:encoding_exception, msg}}
+
+  defp guard_decode(fun) do
+    fun.()
+  rescue
+    e in [MatchError, FunctionClauseError, CaseClauseError, ArgumentError] ->
+      encoding_error(Exception.message(e))
+  catch
+    :throw, reason -> encoding_error(inspect(reason))
+  end
+
+  # ------------------------------------------------------------------ doc
+
+  def doc_new() do
+    new_doc(%{client_id: :rand.uniform(4_294_967_295), guid: uuid()})
+  end
+
+  def doc_with_options(%Yex.Doc.Options{} = o) do
+    client_id =
+      case o.client_id do
+        nil -> :rand.uniform(4_294_967_295)
+        c when is_integer(c) and c >= 0 and c <= @max_client_id -> c
+        _ -> raise ArgumentError, "client_id must be in 0..9007199254740991"
+      end
+
+    new_doc(%{
+      client_id: client_id,
+      guid: o.guid || uuid(),
+      collection_id: o.collection_id,
+      offset_kind: o.offset_kind || :bytes,
+      skip_gc: o.skip_gc || false,
+      auto_load: o.auto_load || false,
+      should_load: if(o.should_load == nil, do: true, else: o.should_load)
+    })
+  end
+
+  defp new_doc(opts) do
+    pid = DocProc.start(opts)
+    %Yex.Doc{reference: pid, worker_pid: nil}
+  end
+
+  defp uuid do
+    <<a::32, b::16, c::16, d::16, e::48>> = :crypto.strong_rand_bytes(16)
+
+    :io_lib.format("~8.16.0b-~4.16.0b-4~3.16.0b-~4.16.0b-~12.16.0b", [
+      a,
+      b,
+      Bitwise.band(c, 0x0FFF),
+      Bitwise.bor(Bitwise.band(d, 0x3FFF), 0x8000),
+      e
+    ])
+    |> IO.iodata_to_binary()
+  end
+
+  defp get_root(doc, txn, name, kind, mod) do
+    w(doc, txn, fn s ->
+      {s, bid} = Store.get_or_create_root(s, name, kind)
+      {struct(mod, doc: doc, reference: Yex.Pure.Ref.encode(bid)), s}
+    end)
+  end
+
+  def doc_get_or_insert_text(doc, txn, name), do: get_root(doc, txn, name, :text, Yex.Text)
+  def doc_get_or_insert_array(doc, txn, name), do: get_root(doc, txn, name, :array, Yex.Array)
+  def doc_get_or_insert_map(doc, txn, name), do: get_root(doc, txn, name, :map, Yex.Map)
+
+  def doc_get_or_insert_xml_fragment(doc, txn, name),
+    do: get_root(doc, txn, name, :xml_fragment, Yex.XmlFragment)
+
+  def doc_root_refs(doc, txn) do
+    r(doc, txn, fn s ->
+      refs =
+        s.branches
+        |> Enum.flat_map(fn
+          {{:root, name}, b} ->
+            kind = if b.kind == :undefined, do: :untyped, else: b.kind
+            [{name, kind}]
+
+          _ ->
+            []
+        end)
+
+      {refs, s}
+    end)
+  end
+
+  def doc_client_id(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.client_id, s} end)
+  def doc_guid(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.guid, s} end)
+
+  def doc_collection_id(%Yex.Doc{reference: pid}),
+    do: DocProc.raw(pid, fn s -> {s.collection_id || "", s} end)
+
+  def doc_skip_gc(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.skip_gc, s} end)
+  def doc_auto_load(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.auto_load, s} end)
+  def doc_should_load(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.should_load, s} end)
+  def doc_offset_kind(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.offset_kind, s} end)
+
+  def doc_force_gc(doc, txn) do
+    w(doc, txn, fn s ->
+      ds = Store.ds_from_store(s)
+      ds = if s.txn, do: subtract_ds(ds, s.txn.ds), else: ds
+      {:ok, Store.gc_ds(s, ds)}
+    end)
+  end
+
+  defp subtract_ds(ds, txn_ds) do
+    # keep it simple: skip clients touched by the current transaction
+    Map.drop(ds, Map.keys(txn_ds))
+  end
+
+  def doc_begin_transaction(%Yex.Doc{reference: pid}, origin),
+    do: DocProc.call(pid, {:begin, origin})
+
+  def commit_transaction({:yex_txn, pid, ref}, _origin) do
+    DocProc.call(pid, {:commit, ref})
+    :ok
+  end
+
+  def commit_transaction(_, _), do: :ok
+
+  # ------------------------------------------------------------------ subscriptions
+
+  defp subscribe(doc, txn, kind, pid, metadata, buffer, extra \\ %{}) do
+    {:ok, sub_id} =
+      w(doc, txn, fn s ->
+        id = s.next_sub
+        sub = Map.merge(%{kind: kind, pid: pid, metadata: metadata, buffer: buffer}, extra)
+        {{:ok, id}, %{s | subs: Map.put(s.subs, id, sub), next_sub: id + 1}}
+      end)
+
+    {:ok, %Yex.Subscription{reference: sub_id, doc: doc}}
+  end
+
+  # observers register under a read transaction (they raise while another process
+  # holds a transaction), like the NIF did.
+  defp subscribe_read(doc, txn, t, kind, pid, metadata, extra) do
+    r(doc, txn, fn s -> {ensure_alive(s, t), s} end)
+
+    {:ok, sub_id} =
+      DocProc.raw(doc.reference, fn s ->
+        id = s.next_sub
+        sub = Map.merge(%{kind: kind, pid: pid, metadata: metadata, buffer: nil}, extra)
+        {{:ok, id}, %{s | subs: Map.put(s.subs, id, sub), next_sub: id + 1}}
+      end)
+
+    {:ok, %Yex.Subscription{reference: sub_id, doc: doc}}
+  end
+
+  def doc_monitor_update_v1(doc, txn, pid, metadata, buffer),
+    do: subscribe(doc, txn, :update_v1, pid, metadata, buffer)
+
+  def doc_monitor_update_v2(doc, txn, pid, metadata, buffer),
+    do: subscribe(doc, txn, :update_v2, pid, metadata, buffer)
+
+  def doc_monitor_subdocs(doc, txn, pid, metadata),
+    do: subscribe(doc, txn, :subdocs, pid, metadata, nil)
+
+  def doc_monitor_transaction_cleanup(doc, txn, pid, metadata),
+    do: subscribe(doc, txn, :transaction_cleanup, pid, metadata, nil)
+
+  def doc_monitor_destroy(doc, txn, pid, metadata),
+    do: subscribe(doc, txn, :destroy, pid, metadata, nil)
+
+  def sub_unsubscribe(%Yex.Subscription{reference: id, doc: doc}, _txn) do
+    DocProc.raw(doc.reference, fn s -> {:ok, %{s | subs: Map.delete(s.subs, id)}} end)
+  end
+
+  def shared_type_observe(%{doc: doc} = t, txn, pid, ref, metadata) do
+    {:ok, sub} =
+      subscribe_read(doc, txn, t, :observe, pid, metadata, %{target: bid(t), ref: ref, doc: doc})
+
+    sub
+  end
+
+  def shared_type_observe_deep(%{doc: doc} = t, txn, pid, ref, metadata) do
+    {:ok, sub} =
+      subscribe_read(doc, txn, t, :observe_deep, pid, metadata, %{target: bid(t), ref: ref, doc: doc})
+
+    sub
+  end
+
+  # ------------------------------------------------------------------ text
+
+  def text_insert(t, txn, index, content) do
+    tw(t, txn, fn s ->
+      idx = norm_insert_index(Text.length(s, bid(t)), index)
+      {:ok, Text.insert(s, bid(t), idx, content)}
+    end)
+  end
+
+  def text_insert_with_attributes(t, txn, index, content, attr) do
+    tw(t, txn, fn s ->
+      idx = norm_insert_index(Text.length(s, bid(t)), index)
+      {:ok, Text.insert(s, bid(t), idx, content, Text.to_attrs(attr))}
+    end)
+  end
+
+  def text_insert_embed(t, txn, index, embed), do: text_insert_embed_with_attributes(t, txn, index, embed, %{})
+
+  def text_insert_embed_with_attributes(t, txn, index, embed, attr) do
+    tw(t, txn, fn s ->
+      idx = norm_insert_index(Text.length(s, bid(t)), index)
+      ops = if idx > 0, do: [{:retain, idx, %{}}], else: []
+      ops = ops ++ [{:insert, Text.embed_input(embed), Text.to_attrs(attr)}]
+      {:ok, Text.apply_ops(s, bid(t), ops)}
+    end)
+  end
+
+  def text_delete(t, txn, index, len) do
+    tw(t, txn, fn s ->
+      case capped(Text.length(s, bid(t)), index, len) do
+        nil -> {:ok, s}
+        {i, l} -> {:ok, Text.delete(s, bid(t), i, l)}
+      end
+    end)
+  end
+
+  def text_format(t, txn, index, len, attr) do
+    tw(t, txn, fn s ->
+      case capped(Text.length(s, bid(t)), index, len) do
+        nil -> {:ok, s}
+        {i, l} -> {:ok, Text.format(s, bid(t), i, l, Text.to_attrs(attr))}
+      end
+    end)
+  end
+
+  def text_apply_delta(t, txn, delta) do
+    tw(t, txn, fn s -> {:ok, Text.apply_delta(s, bid(t), delta)} end)
+  end
+
+  def text_to_delta(t, txn), do: tr(t, txn, fn s -> Text.to_delta(s, t.doc, bid(t)) end)
+  def text_to_string(t, txn), do: tr(t, txn, fn s -> Text.to_string(s, bid(t)) end)
+  def text_length(t, txn), do: tr(t, txn, fn s -> Text.length(s, bid(t)) end)
+
+  # ------------------------------------------------------------------ array
+
+  def array_insert(a, txn, index, value) do
+    input = Types.to_input(value)
+
+    tw(a, txn, fn s ->
+      idx = norm_insert_index(Types.list_length(s, bid(a)), index)
+      {:ok, Types.list_insert(s, bid(a), idx, [input])}
+    end)
+  end
+
+  def array_insert_list(a, txn, index, values) do
+    inputs = Enum.map(values, &{:any, Types.to_any!(&1)})
+
+    tw(a, txn, fn s ->
+      idx = norm_insert_index(Types.list_length(s, bid(a)), index)
+      {:ok, Types.list_insert(s, bid(a), idx, inputs)}
+    end)
+  end
+
+  def array_insert_and_get(a, txn, index, value) do
+    input = Types.to_input(value)
+
+    tw(a, txn, fn s ->
+      idx = norm_insert_index(Types.list_length(s, bid(a)), index)
+      s = Types.list_insert(s, bid(a), idx, [input])
+      {it, off} = Types.list_get(s, bid(a), idx)
+      {Types.out_value(s, a.doc, it, off), s}
+    end)
+  end
+
+  def array_length(a, txn), do: tr(a, txn, fn s -> Types.list_length(s, bid(a)) end)
+  def array_to_list(a, txn), do: tr(a, txn, fn s -> Types.list_values(s, a.doc, bid(a)) end)
+
+  def array_slice(a, txn, start, amount, step) do
+    tr(a, txn, fn s ->
+      Types.list_values(s, a.doc, bid(a))
+      |> Enum.drop(start)
+      |> Enum.take(amount)
+      |> Enum.take_every(step)
+    end)
+  end
+
+  def array_get(a, txn, index) do
+    tr(a, txn, fn s ->
+      idx = norm_index(Types.list_length(s, bid(a)), index)
+
+      case Types.list_get(s, bid(a), idx) do
+        nil -> :error
+        {it, off} -> {:ok, Types.out_value(s, a.doc, it, off)}
+      end
+    end)
+  end
+
+  def array_delete_range(a, txn, index, length) do
+    tw(a, txn, fn s ->
+      case capped(Types.list_length(s, bid(a)), index, length) do
+        nil -> {:ok, s}
+        {i, l} -> {:ok, Types.list_delete(s, bid(a), i, l)}
+      end
+    end)
+  end
+
+  def array_to_json(a, txn, _limit), do: tr(a, txn, fn s -> Types.to_json(s, bid(a)) end)
+  def array_to_json_dirty(a, txn), do: array_to_json(a, txn, nil)
+
+  # ------------------------------------------------------------------ map
+
+  def map_set(m, txn, key, value) do
+    input = Types.to_input(value)
+    tw(m, txn, fn s -> {:ok, Types.map_set(s, bid(m), key, input)} end)
+  end
+
+  def map_size(m, txn), do: tr(m, txn, fn s -> length(Types.map_entries(s, bid(m))) end)
+
+  def map_get(m, txn, key) do
+    tr(m, txn, fn s ->
+      case Types.map_get_item(s, bid(m), key) do
+        nil -> :error
+        it -> {:ok, Types.item_value(s, m.doc, it)}
+      end
+    end)
+  end
+
+  def map_contains_key(m, txn, key),
+    do: tr(m, txn, fn s -> Types.map_get_item(s, bid(m), key) != nil end)
+
+  def map_delete(m, txn, key), do: tw(m, txn, fn s -> {:ok, Types.map_delete(s, bid(m), key)} end)
+
+  def map_clear(m, txn, _limit) do
+    tw(m, txn, fn s ->
+      s =
+        Types.map_entries(s, bid(m))
+        |> Enum.reduce(s, fn {_k, it}, s -> Store.delete(s, it.id) end)
+
+      {:ok, s}
+    end)
+  end
+
+  def map_clear_dirty(m, txn), do: map_clear(m, txn, nil)
+
+  def map_to_map(m, txn) do
+    tr(m, txn, fn s ->
+      Types.map_entries(s, bid(m)) |> Map.new(fn {k, it} -> {k, Types.item_value(s, m.doc, it)} end)
+    end)
+  end
+
+  def map_keys(m, txn), do: tr(m, txn, fn s -> Types.map_entries(s, bid(m)) |> Enum.map(&elem(&1, 0)) end)
+
+  def map_values(m, txn) do
+    tr(m, txn, fn s -> Types.map_entries(s, bid(m)) |> Enum.map(fn {_, it} -> Types.item_value(s, m.doc, it) end) end)
+  end
+
+  def map_to_json(m, txn, _limit), do: tr(m, txn, fn s -> Types.to_json(s, bid(m)) end)
+  def map_to_json_dirty(m, txn), do: map_to_json(m, txn, nil)
+
+  # ------------------------------------------------------------------ shared types
+
+  def shared_type_branch_id(t) do
+    case bid(t) do
+      {:root, name} -> {:root, name}
+      {:item, {c, k}} -> {:nested, c, k}
+    end
+  end
+
+  def shared_type_alive(%{doc: doc} = t, txn) do
+    bid = bid(t)
+
+    r(doc, txn, fn s ->
+      alive =
+        case bid do
+          {:root, _} ->
+            true
+
+          {:item, id} ->
+            Store.branch(s, bid) != nil and match?(%{deleted: false}, Store.get_item(s, id))
+        end
+
+      {alive, s}
+    end)
+  end
+
+  def shared_type_resolve(doc, txn, branch_id) do
+    r(doc, txn, fn s ->
+      bid =
+        case branch_id do
+          {:root, name} -> {:root, name}
+          {:nested, c, k} -> {:item, {c, k}}
+        end
+
+      res =
+        case {Store.branch(s, bid), bid} do
+          {nil, {:item, {c, k}}} ->
+            if Store.get_state(s, c) > k, do: {:error, :deleted}, else: {:error, :not_found}
+
+          {nil, _} ->
+            {:error, :not_found}
+
+          {%{kind: :undefined}, {:root, _}} ->
+            {:error, :untyped}
+
+          {%{item: iid} = b, _} ->
+            cond do
+              iid != nil and Store.get_item(s, iid).deleted -> {:error, :deleted}
+              b.kind in [:undefined, :xml_hook] -> {:error, :unsupported}
+              true -> {:ok, Types.out_type(s, doc, bid)}
+            end
+        end
+
+      {res, s}
+    end)
+  end
+
+  # ------------------------------------------------------------------ encoding / updates
+
+  def encode_state_vector_v1(doc, txn) do
+    r(doc, txn, fn s -> {{:ok, Update.encode_sv(s.sv)}, s} end)
+  end
+
+  def encode_state_as_update_v1(doc, txn, sv, _limit) do
+    with {:ok, remote} <- decode_sv_arg(sv) do
+      r(doc, txn, fn s -> {{:ok, Update.encode_state_as_update(s, remote)}, s} end)
+    end
+  end
+
+  def encode_state_as_update_v1_dirty(doc, txn, sv), do: encode_state_as_update_v1(doc, txn, sv, nil)
+
+  defp decode_sv_arg(nil), do: {:ok, %{}}
+
+  defp decode_sv_arg(bin) do
+    guard_decode(fn ->
+      {sv, _} = Update.decode_sv(bin)
+      {:ok, sv}
+    end)
+  end
+
+  def encode_diff_and_state_vector_v1(doc, txn, sv, _limit) do
+    with {:ok, remote} <- decode_sv_arg(sv) do
+      r(doc, txn, fn s ->
+        {{:ok, Update.encode_state_as_update(s, remote), Update.encode_sv(s.sv)}, s}
+      end)
+    end
+  end
+
+  def encode_diff_and_state_vector_v1_dirty(doc, txn, sv),
+    do: encode_diff_and_state_vector_v1(doc, txn, sv, nil)
+
+  def apply_update_v1(doc, txn, update) do
+    case guard_decode(fn -> {:ok, Update.decode(update)} end) do
+      {:ok, {structs, ds, _rest}} ->
+        w(doc, txn, fn s ->
+          s = if s.txn, do: %{s | txn: %{s.txn | local: false}}, else: s
+          {:ok, Update.apply(s, structs, ds)}
+        end)
+
+      err ->
+        err
+    end
+  end
+
+  def apply_update_v1_dirty(doc, txn, update), do: apply_update_v1(doc, txn, update)
+
+  def merge_updates_v1(updates) do
+    guard_decode(fn -> {:ok, Update.merge_updates(updates)} end)
+  end
+
+  def merge_updates_v1_dirty(updates), do: merge_updates_v1(updates)
+
+  def diff_update_v1(update, sv) do
+    guard_decode(fn ->
+      {sv, _} = Update.decode_sv(sv)
+      {:ok, Update.diff_update(update, sv)}
+    end)
+  end
+
+  def diff_update_v1_dirty(update, sv), do: diff_update_v1(update, sv)
+
+  def encode_state_vector_from_update_v1(update) do
+    guard_decode(fn ->
+      {structs, _, _} = Update.decode(update)
+      {:ok, Update.encode_sv(Update.state_vector_of_decoded(structs))}
+    end)
+  end
+
+  def encode_state_vector_from_update_v1_dirty(update), do: encode_state_vector_from_update_v1(update)
+
+  def parse_update_meta_v1(update) do
+    guard_decode(fn ->
+      {structs, _, rest} = Update.decode(update)
+      if rest != <<>>, do: throw(:trailing_bytes)
+
+      from =
+        structs
+        |> Enum.flat_map(fn {c, l} ->
+          case Enum.reject(l, &(&1.kind == :skip)) do
+            [] -> []
+            l -> [{c, l |> Enum.map(fn %{id: {_, k}} -> k end) |> Enum.min()}]
+          end
+        end)
+        |> Map.new()
+
+      to =
+        structs
+        |> Enum.flat_map(fn {c, l} ->
+          case Enum.reject(l, &(&1.kind == :skip)) do
+            [] -> []
+            l -> [{c, l |> Enum.map(fn %{id: {_, k}, len: len} -> k + len end) |> Enum.max()}]
+          end
+        end)
+        |> Map.new()
+
+      {:ok, %{from: from, to: to}}
+    end)
+  end
+
+  def parse_update_meta_v1_dirty(update), do: parse_update_meta_v1(update)
+
+  def decode_state_vector(sv) do
+    guard_decode(fn ->
+      {map, rest} = Update.decode_sv(sv)
+      if rest != <<>>, do: throw(:trailing_bytes)
+      {:ok, map}
+    end)
+  end
+
+  def decode_state_vector_dirty(sv), do: decode_state_vector(sv)
+
+  def get_pending_update_v1(doc, txn) do
+    r(doc, txn, fn s ->
+      res =
+        case s.pending do
+          nil -> nil
+          p -> Update.encode_decoded(p, %{})
+        end
+
+      {{:ok, res}, s}
+    end)
+  end
+
+  def get_pending_ds_v1(doc, txn) do
+    r(doc, txn, fn s ->
+      res =
+        case s.pending_ds do
+          nil -> nil
+          ds -> IO.iodata_to_binary([Lib0.var_uint(0), Update.encode_ds(ds)])
+        end
+
+      {{:ok, res}, s}
+    end)
+  end
+
+  def prune_pending_v1(doc, txn) do
+    w(doc, txn, fn s ->
+      res =
+        case {s.pending, s.pending_ds} do
+          {nil, nil} -> nil
+          {p, ds} -> Update.encode_decoded(p || %{}, ds || %{})
+        end
+
+      {{:ok, res}, %{s | pending: nil, pending_ds: nil}}
+    end)
+  end
+
+  def normalize_number(n) when is_integer(n) and n >= -9_007_199_254_740_991 and n <= 9_007_199_254_740_991,
+    do: n * 1.0
+
+  def normalize_number(n), do: n
+
+  # ------------------------------------------------------------------ not implemented yet
+
+  @all_nifs File.read!(Path.join(__DIR__, "pure/nif_defs.txt"))
+            |> String.split("\n", trim: true)
+            |> Enum.map(fn line ->
+              [name, arity] = String.split(line, "/")
+              {String.to_atom(name), String.to_integer(arity)}
+            end)
+
+  @external_resource Path.join(__DIR__, "pure/nif_defs.txt")
+
+  for {name, arity} <- @all_nifs, not Module.defines?(__MODULE__, {name, arity}, :def) do
+    args = Macro.generate_arguments(arity, __MODULE__)
+
+    def unquote(name)(unquote_splicing(args)) do
+      _ = {unquote_splicing(args)}
+      Yex.Pure.NotImplementedError.raise!(unquote("#{name}/#{arity}"))
+    end
+  end
+end
+
+defmodule Yex.Pure.NotImplementedError do
+  defexception [:function]
+
+  @impl true
+  def message(%{function: f}), do: "Yex.Nif.#{f} is not implemented in the pure Elixir backend yet"
+
+  @spec raise!(String.t()) :: term()
+  def raise!(f), do: raise(__MODULE__, function: f)
 end

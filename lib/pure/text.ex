@@ -1,0 +1,541 @@
+defmodule Yex.Pure.Text do
+  @moduledoc false
+  # Port of yrs `types/text.rs` (rich text over the item list).
+  alias Yex.Pure.{Store, Content, Types}
+
+  # pos: %{left, right, index, attrs}
+
+  # ------------------------------------------------------------------ measuring
+
+  def index_len(s, it) do
+    case it.content do
+      {:string, u} -> str_len(s, u)
+      _ -> it.len
+    end
+  end
+
+  def str_len(%{offset_kind: :utf16}, u), do: div(byte_size(u), 2)
+  def str_len(_s, u), do: Content.utf8_len_of_utf16(u)
+
+  # clock offset inside a string item for an index offset
+  defp block_offset(%{offset_kind: :utf16}, _u, n), do: n
+  defp block_offset(_s, u, n), do: Content.utf16_offset_for_bytes(u, n)
+
+  def length(s, bid) do
+    b = Store.branch(s, bid)
+    sum_len(s, b && b.start, 0)
+  end
+
+  defp sum_len(_s, nil, acc), do: acc
+
+  defp sum_len(s, id, acc) do
+    it = Store.item(s, id)
+    acc = if not it.deleted and Store.countable?(it), do: acc + index_len(s, it), else: acc
+    sum_len(s, it.right, acc)
+  end
+
+  def to_string(s, bid) do
+    b = Store.branch(s, bid)
+    collect_str(s, b && b.start, []) |> IO.iodata_to_binary() |> Content.to_utf8()
+  end
+
+  defp collect_str(_s, nil, acc), do: Enum.reverse(acc)
+
+  defp collect_str(s, id, acc) do
+    it = Store.item(s, id)
+
+    acc =
+      case it do
+        %{deleted: false, content: {:string, u}} -> [u | acc]
+        _ -> acc
+      end
+
+    collect_str(s, it.right, acc)
+  end
+
+  # ------------------------------------------------------------------ positions
+
+  def find_position(s, bid, index) do
+    b = Store.branch(s, bid)
+    find_next(s, %{left: nil, right: b.start, index: 0, attrs: %{}}, index)
+  end
+
+  defp find_next(s, %{right: nil} = pos, remaining) do
+    if remaining > 0, do: raise(ArgumentError, "Index out of bounds"), else: {s, pos}
+  end
+
+  defp find_next(s, pos, 0), do: {s, pos}
+
+  defp find_next(s, pos, remaining) do
+    it = Store.item(s, pos.right)
+
+    {s, pos, remaining} =
+      cond do
+        it.deleted ->
+          {s, pos, remaining}
+
+        match?({:format, _, _}, it.content) ->
+          {:format, k, v} = it.content
+          {s, %{pos | attrs: update_attrs(pos.attrs, k, v)}, remaining}
+
+        true ->
+          clen = index_len(s, it)
+
+          if remaining < clen do
+            off =
+              case it.content do
+                {:string, u} -> block_offset(s, u, remaining)
+                _ -> remaining
+              end
+
+            {s, _l, _r} = Store.split_item(s, it, off)
+            {s, %{pos | index: pos.index + off}, 0}
+          else
+            {s, %{pos | index: pos.index + it.len}, remaining - clen}
+          end
+      end
+
+    it = Store.item(s, pos.right)
+    find_next(s, %{pos | left: pos.right, right: it.right}, remaining)
+  end
+
+  defp update_attrs(attrs, k, nil), do: Map.delete(attrs, k)
+  defp update_attrs(attrs, k, v), do: Map.put(attrs, k, v)
+
+  def forward(_s, %{right: nil} = pos), do: pos
+
+  def forward(s, pos) do
+    it = Store.item(s, pos.right)
+
+    pos =
+      if not it.deleted do
+        case it.content do
+          {:string, _} -> %{pos | index: pos.index + it.len}
+          {:embed, _} -> %{pos | index: pos.index + it.len}
+          {:format, k, v} -> %{pos | attrs: update_attrs(pos.attrs, k, v)}
+          _ -> pos
+        end
+      else
+        pos
+      end
+
+    %{pos | left: pos.right, right: it.right}
+  end
+
+  # ------------------------------------------------------------------ operations
+
+  def insert(s, bid, index, str, attrs \\ nil) do
+    u = Content.to_utf16(str)
+
+    if u == "" do
+      s
+    else
+      {s, pos} = find_position(s, bid, index)
+
+      case attrs do
+        nil ->
+          pos = skip_deleted(s, pos)
+          {s, _} = Types.create_item(s, bid, pos.left, pos.right, {:string, u})
+          s
+
+        attrs ->
+          {s, _pos, _id} = insert_at(s, bid, pos, {:string, u}, attrs)
+          s
+      end
+    end
+  end
+
+  def insert_embed(s, bid, index, input, attrs \\ nil) do
+    {s, pos} = find_position(s, bid, index)
+
+    input =
+      case input do
+        {:any, v} -> {:embed, v}
+        other -> other
+      end
+
+    case attrs do
+      nil ->
+        {s, _} = Types.create_item(s, bid, pos.left, pos.right, input)
+        s
+
+      attrs ->
+        {s, _pos, _id} = insert_at(s, bid, pos, input, attrs)
+        s
+    end
+  end
+
+  defp skip_deleted(_s, %{right: nil} = pos), do: pos
+
+  defp skip_deleted(s, pos) do
+    if Store.item(s, pos.right).deleted, do: skip_deleted(s, forward(s, pos)), else: pos
+  end
+
+  defp insert_at(s, bid, pos, input, attrs) do
+    attrs = Enum.reduce(pos.attrs, attrs, fn {k, _}, a -> Map.put_new(a, k, nil) end)
+    pos = minimize_attr_changes(s, pos, attrs)
+    {s, pos, negated} = insert_attributes(s, bid, pos, attrs)
+    {s, id} = Types.create_item(s, bid, pos.left, pos.right, input)
+    pos = forward(s, %{pos | right: id})
+    {s, pos} = insert_negated(s, bid, pos, negated)
+    {s, pos, id}
+  end
+
+  defp minimize_attr_changes(_s, %{right: nil} = pos, _attrs), do: pos
+
+  defp minimize_attr_changes(s, pos, attrs) do
+    it = Store.item(s, pos.right)
+
+    cond do
+      it.deleted ->
+        minimize_attr_changes(s, forward(s, pos), attrs)
+
+      match?({:format, _, _}, it.content) ->
+        {:format, k, v} = it.content
+
+        if Map.has_key?(attrs, k) and Map.get(attrs, k) == v,
+          do: minimize_attr_changes(s, forward(s, pos), attrs),
+          else: pos
+
+      true ->
+        pos
+    end
+  end
+
+  defp insert_attributes(s, bid, pos, attrs) do
+    Enum.reduce(Enum.sort(attrs), {s, pos, %{}}, fn {k, v}, {s, pos, neg} ->
+      current = Map.get(pos.attrs, k)
+
+      if v != current do
+        neg = Map.put(neg, k, current)
+        {s, id} = Types.create_item(s, bid, pos.left, pos.right, {:format, k, v})
+        pos = forward(s, %{pos | right: id})
+        {s, pos, neg}
+      else
+        {s, pos, neg}
+      end
+    end)
+  end
+
+  defp insert_negated(s, bid, pos, neg) do
+    {pos, neg} = skip_negated(s, pos, neg)
+
+    Enum.reduce(Enum.sort(neg), {s, pos}, fn {k, v}, {s, pos} ->
+      {s, id} = Types.create_item(s, bid, pos.left, pos.right, {:format, k, v})
+      {s, forward(s, %{pos | right: id})}
+    end)
+  end
+
+  defp skip_negated(_s, %{right: nil} = pos, neg), do: {pos, neg}
+
+  defp skip_negated(s, pos, neg) do
+    it = Store.item(s, pos.right)
+
+    cond do
+      it.deleted ->
+        skip_negated(s, forward(s, pos), neg)
+
+      match?({:format, _, _}, it.content) ->
+        {:format, k, v} = it.content
+
+        if Map.has_key?(neg, k) and Map.get(neg, k) == v,
+          do: skip_negated(s, forward(s, pos), Map.delete(neg, k)),
+          else: {pos, neg}
+
+      true ->
+        {pos, neg}
+    end
+  end
+
+  def delete(s, bid, index, len) do
+    {s, pos} = find_position(s, bid, index)
+    {s, _pos} = remove(s, pos, len)
+    s
+  end
+
+  defp remove(s, pos, len) do
+    start = pos.right
+    start_attrs = pos.attrs
+    {s, pos, remaining} = remove_loop(s, pos, len)
+
+    if remaining > 0 do
+      raise ArgumentError, "Index out of bounds"
+    end
+
+    s =
+      if start != nil do
+        clean_format_gap(s, start, pos.right, start_attrs, pos.attrs)
+      else
+        s
+      end
+
+    {s, pos}
+  end
+
+  defp remove_loop(s, %{right: nil} = pos, rem), do: {s, pos, rem}
+  defp remove_loop(s, pos, 0), do: {s, pos, 0}
+
+  defp remove_loop(s, pos, remaining) do
+    it = Store.item(s, pos.right)
+
+    {s, remaining} =
+      if not it.deleted and match?({k, _} when k in [:string, :embed], it.content) or
+           (not it.deleted and match?({:type, _, _}, it.content)) do
+        clen = index_len(s, it)
+
+        {s, remaining} =
+          if remaining < clen do
+            off =
+              case it.content do
+                {:string, u} -> block_offset(s, u, remaining)
+                _ -> remaining
+              end
+
+            {s, _, _} = Store.split_item(s, it, off)
+            {s, 0}
+          else
+            {s, remaining - clen}
+          end
+
+        {Store.delete(s, it.id), remaining}
+      else
+        {s, remaining}
+      end
+
+    remove_loop(s, forward(s, pos), remaining)
+  end
+
+  defp clean_format_gap(s, start, end_id, start_attrs, end_attrs) do
+    {end_id, end_attrs} = advance_end(s, end_id, end_attrs)
+    clean_between(s, start, end_id, start_attrs, end_attrs)
+  end
+
+  defp advance_end(_s, nil, attrs), do: {nil, attrs}
+
+  defp advance_end(s, id, attrs) do
+    it = Store.item(s, id)
+
+    case it.content do
+      {:string, _} ->
+        {id, attrs}
+
+      {:embed, _} ->
+        {id, attrs}
+
+      {:format, k, v} when not it.deleted ->
+        advance_end(s, it.right, update_attrs(attrs, k, v))
+
+      _ ->
+        advance_end(s, it.right, attrs)
+    end
+  end
+
+  defp clean_between(s, start, end_id, _sa, _ea) when start == end_id, do: s
+  defp clean_between(s, nil, _end_id, _sa, _ea), do: s
+
+  defp clean_between(s, start, end_id, sa, ea) do
+    it = Store.item(s, start)
+
+    s =
+      case it do
+        %{deleted: false, content: {:format, k, v}} ->
+          if Map.get(ea, k) != v or Map.get(sa, k) == v, do: Store.delete(s, start), else: s
+
+        _ ->
+          s
+      end
+
+    clean_between(s, it.right, end_id, sa, ea)
+  end
+
+  def format(s, bid, index, len, attrs) do
+    {s, pos} = find_position(s, bid, index)
+    {s, _} = insert_format(s, bid, pos, len, attrs)
+    s
+  end
+
+  defp insert_format(s, bid, pos, len, attrs) do
+    pos = minimize_attr_changes(s, pos, attrs)
+    {s, pos, neg} = insert_attributes(s, bid, pos, attrs)
+    {s, pos, neg} = format_loop(s, pos, len, attrs, neg)
+    insert_negated(s, bid, pos, neg)
+  end
+
+  defp format_loop(s, %{right: nil} = pos, _len, _attrs, neg), do: {s, pos, neg}
+
+  defp format_loop(s, pos, len, attrs, neg) do
+    it = Store.item(s, pos.right)
+    valid_target = it.deleted or match?({:format, _, _}, it.content)
+
+    if not (len > 0 or (neg != %{} and valid_target)) do
+      {s, pos, neg}
+    else
+      cond do
+        it.deleted ->
+          format_loop(s, forward(s, pos), len, attrs, neg)
+
+        match?({:format, _, _}, it.content) ->
+          {:format, k, v} = it.content
+
+          {s, neg} =
+            if Map.has_key?(attrs, k) do
+              neg = if Map.get(attrs, k) == v, do: Map.delete(neg, k), else: Map.put(neg, k, v)
+              {Store.delete(s, it.id), neg}
+            else
+              {s, neg}
+            end
+
+          format_loop(s, forward(s, pos), len, attrs, neg)
+
+        true ->
+          clen = index_len(s, it)
+
+          if len < clen do
+            off =
+              case it.content do
+                {:string, u} -> block_offset(s, u, len)
+                _ -> len
+              end
+
+            {s, l, r} = Store.split_item(s, it, off)
+            {s, %{pos | left: l, right: r, index: pos.index + off}, neg}
+          else
+            format_loop(s, forward(s, pos), len - clen, attrs, neg)
+          end
+      end
+    end
+  end
+
+  # ------------------------------------------------------------------ delta
+
+  def apply_delta(s, bid, delta) do
+    ops =
+      Enum.map(delta, fn d ->
+        d = normalize_delta(d)
+
+        cond do
+          Map.has_key?(d, :insert) ->
+            attrs = to_attrs(Map.get(d, :attributes) || %{})
+
+            input =
+              case d.insert do
+                v when is_binary(v) -> {:string, Content.to_utf16(v)}
+                v -> embed_input(v)
+              end
+
+            {:insert, input, attrs}
+
+          Map.has_key?(d, :delete) ->
+            {:delete, d.delete}
+
+          Map.has_key?(d, :retain) ->
+            {:retain, d.retain, to_attrs(Map.get(d, :attributes) || %{})}
+
+          true ->
+            :noop
+        end
+      end)
+
+    apply_ops(s, bid, ops)
+  end
+
+  def embed_input(v) do
+    case Types.to_input(v) do
+      {:any, a} -> {:embed, a}
+      other -> other
+    end
+  end
+
+  def apply_ops(s, bid, ops) do
+    b = Store.branch(s, bid)
+    pos = %{left: nil, right: b.start, index: 0, attrs: %{}}
+
+    {s, _} =
+      Enum.reduce(ops, {s, pos}, fn
+        {:insert, {:string, ""}, _}, acc ->
+          acc
+
+        {:insert, input, attrs}, {s, pos} ->
+          {s, pos, _} = insert_at(s, bid, pos, input, attrs)
+          {s, pos}
+
+        {:delete, n}, {s, pos} ->
+          remove(s, pos, n)
+
+        {:retain, n, attrs}, {s, pos} ->
+          insert_format(s, bid, pos, n, attrs)
+
+        _, acc ->
+          acc
+      end)
+
+    s
+  end
+
+  defp normalize_delta(d) when is_map(d) do
+    Enum.reduce(d, %{}, fn
+      {"insert", v}, acc -> Map.put(acc, :insert, v)
+      {"delete", v}, acc -> Map.put(acc, :delete, v)
+      {"retain", v}, acc -> Map.put(acc, :retain, v)
+      {"attributes", v}, acc -> Map.put(acc, :attributes, v)
+      {k, v}, acc when is_atom(k) -> Map.put(acc, k, v)
+      _, acc -> acc
+    end)
+  end
+
+  def to_attrs(attrs) when is_map(attrs), do: Map.new(attrs, fn {k, v} -> {Kernel.to_string(k), Types.to_any!(v)} end)
+
+  @doc "Delta of the current content."
+  def to_delta(s, doc, bid) do
+    b = Store.branch(s, bid)
+    delta_loop(s, doc, b && b.start, %{}, [], [])
+  end
+
+  defp delta_loop(_s, _doc, nil, attrs, buf, ops) do
+    ops |> pack(buf, attrs) |> Enum.reverse()
+  end
+
+  defp delta_loop(s, doc, id, attrs, buf, ops) do
+    it = Store.item(s, id)
+
+    if it.deleted do
+      delta_loop(s, doc, it.right, attrs, buf, ops)
+    else
+      case it.content do
+        {:string, u} ->
+          delta_loop(s, doc, it.right, attrs, [u | buf], ops)
+
+        {:format, k, v} ->
+          ops = pack(ops, buf, attrs)
+          delta_loop(s, doc, it.right, update_attrs(attrs, k, v), [], ops)
+
+        {:embed, v} ->
+          ops = pack(ops, buf, attrs)
+          op = with_attrs(%{insert: Types.out_any(v)}, attrs)
+          delta_loop(s, doc, it.right, attrs, [], [op | ops])
+
+        {:type, _, _} ->
+          ops = pack(ops, buf, attrs)
+          op = with_attrs(%{insert: Types.out_value(s, doc, it)}, attrs)
+          delta_loop(s, doc, it.right, attrs, [], [op | ops])
+
+        _ ->
+          delta_loop(s, doc, it.right, attrs, buf, ops)
+      end
+    end
+  end
+
+  defp pack(ops, [], _attrs), do: ops
+
+  defp pack(ops, buf, attrs) do
+    str = buf |> Enum.reverse() |> IO.iodata_to_binary() |> Content.to_utf8()
+    [with_attrs(%{insert: str}, attrs) | ops]
+  end
+
+  defp with_attrs(op, attrs) when map_size(attrs) == 0, do: op
+  defp with_attrs(op, attrs), do: Map.put(op, :attributes, Map.new(attrs, fn {k, v} -> {k, Types.out_any(v)} end))
+
+  # ------------------------------------------------------------------ remote formatting cleanup
+
+  def cleanup_formatting(s), do: s
+end

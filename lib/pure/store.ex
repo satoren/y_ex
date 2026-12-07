@@ -1,0 +1,740 @@
+defmodule Yex.Pure.Store do
+  @moduledoc false
+  # Pure functional port of the Yjs block store and the YATA integration algorithm.
+  #
+  # The state is one struct. Items live in a map keyed by their start id {client, clock};
+  # left/right/origin pointers are ids. Each client also has a gb_tree of negated start
+  # clocks so that the struct containing any clock can be found in O(log n).
+
+  alias Yex.Pure.Content
+
+  defstruct client_id: 0,
+            guid: nil,
+            collection_id: nil,
+            offset_kind: :bytes,
+            skip_gc: false,
+            auto_load: false,
+            should_load: true,
+            items: %{},
+            index: %{},
+            sv: %{},
+            branches: %{},
+            pending: nil,
+            pending_ds: nil,
+            txn: nil,
+            subs: %{},
+            next_sub: 1,
+            extra: %{}
+
+  # ---------------------------------------------------------------- branches
+
+  def new_branch(kind, tag \\ nil, item \\ nil),
+    do: %{start: nil, map: %{}, len: 0, kind: kind, tag: tag, item: item}
+
+  def branch(s, bid), do: Map.get(s.branches, bid)
+  def put_branch(s, bid, b), do: %{s | branches: Map.put(s.branches, bid, b)}
+
+  def update_branch(s, bid, fun) do
+    case s.branches do
+      %{^bid => b} -> %{s | branches: Map.put(s.branches, bid, fun.(b))}
+      _ -> s
+    end
+  end
+
+  @doc "Gets or creates a root type. `kind` :undefined keeps an existing kind."
+  def get_or_create_root(s, name, kind, tag \\ nil) do
+    bid = {:root, name}
+
+    case s.branches do
+      %{^bid => %{kind: k} = b} ->
+        if kind != :undefined and (k == :undefined or k != kind) do
+          b = %{b | kind: promote_kind(k, kind), tag: tag || b.tag}
+          {put_branch(s, bid, b), bid}
+        else
+          {s, bid}
+        end
+
+      _ ->
+        {put_branch(s, bid, new_branch(kind, tag)), bid}
+    end
+  end
+
+  defp promote_kind(:undefined, k), do: k
+  defp promote_kind(_old, k), do: k
+
+  # ---------------------------------------------------------------- struct store
+
+  def get_state(s, client), do: Map.get(s.sv, client, 0)
+
+  def item(s, id), do: Map.fetch!(s.items, id)
+
+  @doc "Start id of the struct that contains `{client, clock}`, or nil."
+  def find_start(s, {client, clock}) do
+    case s.index do
+      %{^client => tree} ->
+        iter = :gb_trees.iterator_from(-clock, tree)
+
+        case :gb_trees.next(iter) do
+          {neg, _, _} ->
+            start = {client, -neg}
+            it = Map.fetch!(s.items, start)
+            if -neg + it.len > clock, do: start, else: nil
+
+          :none ->
+            nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  def get_item(s, id) do
+    case find_start(s, id) do
+      nil -> nil
+      start -> Map.fetch!(s.items, start)
+    end
+  end
+
+  def put_item(s, %{id: id} = it), do: %{s | items: Map.put(s.items, id, it)}
+
+  def add_struct(s, %{id: {client, clock} = id, len: len} = it) do
+    tree = Map.get(s.index, client, :gb_trees.empty())
+
+    %{
+      s
+      | items: Map.put(s.items, id, it),
+        index: Map.put(s.index, client, :gb_trees.enter(-clock, true, tree)),
+        sv: Map.update(s.sv, client, clock + len, &max(&1, clock + len))
+    }
+  end
+
+  defp remove_struct(s, {client, clock} = id) do
+    tree = Map.fetch!(s.index, client)
+    %{s | items: Map.delete(s.items, id), index: Map.put(s.index, client, :gb_trees.delete_any(-clock, tree))}
+  end
+
+  def last_id(%{id: {c, k}, len: len}), do: {c, k + len - 1}
+
+  @doc "Ordered list of the structs of a client (start ids)."
+  def client_structs(s, client) do
+    case s.index do
+      %{^client => tree} -> :gb_trees.keys(tree) |> Enum.reverse() |> Enum.map(&{client, -&1})
+      _ -> []
+    end
+  end
+
+  def client_structs_from(s, client, clock) do
+    case s.index do
+      %{^client => tree} ->
+        first = find_start(s, {client, clock})
+
+        :gb_trees.keys(tree)
+        |> Enum.reverse()
+        |> Enum.map(&(-&1))
+        |> Enum.drop_while(fn k -> first == nil or k < elem(first, 1) end)
+        |> Enum.map(&{client, &1})
+
+      _ ->
+        []
+    end
+  end
+
+  # ---------------------------------------------------------------- split
+
+  @doc "Splits item at `diff`; returns {s, left_id, right_id}."
+  def split_item(s, %{id: {c, k}} = left, diff) do
+    {lc, rc} = Content.split(left.content, diff)
+
+    right = %{
+      left
+      | id: {c, k + diff},
+        len: left.len - diff,
+        left: left.id,
+        origin: {c, k + diff - 1},
+        content: rc
+    }
+
+    left = %{left | len: diff, right: right.id, content: lc}
+
+    s =
+      s
+      |> put_item(left)
+      |> add_struct_raw(right)
+
+    s =
+      case right.right do
+        nil -> s
+        rid -> put_item(s, %{item(s, rid) | left: right.id})
+      end
+
+    s =
+      if right.parent_sub != nil and right.right == nil and right.parent != nil do
+        update_branch(s, right.parent, fn b -> %{b | map: Map.put(b.map, right.parent_sub, right.id)} end)
+      else
+        s
+      end
+
+    s = add_merge(s, right.id)
+    {s, left.id, right.id}
+  end
+
+  defp add_struct_raw(s, %{id: {client, clock} = id} = it) do
+    tree = Map.get(s.index, client, :gb_trees.empty())
+    %{s | items: Map.put(s.items, id, it), index: Map.put(s.index, client, :gb_trees.enter(-clock, true, tree))}
+  end
+
+  defp add_merge(%{txn: nil} = s, _), do: s
+  defp add_merge(%{txn: t} = s, id), do: %{s | txn: %{t | merge: [id | t.merge]}}
+
+  @doc "Returns {s, start_id} of an item that starts exactly at id."
+  def clean_start(s, {_c, k} = id) do
+    start = find_start(s, id) || raise "missing struct #{inspect(id)}"
+    {_, sk} = start
+
+    if sk == k do
+      {s, start}
+    else
+      it = item(s, start)
+      {s, _l, r} = split_item(s, it, k - sk)
+      {s, r}
+    end
+  end
+
+  @doc "Returns {s, start_id} of an item that ends exactly at id."
+  def clean_end(s, {_c, k} = id) do
+    start = find_start(s, id) || raise "missing struct #{inspect(id)}"
+    it = item(s, start)
+    {_, sk} = start
+
+    if k != sk + it.len - 1 do
+      {s, l, _r} = split_item(s, it, k - sk + 1)
+      {s, l}
+    else
+      {s, start}
+    end
+  end
+
+  # ---------------------------------------------------------------- integrate
+
+  def new_item(id, left, origin, right, right_origin, parent, parent_sub, content, len \\ nil) do
+    %{
+      id: id,
+      len: len || Content.len(content),
+      left: left,
+      right: right,
+      origin: origin,
+      right_origin: right_origin,
+      parent: parent,
+      parent_sub: parent_sub,
+      content: content,
+      deleted: false,
+      keep: false,
+      redone: nil
+    }
+  end
+
+  def countable?(it), do: Content.countable?(it.content)
+
+  @doc """
+  Integrates `it` (with left/right resolved to start ids or nil). Returns {s, id}.
+  """
+  def integrate(s, it, offset \\ 0)
+
+  def integrate(s, it, offset) when offset > 0 do
+    {c, k} = it.id
+    nk = k + offset
+    {s, left} = clean_end(s, {c, nk - 1})
+    left_it = item(s, left)
+    {_, rc} = Content.split(it.content, offset)
+
+    it = %{it | id: {c, nk}, left: left, origin: last_id(left_it), content: rc, len: it.len - offset}
+    integrate(s, it, 0)
+  end
+
+  def integrate(s, %{parent: nil} = it, 0) do
+    gc = %{it | content: {:gc}, left: nil, right: nil, origin: nil, right_origin: nil, parent_sub: nil, deleted: true}
+    {add_struct(s, gc), it.id}
+  end
+
+  def integrate(s, it, 0) do
+    parent = it.parent
+    b = branch(s, parent)
+
+    left_right = if it.left, do: item(s, it.left).right, else: :none
+    right_left = if it.right, do: item(s, it.right).left, else: :none
+
+    needs_conflict =
+      (it.left == nil and (it.right == nil or right_left != nil)) or
+        (it.left != nil and left_right != it.right)
+
+    it =
+      if needs_conflict do
+        o =
+          cond do
+            it.left != nil -> left_right
+            it.parent_sub != nil -> leftmost(s, Map.get(b.map, it.parent_sub))
+            true -> b.start
+          end
+
+        left = resolve_conflicts(s, it, o, it.left, MapSet.new(), MapSet.new())
+        %{it | left: left}
+      else
+        it
+      end
+
+    # reconnect
+    {s, it, b} =
+      if it.left != nil do
+        l = item(s, it.left)
+        s = put_item(s, %{l | right: it.id})
+        {s, %{it | right: l.right}, b}
+      else
+        if it.parent_sub != nil do
+          r = leftmost(s, Map.get(b.map, it.parent_sub))
+          {s, %{it | right: r}, b}
+        else
+          r = b.start
+          {s, %{it | right: r}, %{b | start: it.id}}
+        end
+      end
+
+    {s, b, delete_left} =
+      cond do
+        it.right != nil ->
+          r = item(s, it.right)
+          {put_item(s, %{r | left: it.id}), b, false}
+
+        it.parent_sub != nil ->
+          {s, %{b | map: Map.put(b.map, it.parent_sub, it.id)}, it.left != nil}
+
+        true ->
+          {s, b, false}
+      end
+
+    b =
+      if it.parent_sub == nil and countable?(it) and not it.deleted,
+        do: %{b | len: b.len + it.len},
+        else: b
+
+    s = put_branch(s, parent, b)
+    s = add_struct(s, it)
+    s = if delete_left, do: delete(s, it.left), else: s
+    s = integrate_content(s, it)
+    s = add_changed(s, parent, it.parent_sub)
+
+    parent_deleted =
+      case b.item do
+        nil -> false
+        pid -> item(s, pid).deleted
+      end
+
+    s =
+      if parent_deleted or (it.parent_sub != nil and it.right != nil) do
+        delete(s, it.id)
+      else
+        s
+      end
+
+    {s, it.id}
+  end
+
+  defp leftmost(_s, nil), do: nil
+
+  defp leftmost(s, id) do
+    case item(s, id) do
+      %{left: nil} -> id
+      %{left: l} -> leftmost(s, l)
+    end
+  end
+
+  defp resolve_conflicts(s, it, o, left, conflicting, before_origin) do
+    if o == nil or o == it.right do
+      left
+    else
+      oi = item(s, o)
+      before_origin = MapSet.put(before_origin, o)
+      conflicting = MapSet.put(conflicting, o)
+      {c, _} = it.id
+
+      cond do
+        it.origin == oi.origin ->
+          {oc, _} = oi.id
+
+          cond do
+            oc < c -> resolve_conflicts(s, it, oi.right, o, MapSet.new(), before_origin)
+            it.right_origin == oi.right_origin -> left
+            true -> resolve_conflicts(s, it, oi.right, left, conflicting, before_origin)
+          end
+
+        oi.origin != nil and MapSet.member?(before_origin, find_start(s, oi.origin)) ->
+          if MapSet.member?(conflicting, find_start(s, oi.origin)) do
+            resolve_conflicts(s, it, oi.right, left, conflicting, before_origin)
+          else
+            resolve_conflicts(s, it, oi.right, o, MapSet.new(), before_origin)
+          end
+
+        true ->
+          left
+      end
+    end
+  end
+
+  defp integrate_content(s, %{content: {:type, kind, tag}, id: id}) do
+    bid = {:item, id}
+
+    case branch(s, bid) do
+      nil -> put_branch(s, bid, new_branch(kind, tag, id))
+      _ -> s
+    end
+  end
+
+  defp integrate_content(s, %{content: {:doc, guid, opts}, id: id}) do
+    Yex.Pure.Subdocs.integrate(s, id, guid, opts)
+  end
+
+  defp integrate_content(s, %{content: {:deleted}, id: {c, k}, len: len}) do
+    # ContentDeleted integrates as a deletion
+    s = add_to_ds(s, c, k, len)
+    update_item(s, {c, k}, &%{&1 | deleted: true})
+  end
+
+  defp integrate_content(s, %{content: {:format, _, _}, parent: p}) do
+    case s.txn do
+      nil -> s
+      t -> %{s | txn: %{t | format_cleanup: MapSet.put(t.format_cleanup, p)}}
+    end
+  end
+
+  defp integrate_content(s, _), do: s
+
+  def update_item(s, id, fun), do: put_item(s, fun.(item(s, id)))
+
+  # ---------------------------------------------------------------- delete
+
+  def delete(s, id) do
+    it = item(s, id)
+
+    if it.deleted do
+      s
+    else
+      s =
+        if countable?(it) and it.parent_sub == nil do
+          update_branch(s, it.parent, fn b -> %{b | len: b.len - it.len} end)
+        else
+          s
+        end
+
+      s = put_item(s, %{it | deleted: true})
+      {c, k} = it.id
+      s = add_to_ds(s, c, k, it.len)
+      s = add_changed(s, it.parent, it.parent_sub)
+      delete_content(s, it)
+    end
+  end
+
+  defp delete_content(s, %{content: {:type, _, _}, id: id}) do
+    bid = {:item, id}
+
+    case branch(s, bid) do
+      nil ->
+        s
+
+      b ->
+        s = walk_delete(s, b.start)
+        b = branch(s, bid)
+
+        s =
+          Enum.reduce(b.map, s, fn {_k, iid}, s ->
+            if item(s, iid).deleted, do: s, else: delete(s, iid)
+          end)
+
+        case s.txn do
+          nil -> s
+          t -> %{s | txn: %{t | changed: Map.delete(t.changed, bid)}}
+        end
+    end
+  end
+
+  defp delete_content(s, %{content: {:doc, _, _}, id: id}), do: Yex.Pure.Subdocs.delete(s, id)
+  defp delete_content(s, _), do: s
+
+  defp walk_delete(s, nil), do: s
+
+  defp walk_delete(s, id) do
+    it = item(s, id)
+    s = if it.deleted, do: s, else: delete(s, id)
+    walk_delete(s, item(s, id).right)
+  end
+
+  # ---------------------------------------------------------------- transaction bookkeeping
+
+  def add_to_ds(%{txn: nil} = s, _c, _k, _l), do: s
+
+  def add_to_ds(%{txn: t} = s, c, k, len) do
+    %{s | txn: %{t | ds: Map.update(t.ds, c, [{k, len}], &[{k, len} | &1])}}
+  end
+
+  def add_changed(%{txn: nil} = s, _p, _sub), do: s
+
+  def add_changed(%{txn: t} = s, parent, sub) do
+    b = branch(s, parent)
+
+    # Only record if the parent was not created in this transaction
+    created_here =
+      case b && b.item do
+        nil ->
+          false
+
+        {c, k} = pid ->
+          k >= Map.get(t.before_state, c, 0) or (find_start(s, pid) && item(s, find_start(s, pid)).deleted)
+      end
+
+    if created_here do
+      s
+    else
+      %{s | txn: %{t | changed: Map.update(t.changed, parent, MapSet.new([sub]), &MapSet.put(&1, sub))}}
+    end
+  end
+
+  # ---------------------------------------------------------------- delete sets
+
+  @doc "Sorts and merges ranges of a delete set map."
+  def normalize_ds(ds) do
+    Map.new(ds, fn {c, ranges} -> {c, merge_ranges(ranges)} end)
+  end
+
+  def merge_ranges(ranges) do
+    ranges
+    |> Enum.sort()
+    |> Enum.reduce([], fn
+      {k, l}, [{pk, pl} | rest] when k <= pk + pl -> [{pk, max(pl, k + l - pk)} | rest]
+      r, acc -> [r | acc]
+    end)
+    |> Enum.reverse()
+  end
+
+  def ds_contains?(ds, {c, k}) do
+    Enum.any?(Map.get(ds, c, []), fn {rk, rl} -> k >= rk and k < rk + rl end)
+  end
+
+  @doc "Delete set computed from the struct store."
+  def ds_from_store(s) do
+    Enum.reduce(s.index, %{}, fn {client, _}, acc ->
+      ranges =
+        client_structs(s, client)
+        |> Enum.reduce([], fn id, acc ->
+          it = item(s, id)
+
+          if it.deleted do
+            {_, k} = id
+
+            case acc do
+              [{pk, pl} | rest] when pk + pl == k -> [{pk, pl + it.len} | rest]
+              _ -> [{k, it.len} | acc]
+            end
+          else
+            acc
+          end
+        end)
+        |> Enum.reverse()
+
+      if ranges == [], do: acc, else: Map.put(acc, client, ranges)
+    end)
+  end
+
+  @doc "Iterates over the structs inside a delete range, splitting as needed, calling fun."
+  def iterate_range(s, client, clock, len, fun) do
+    if len <= 0 do
+      s
+    else
+      case find_start(s, {client, clock}) do
+        nil ->
+          s
+
+        _ ->
+          {s, sid} = clean_start(s, {client, clock})
+          iter_from(s, sid, clock + len, fun)
+      end
+    end
+  end
+
+  defp iter_from(s, {c, k} = sid, end_clock, fun) do
+    if k >= end_clock do
+      s
+    else
+      it = item(s, sid)
+
+      s =
+        if k + it.len > end_clock do
+          {s, _l, _r} = split_item(s, it, end_clock - k)
+          s
+        else
+          s
+        end
+
+      it = item(s, sid)
+      s = fun.(s, it)
+      # the struct may have been replaced (gc) but its start stays
+      len = (Map.get(s.items, sid) || it).len
+      next = {c, k + len}
+      if find_start(s, next) == next, do: iter_from(s, next, end_clock, fun), else: s
+    end
+  end
+
+  # ---------------------------------------------------------------- gc & merge (commit cleanup)
+
+  def gc_ds(s, ds) do
+    Enum.reduce(ds, s, fn {client, ranges}, s ->
+      Enum.reduce(ranges, s, fn {clock, len}, s ->
+        gc_range(s, client, clock, clock + len)
+      end)
+    end)
+  end
+
+  defp gc_range(s, client, clock, end_clock) do
+    case find_start(s, {client, clock}) do
+      nil ->
+        s
+
+      {_, k} = sid ->
+        if k >= end_clock do
+          s
+        else
+          it = item(s, sid)
+
+          s =
+            if it.deleted and it.content != {:gc} and not it.keep do
+              gc_item(s, it, false)
+            else
+              s
+            end
+
+          next = k + it.len
+          if next < end_clock, do: gc_range(s, client, next, end_clock), else: s
+        end
+    end
+  end
+
+  def gc_item(s, it, parent_gcd) do
+    s = gc_content(s, it)
+    it = item(s, it.id)
+
+    if parent_gcd do
+      put_item(s, %{
+        it
+        | content: {:gc},
+          parent: nil,
+          parent_sub: nil,
+          left: nil,
+          right: nil,
+          origin: nil,
+          right_origin: nil
+      })
+      |> detach_gc(it)
+    else
+      put_item(s, %{it | content: {:deleted}})
+    end
+  end
+
+  # Replacing an item by GC: the linked list neighbours keep pointing at it in Yjs too
+  # (replaceStruct keeps positions), so we leave pointers untouched except the content.
+  defp detach_gc(s, _it), do: s
+
+  defp gc_content(s, %{content: {:type, _, _}, id: id}) do
+    bid = {:item, id}
+
+    case branch(s, bid) do
+      nil ->
+        s
+
+      b ->
+        s = gc_chain(s, b.start)
+
+        s =
+          Enum.reduce(b.map, s, fn {_k, iid}, s ->
+            gc_chain(s, iid, :left)
+          end)
+
+        %{s | branches: Map.delete(s.branches, bid)}
+    end
+  end
+
+  defp gc_content(s, _), do: s
+
+  defp gc_chain(s, id, dir \\ :right)
+  defp gc_chain(s, nil, _), do: s
+
+  defp gc_chain(s, id, dir) do
+    case Map.get(s.items, id) do
+      nil ->
+        s
+
+      it ->
+        next = Map.get(it, dir)
+        s = if it.content == {:gc}, do: s, else: gc_item(s, %{it | deleted: true}, true)
+        gc_chain(s, next, dir)
+    end
+  end
+
+  @doc "Try to merge struct at id with its left neighbours (in client order)."
+  def try_merge_left(s, {client, clock} = id) do
+    if clock == 0 or not Map.has_key?(s.items, id) do
+      s
+    else
+      case find_start(s, {client, clock - 1}) do
+        nil ->
+          s
+
+        lid ->
+          left = item(s, lid)
+          right = item(s, id)
+
+          if mergeable?(left, right) do
+            merged = %{
+              left
+              | len: left.len + right.len,
+                content: Content.merge(left.content, right.content),
+                right: right.right,
+                keep: left.keep or right.keep
+            }
+
+            s = s |> remove_struct(id) |> put_item(merged)
+
+            s =
+              case right.right do
+                nil -> s
+                rr when merged.content != {:gc} -> put_item(s, %{item(s, rr) | left: lid})
+                _ -> s
+              end
+
+            s =
+              if right.parent_sub != nil and right.parent != nil do
+                update_branch(s, right.parent, fn b ->
+                  if Map.get(b.map, right.parent_sub) == id,
+                    do: %{b | map: Map.put(b.map, right.parent_sub, lid)},
+                    else: b
+                end)
+              else
+                s
+              end
+
+            try_merge_left(s, lid)
+          else
+            s
+          end
+      end
+    end
+  end
+
+  defp mergeable?(%{content: {:gc}}, %{content: {:gc}}), do: true
+  defp mergeable?(%{content: {:gc}}, _), do: false
+  defp mergeable?(_, %{content: {:gc}}), do: false
+
+  defp mergeable?(l, r) do
+    r.origin == last_id(l) and l.right == r.id and l.right_origin == r.right_origin and
+      l.deleted == r.deleted and l.redone == nil and r.redone == nil and
+      l.parent == r.parent and l.parent_sub == r.parent_sub and
+      Content.mergeable?(l.content, r.content)
+  end
+end

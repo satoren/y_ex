@@ -1,0 +1,414 @@
+defmodule Yex.Pure.Types do
+  @moduledoc false
+  # Operations on shared types (list / map semantics) over the pure store.
+  alias Yex.Pure.{Store, Content}
+
+  # ------------------------------------------------------------------ inputs
+
+  @doc "Converts an Elixir input value into an internal input."
+  def to_input(%Yex.MapPrelim{map: m}), do: {:prelim, :map, m}
+  def to_input(%Yex.ArrayPrelim{list: l}), do: {:prelim, :array, l}
+  def to_input(%Yex.TextPrelim{delta: d}), do: {:prelim, :text, d}
+  def to_input(%Yex.XmlTextPrelim{} = p), do: {:prelim, :xml_text, p}
+  def to_input(%Yex.XmlElementPrelim{tag: tag} = p), do: {:prelim, {:xml_element, tag}, p}
+  def to_input(%Yex.XmlFragmentPrelim{} = p), do: {:prelim, :xml_fragment, p}
+  def to_input(%Yex.WeakPrelim{} = p), do: {:prelim, :weak, p}
+  def to_input(%Yex.Doc{} = d), do: {:subdoc, d}
+  def to_input(v), do: {:any, to_any!(v)}
+
+  def to_any!(v) do
+    case to_any(v) do
+      {:ok, a} -> a
+      :error -> raise ArgumentError, "argument error"
+    end
+  end
+
+  def to_any(nil), do: {:ok, nil}
+  def to_any(true), do: {:ok, true}
+  def to_any(false), do: {:ok, false}
+  def to_any(:undefined), do: {:ok, :undefined}
+  def to_any(n) when is_integer(n), do: if(n >= -9_223_372_036_854_775_808 and n <= 9_223_372_036_854_775_807, do: {:ok, n}, else: :error)
+  def to_any(f) when is_float(f), do: {:ok, f}
+
+  def to_any(b) when is_binary(b) do
+    if String.valid?(b), do: {:ok, b}, else: {:ok, {:buffer, b}}
+  end
+
+  def to_any(%Yex.Buffer{data: d}) when is_binary(d), do: {:ok, {:buffer, d}}
+  def to_any(%_{}), do: :error
+
+  def to_any(l) when is_list(l) do
+    Enum.reduce_while(l, {:ok, []}, fn v, {:ok, acc} ->
+      case to_any(v) do
+        {:ok, a} -> {:cont, {:ok, [a | acc]}}
+        :error -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      e -> e
+    end
+  end
+
+  def to_any(m) when is_map(m) do
+    Enum.reduce_while(m, {:ok, %{}}, fn
+      {k, v}, {:ok, acc} when is_binary(k) ->
+        case to_any(v) do
+          {:ok, a} -> {:cont, {:ok, Map.put(acc, k, a)}}
+          :error -> {:halt, :error}
+        end
+
+      _, _ ->
+        {:halt, :error}
+    end)
+  end
+
+  def to_any(_), do: :error
+
+  # ------------------------------------------------------------------ outputs
+
+  @doc "Converts an internal any value to the Elixir representation y_ex exposes."
+  def out_any(n) when is_integer(n) and n >= -9_007_199_254_740_991 and n <= 9_007_199_254_740_991, do: n * 1.0
+  def out_any({:buffer, b}), do: %Yex.Buffer{data: b}
+  def out_any(l) when is_list(l), do: Enum.map(l, &out_any/1)
+  def out_any(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, out_any(v)} end)
+  def out_any(v), do: v
+
+  @doc "Elixir value for item content at unit `i` (doc = Yex.Doc struct)."
+  def out_value(s, doc, it, i \\ 0) do
+    case it.content do
+      {:type, _, _} -> out_type(s, doc, {:item, it.id})
+      {:doc, _, _} -> Yex.Pure.Subdocs.out(s, doc, it)
+      {:string, _} -> Enum.at(Content.values(it.content), i)
+      c -> c |> Content.values() |> Enum.at(i) |> out_any()
+    end
+  end
+
+  def out_type(s, doc, bid0) do
+    b = Store.branch(s, bid0)
+    bid = Yex.Pure.Ref.encode(bid0)
+
+    case b && b.kind do
+      :text -> %Yex.Text{doc: doc, reference: bid}
+      :array -> %Yex.Array{doc: doc, reference: bid}
+      :map -> %Yex.Map{doc: doc, reference: bid}
+      :xml_element -> %Yex.XmlElement{doc: doc, reference: bid}
+      :xml_fragment -> %Yex.XmlFragment{doc: doc, reference: bid}
+      :xml_text -> %Yex.XmlText{doc: doc, reference: bid}
+      :weak_link -> %Yex.WeakLink{doc: doc, reference: bid}
+      _ -> %Yex.UndefinedRef{doc: doc}
+    end
+  end
+
+  # ------------------------------------------------------------------ item creation
+
+  @doc "Creates and integrates an item for `input` between left and right. Returns {s, id}."
+  def create_item(s, bid, left, right, input, parent_sub \\ nil) do
+    id = {s.client_id, Store.get_state(s, s.client_id)}
+    origin = if left, do: Store.last_id(Store.item(s, left)), else: nil
+
+    {content, rest} =
+      case input do
+        {:any, v} -> {{:any, [v]}, nil}
+        {:any_list, vs} -> {{:any, vs}, nil}
+        {:string, u} -> {{:string, u}, nil}
+        {:embed, v} -> {{:embed, v}, nil}
+        {:format, k, v} -> {{:format, k, v}, nil}
+        {:prelim, :weak, p} -> Yex.Pure.Weak.prelim_content(s, p)
+        {:prelim, {:xml_element, tag}, p} -> {{:type, :xml_element, tag}, {:xml_element, p}}
+        {:prelim, kind, data} -> {{:type, kind, nil}, {kind, data}}
+        {:subdoc, d} -> Yex.Pure.Subdocs.content(s, d)
+      end
+
+    it = Store.new_item(id, left, origin, right, right, bid, parent_sub, content)
+    {s, id} = Store.integrate(s, it)
+    s = if rest, do: fill_prelim(s, {:item, id}, rest), else: s
+    {s, id}
+  end
+
+  def fill_prelim(s, bid, {:map, m}) do
+    Enum.reduce(m, s, fn {k, v}, s -> map_set(s, bid, k, to_input(v)) end)
+  end
+
+  def fill_prelim(s, bid, {:array, l}) do
+    list_insert(s, bid, 0, Enum.map(l, &to_input/1))
+  end
+
+  def fill_prelim(s, bid, {:text, delta}), do: Yex.Pure.Text.apply_delta(s, bid, delta)
+  def fill_prelim(s, bid, {:xml_text, p}), do: Yex.Pure.Xml.fill_text(s, bid, p)
+  def fill_prelim(s, bid, {:xml_element, p}), do: Yex.Pure.Xml.fill_element(s, bid, p)
+  def fill_prelim(s, bid, {:xml_fragment, p}), do: Yex.Pure.Xml.fill_fragment(s, bid, p)
+  def fill_prelim(s, bid, {:weak, p}), do: Yex.Pure.Weak.fill(s, bid, p)
+
+  # ------------------------------------------------------------------ lists
+
+  @doc "Visible items in a list branch: [{id, item}]"
+  def list_items(s, bid) do
+    b = Store.branch(s, bid)
+    collect(s, b && b.start, [])
+  end
+
+  defp collect(_s, nil, acc), do: Enum.reverse(acc)
+
+  defp collect(s, id, acc) do
+    it = Store.item(s, id)
+    acc = if not it.deleted and Store.countable?(it), do: [it | acc], else: acc
+    collect(s, it.right, acc)
+  end
+
+  def list_values(s, doc, bid) do
+    list_items(s, bid)
+    |> Enum.flat_map(fn it ->
+      case it.content do
+        {:type, _, _} -> [out_value(s, doc, it)]
+        {:doc, _, _} -> [out_value(s, doc, it)]
+        c -> c |> Content.values() |> Enum.map(&out_any/1)
+      end
+    end)
+  end
+
+  def list_length(s, bid) do
+    case Store.branch(s, bid) do
+      nil -> 0
+      b -> b.len
+    end
+  end
+
+  @doc "Finds (left, right) ids for inserting at `index` in a list, splitting if needed."
+  def list_position(s, bid, index) do
+    b = Store.branch(s, bid)
+
+    if index == 0 do
+      {s, nil, b.start}
+    else
+      walk_pos(s, b.start, index)
+    end
+  end
+
+  defp walk_pos(_s, nil, _index), do: raise(ArgumentError, "Index out of bounds")
+
+  defp walk_pos(s, id, index) do
+    it = Store.item(s, id)
+
+    if not it.deleted and Store.countable?(it) do
+      cond do
+        index < it.len ->
+          {s, _l, r} = Store.split_item(s, it, index)
+          {s, id, r}
+
+        index == it.len ->
+          {s, id, Store.item(s, id).right}
+
+        true ->
+          walk_pos(s, it.right, index - it.len)
+      end
+    else
+      walk_pos(s, it.right, index)
+    end
+  end
+
+  def list_insert(s, bid, index, inputs) do
+    len = list_length(s, bid)
+    if index > len or index < 0, do: raise(ArgumentError, "Index out of bounds")
+    {s, left, right} = list_position(s, bid, index)
+    insert_after(s, bid, left, right, inputs) |> elem(0)
+  end
+
+  @doc "Inserts inputs between left/right, packing consecutive any values. Returns {s, ids}."
+  def insert_after(s, bid, left, right, inputs) do
+    groups = normalize_groups(inputs)
+
+    Enum.reduce(groups, {s, left, []}, fn g, {s, left, ids} ->
+      input =
+        case g do
+          {:anys, vs} -> {:any_list, vs}
+          {:single, i} -> i
+        end
+
+      {s, id} = create_item(s, bid, left, right, input)
+      {s, id, [id | ids]}
+    end)
+    |> then(fn {s, _l, ids} -> {s, Enum.reverse(ids)} end)
+  end
+
+  # consecutive plain values are packed into one ContentAny item, like yrs insert_range
+  defp normalize_groups(inputs) do
+    {groups, acc} =
+      Enum.reduce(inputs, {[], []}, fn
+        {:any, v}, {gs, acc} -> {gs, [v | acc]}
+        other, {gs, []} -> {[{:single, other} | gs], []}
+        other, {gs, acc} -> {[{:single, other}, {:anys, Enum.reverse(acc)} | gs], []}
+      end)
+
+    groups = if acc == [], do: groups, else: [{:anys, Enum.reverse(acc)} | groups]
+    Enum.reverse(groups)
+  end
+
+  def list_delete(s, bid, index, length) do
+    total = list_length(s, bid)
+
+    if index < 0 or index + length > total do
+      raise ArgumentError, "Index out of bounds"
+    end
+
+    if length == 0 do
+      s
+    else
+      b = Store.branch(s, bid)
+      {s, start} = skip_to(s, b.start, index)
+      delete_n(s, start, length)
+    end
+  end
+
+  defp skip_to(s, id, 0), do: {s, id}
+
+  defp skip_to(s, id, index) do
+    it = Store.item(s, id)
+
+    if not it.deleted and Store.countable?(it) do
+      if index < it.len do
+        {s, _l, r} = Store.split_item(s, it, index)
+        {s, r}
+      else
+        skip_to(s, it.right, index - it.len)
+      end
+    else
+      skip_to(s, it.right, index)
+    end
+  end
+
+  defp delete_n(s, _id, 0), do: s
+  defp delete_n(s, nil, _), do: s
+
+  defp delete_n(s, id, n) do
+    it = Store.item(s, id)
+
+    if not it.deleted and Store.countable?(it) do
+      s =
+        if n < it.len do
+          {s, _, _} = Store.split_item(s, it, n)
+          s
+        else
+          s
+        end
+
+      it = Store.item(s, id)
+      s = Store.delete(s, id)
+      delete_n(s, it.right, n - it.len)
+    else
+      delete_n(s, it.right, n)
+    end
+  end
+
+  @doc "Returns {item, offset} for list index or nil."
+  def list_get(s, bid, index) do
+    b = Store.branch(s, bid)
+    if index < 0, do: nil, else: get_at(s, b && b.start, index)
+  end
+
+  defp get_at(_s, nil, _), do: nil
+
+  defp get_at(s, id, index) do
+    it = Store.item(s, id)
+
+    if not it.deleted and Store.countable?(it) do
+      if index < it.len, do: {it, index}, else: get_at(s, it.right, index - it.len)
+    else
+      get_at(s, it.right, index)
+    end
+  end
+
+  # ------------------------------------------------------------------ maps
+
+  def map_set(s, bid, key, input) do
+    b = Store.branch(s, bid)
+    left = Map.get(b.map, key)
+    {s, _id} = create_item(s, bid, left, nil, input, key)
+    s
+  end
+
+  def map_get_item(s, bid, key) do
+    case Store.branch(s, bid) do
+      nil ->
+        nil
+
+      b ->
+        case Map.get(b.map, key) do
+          nil -> nil
+          id -> case Store.item(s, id) do
+              %{deleted: true} -> nil
+              it -> it
+            end
+        end
+    end
+  end
+
+  def map_delete(s, bid, key) do
+    case map_get_item(s, bid, key) do
+      nil -> s
+      it -> Store.delete(s, it.id)
+    end
+  end
+
+  def map_entries(s, bid) do
+    case Store.branch(s, bid) do
+      nil ->
+        []
+
+      b ->
+        b.map
+        |> Enum.flat_map(fn {k, id} ->
+          it = Store.item(s, id)
+          if it.deleted, do: [], else: [{k, it}]
+        end)
+    end
+  end
+
+  def item_value(s, doc, it) do
+    case it.content do
+      {:any, l} -> out_any(List.last(l))
+      {:json, l} -> out_any(List.last(l))
+      _ -> out_value(s, doc, it, it.len - 1)
+    end
+  end
+
+  # ------------------------------------------------------------------ JSON
+
+  def to_json(s, bid) do
+    b = Store.branch(s, bid)
+
+    case b.kind do
+      :map ->
+        map_entries(s, bid) |> Map.new(fn {k, it} -> {k, item_json(s, it, it.len - 1)} end)
+
+      :array ->
+        list_items(s, bid)
+        |> Enum.flat_map(fn it ->
+          case it.content do
+            {:type, _, _} -> [item_json(s, it, 0)]
+            {:doc, _, _} -> [item_json(s, it, 0)]
+            c -> c |> Content.values() |> Enum.map(&json_any/1)
+          end
+        end)
+
+      k when k in [:text, :xml_text] ->
+        Yex.Pure.Text.to_string(s, bid)
+
+      k when k in [:xml_element, :xml_fragment] ->
+        Yex.Pure.Xml.to_string(s, bid)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp item_json(s, it, i) do
+    case it.content do
+      {:type, _, _} -> to_json(s, {:item, it.id})
+      {:doc, guid, _} -> %{"guid" => guid}
+      c -> c |> Content.values() |> Enum.at(i) |> json_any()
+    end
+  end
+
+  defp json_any(v), do: out_any(v)
+end

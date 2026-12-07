@@ -1,0 +1,594 @@
+defmodule Yex.Pure.Update do
+  @moduledoc false
+  # Yjs update format v1: decoding, encoding and integration.
+  import Bitwise
+  alias Yex.Pure.{Lib0, Content, Store}
+
+  # ------------------------------------------------------------------ decoding
+
+  @doc "Decodes an update into {structs_by_client, delete_set}. Throws on malformed input."
+  def decode(bin) do
+    {n, rest} = Lib0.read_var_uint(bin)
+
+    {clients, rest} =
+      Enum.reduce(1..n//1, {%{}, rest}, fn _, {acc, r} ->
+        {num, r} = Lib0.read_var_uint(r)
+        {client, r} = Lib0.read_var_uint(r)
+        {clock, r} = Lib0.read_var_uint(r)
+        {structs, r, _} = read_structs(r, num, client, clock, [])
+        {Map.update(acc, client, structs, &(&1 ++ structs)), r}
+      end)
+
+    {ds, rest} = decode_ds(rest)
+    {clients, ds, rest}
+  end
+
+  defp read_structs(r, 0, _client, clock, acc), do: {Enum.reverse(acc), r, clock}
+
+  defp read_structs(<<info, r::binary>>, n, client, clock, acc) do
+    case info &&& 0x1F do
+      0 ->
+        {len, r} = Lib0.read_var_uint(r)
+        read_structs(r, n - 1, client, clock + len, [%{kind: :gc, id: {client, clock}, len: len} | acc])
+
+      10 ->
+        {len, r} = Lib0.read_var_uint(r)
+        read_structs(r, n - 1, client, clock + len, [%{kind: :skip, id: {client, clock}, len: len} | acc])
+
+      ref ->
+        {origin, r} = if (info &&& 0x80) != 0, do: read_id(r), else: {nil, r}
+        {right_origin, r} = if (info &&& 0x40) != 0, do: read_id(r), else: {nil, r}
+        cant_copy = (info &&& 0xC0) == 0
+
+        {parent, r} =
+          if cant_copy do
+            {is_key, r} = Lib0.read_var_uint(r)
+
+            if is_key == 1 do
+              {name, r} = Lib0.read_var_string(r)
+              {{:root, name}, r}
+            else
+              {id, r} = read_id(r)
+              {{:id, id}, r}
+            end
+          else
+            {nil, r}
+          end
+
+        {parent_sub, r} =
+          if cant_copy and (info &&& 0x20) != 0, do: Lib0.read_var_string(r), else: {nil, r}
+
+        {content, len, r} = Content.decode(ref, r, nil)
+
+        st = %{
+          kind: :item,
+          id: {client, clock},
+          len: len,
+          origin: origin,
+          right_origin: right_origin,
+          parent: parent,
+          parent_sub: parent_sub,
+          content: content
+        }
+
+        read_structs(r, n - 1, client, clock + len, [st | acc])
+    end
+  end
+
+  defp read_structs(<<>>, _n, _c, _k, _acc), do: throw(:unexpected_end)
+
+  defp read_id(r) do
+    {c, r} = Lib0.read_var_uint(r)
+    {k, r} = Lib0.read_var_uint(r)
+    {{c, k}, r}
+  end
+
+  def decode_ds(<<>>), do: {%{}, <<>>}
+
+  def decode_ds(bin) do
+    {n, rest} = Lib0.read_var_uint(bin)
+
+    Enum.reduce(1..n//1, {%{}, rest}, fn _, {acc, r} ->
+      {client, r} = Lib0.read_var_uint(r)
+      {m, r} = Lib0.read_var_uint(r)
+
+      {ranges, r} =
+        Lib0.read_n(r, m, fn b ->
+          {k, b} = Lib0.read_var_uint(b)
+          {l, b} = Lib0.read_var_uint(b)
+          {{k, l}, b}
+        end)
+
+      ranges = Enum.filter(ranges, fn {_, l} -> l > 0 end)
+      if ranges == [], do: {acc, r}, else: {Map.update(acc, client, ranges, &(&1 ++ ranges)), r}
+    end)
+  end
+
+  def decode_sv(bin) do
+    {n, rest} = Lib0.read_var_uint(bin)
+
+    {pairs, rest} =
+      Lib0.read_n(rest, n, fn b ->
+        {c, b} = Lib0.read_var_uint(b)
+        {k, b} = Lib0.read_var_uint(b)
+        {{c, k}, b}
+      end)
+
+    {Map.new(pairs), rest}
+  end
+
+  # ------------------------------------------------------------------ encoding
+
+  def encode_sv(sv) do
+    entries = sv |> Enum.filter(fn {_, k} -> k > 0 end) |> Enum.sort_by(fn {c, _} -> -c end)
+    IO.iodata_to_binary([Lib0.var_uint(length(entries)), Enum.map(entries, fn {c, k} -> [Lib0.var_uint(c), Lib0.var_uint(k)] end)])
+  end
+
+  def encode_ds(ds) do
+    entries =
+      ds
+      |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
+      |> Enum.reject(fn {_, r} -> r == [] end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+
+    [
+      Lib0.var_uint(length(entries)),
+      Enum.map(entries, fn {c, ranges} ->
+        [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), Enum.map(ranges, fn {k, l} -> [Lib0.var_uint(k), Lib0.var_uint(l)] end)]
+      end)
+    ]
+  end
+
+  @doc "Encodes all structs newer than `remote_sv` plus the full delete set."
+  def encode_state_as_update(%Store{} = s, remote_sv) do
+    ds = Store.ds_from_store(s)
+    IO.iodata_to_binary([encode_structs(s, remote_sv), encode_ds(ds)])
+  end
+
+  def encode_structs(s, remote_sv) do
+    clients =
+      s.sv
+      |> Enum.filter(fn {c, k} -> k > Map.get(remote_sv, c, 0) end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+
+    [
+      Lib0.var_uint(length(clients)),
+      Enum.map(clients, fn {c, _} ->
+        clock = Map.get(remote_sv, c, 0)
+        clock = max(clock, first_clock(s, c))
+        ids = Store.client_structs_from(s, c, clock)
+
+        [
+          Lib0.var_uint(length(ids)),
+          Lib0.var_uint(c),
+          Lib0.var_uint(clock),
+          Enum.map(ids, fn {_, k} = id ->
+            write_item(s, Store.item(s, id), max(0, clock - k))
+          end)
+        ]
+      end)
+    ]
+  end
+
+  defp first_clock(s, c) do
+    case Store.client_structs(s, c) do
+      [{_, k} | _] -> k
+      [] -> 0
+    end
+  end
+
+  @doc "Encodes one stored item with offset."
+  def write_item(_s, %{content: {:gc}, len: len}, offset), do: [<<0>>, Lib0.var_uint(len - offset)]
+
+  def write_item(s, it, offset) do
+    {c, k} = it.id
+    origin = if offset > 0, do: {c, k + offset - 1}, else: it.origin
+    content = if offset > 0, do: elem(split_content(it, offset), 1), else: it.content
+    len = it.len - offset
+
+    info =
+      (Content.ref(content) &&& 0x1F) ||| if(origin, do: 0x80, else: 0) |||
+        if(it.right_origin, do: 0x40, else: 0) ||| if(it.parent_sub, do: 0x20, else: 0)
+
+    parent_info =
+      if origin == nil and it.right_origin == nil do
+        p =
+          case it.parent do
+            {:root, name} ->
+              [Lib0.var_uint(1), Lib0.var_string(name)]
+
+            {:item, pid} ->
+              [Lib0.var_uint(0), write_id(pid)]
+
+            {:id, pid} ->
+              [Lib0.var_uint(0), write_id(pid)]
+
+            nil ->
+              # parent lost (e.g. through gc), but item still referenced
+              [Lib0.var_uint(1), Lib0.var_string("")]
+          end
+
+        [p, if(it.parent_sub, do: Lib0.var_string(it.parent_sub), else: [])]
+      else
+        []
+      end
+
+    _ = s
+
+    [
+      <<info>>,
+      if(origin, do: write_id(origin), else: []),
+      if(it.right_origin, do: write_id(it.right_origin), else: []),
+      parent_info,
+      case content do
+        {:deleted} -> Lib0.var_uint(len)
+        other -> Content.encode(other)
+      end
+    ]
+  end
+
+  defp split_content(%{content: {:deleted}} = _it, _offset), do: {{:deleted}, {:deleted}}
+  defp split_content(it, offset), do: Content.split(it.content, offset)
+
+  def write_id({c, k}), do: [Lib0.var_uint(c), Lib0.var_uint(k)]
+
+  @doc "Update produced by a transaction."
+  def encode_txn_update(s, before_state, ds) do
+    IO.iodata_to_binary([encode_structs(s, before_state), encode_ds(ds)])
+  end
+
+  # Encodes decoded (not integrated) structs, e.g. pending ones.
+  def encode_decoded(structs_by_client, ds) do
+    clients =
+      structs_by_client
+      |> Enum.reject(fn {_, l} -> l == [] end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+
+    IO.iodata_to_binary([
+      Lib0.var_uint(length(clients)),
+      Enum.map(clients, fn {c, structs} ->
+        structs = Enum.sort_by(structs, fn %{id: {_, k}} -> k end)
+        [%{id: {_, k0}} | _] = structs
+        {written, _} = fill_gaps(structs, k0)
+        [Lib0.var_uint(length(written)), Lib0.var_uint(c), Lib0.var_uint(k0), Enum.map(written, &write_decoded/1)]
+      end),
+      encode_ds(ds)
+    ])
+  end
+
+  defp fill_gaps(structs, k0) do
+    Enum.flat_map_reduce(structs, k0, fn %{id: {c, k}, len: len} = st, next ->
+      cond do
+        k > next -> {[%{kind: :skip, id: {c, next}, len: k - next}, st], k + len}
+        k < next -> {[], next}
+        true -> {[st], k + len}
+      end
+    end)
+  end
+
+  def write_decoded(%{kind: :gc, len: len}), do: [<<0>>, Lib0.var_uint(len)]
+  def write_decoded(%{kind: :skip, len: len}), do: [<<10>>, Lib0.var_uint(len)]
+
+  def write_decoded(%{kind: :item} = st) do
+    info =
+      (Content.ref(st.content) &&& 0x1F) ||| if(st.origin, do: 0x80, else: 0) |||
+        if(st.right_origin, do: 0x40, else: 0) ||| if(st.parent_sub, do: 0x20, else: 0)
+
+    parent_info =
+      if st.origin == nil and st.right_origin == nil do
+        p =
+          case st.parent do
+            {:root, name} -> [Lib0.var_uint(1), Lib0.var_string(name)]
+            {:id, pid} -> [Lib0.var_uint(0), write_id(pid)]
+            {:item, pid} -> [Lib0.var_uint(0), write_id(pid)]
+            nil -> [Lib0.var_uint(1), Lib0.var_string("")]
+          end
+
+        [p, if(st.parent_sub, do: Lib0.var_string(st.parent_sub), else: [])]
+      else
+        []
+      end
+
+    [
+      <<info>>,
+      if(st.origin, do: write_id(st.origin), else: []),
+      if(st.right_origin, do: write_id(st.right_origin), else: []),
+      parent_info,
+      case st.content do
+        {:deleted} -> Lib0.var_uint(st.len)
+        other -> Content.encode(other)
+      end
+    ]
+  end
+
+  # ------------------------------------------------------------------ applying
+
+  @doc """
+  Integrates decoded structs and a delete set into the state (which must have an open
+  transaction). Structs and deletions that cannot be applied yet are kept as pending.
+  """
+  def apply(%Store{} = s, structs_by_client, ds) do
+    {queues, had_pending} =
+      case s.pending do
+        nil ->
+          {structs_by_client, false}
+
+        pend ->
+          {Map.merge(pend, structs_by_client, fn _, a, b -> a ++ b end), true}
+      end
+
+    queues =
+      Map.new(queues, fn {c, l} ->
+        {c, l |> Enum.reject(&(&1.kind == :skip)) |> Enum.sort_by(fn %{id: {_, k}} -> k end)}
+      end)
+
+    {s, rest} = integrate_loop(s, queues)
+    rest = rest |> Enum.reject(fn {_, l} -> l == [] end) |> Map.new()
+    s = %{s | pending: if(rest == %{}, do: nil, else: rest)}
+
+    # delete sets: retry pending ones together with the new one
+    all_ds =
+      case s.pending_ds do
+        nil -> ds
+        pds -> Map.merge(pds, ds, fn _, a, b -> a ++ b end)
+      end
+
+    _ = had_pending
+    {s, unapplied} = apply_ds(s, all_ds)
+    %{s | pending_ds: if(unapplied == %{}, do: nil, else: unapplied)}
+  end
+
+  defp integrate_loop(s, queues) do
+    {s, queues, progress} =
+      Enum.reduce(Map.keys(queues) |> Enum.sort(), {s, queues, false}, fn c, {s, qs, prog} ->
+        {s, q, p} = process_queue(s, Map.fetch!(qs, c), false)
+        {s, Map.put(qs, c, q), prog or p}
+      end)
+
+    if progress, do: integrate_loop(s, queues), else: {s, queues}
+  end
+
+  defp process_queue(s, [], p), do: {s, [], p}
+
+  defp process_queue(s, [st | rest] = q, p) do
+    {client, clock} = st.id
+    state = Store.get_state(s, client)
+
+    cond do
+      clock + st.len <= state ->
+        process_queue(s, rest, p)
+
+      clock > state ->
+        {s, q, p}
+
+      true ->
+        offset = state - clock
+
+        case missing(s, st) do
+          nil ->
+            s = integrate_struct(s, st, offset)
+            process_queue(s, rest, true)
+
+          _ ->
+            {s, q, p}
+        end
+    end
+  end
+
+  defp missing(_s, %{kind: :gc}), do: nil
+
+  defp missing(s, %{id: {client, _}} = st) do
+    dep = fn
+      {c, k} when c != client -> if k >= Store.get_state(s, c), do: c, else: nil
+      _ -> nil
+    end
+
+    dep.(st.origin) || dep.(st.right_origin) ||
+      case st.parent do
+        {:id, pid} -> dep.(pid)
+        _ -> nil
+      end
+  end
+
+  defp integrate_struct(s, %{kind: :gc, id: {c, k}, len: len}, offset) do
+    it = Store.new_item({c, k + offset}, nil, nil, nil, nil, nil, nil, {:gc}, len - offset)
+    Store.add_struct(s, %{it | deleted: true})
+  end
+
+  defp integrate_struct(s, st, offset) do
+    {s, left} =
+      case st.origin do
+        nil -> {s, nil}
+        o -> Store.clean_end(s, o)
+      end
+
+    {s, right} =
+      case st.right_origin do
+        nil -> {s, nil}
+        ro -> Store.clean_start(s, ro)
+      end
+
+    left_it = left && Store.item(s, left)
+    right_it = right && Store.item(s, right)
+    gc? = fn it -> it != nil and it.content == {:gc} end
+
+    {s, parent, parent_sub} =
+      cond do
+        gc?.(left_it) or gc?.(right_it) ->
+          {s, nil, nil}
+
+        st.parent == nil ->
+          cond do
+            left_it != nil -> {s, left_it.parent, left_it.parent_sub}
+            right_it != nil -> {s, right_it.parent, right_it.parent_sub}
+            true -> {s, nil, nil}
+          end
+
+        match?({:id, _}, st.parent) ->
+          {:id, pid} = st.parent
+
+          case Store.get_item(s, pid) do
+            %{content: {:type, _, _}, id: start} ->
+              if Map.has_key?(s.branches, {:item, start}),
+                do: {s, {:item, start}, st.parent_sub},
+                else: {s, nil, nil}
+
+            _ ->
+              {s, nil, nil}
+          end
+
+        match?({:root, _}, st.parent) ->
+          {:root, name} = st.parent
+          {s, bid} = Store.get_or_create_root(s, name, :undefined)
+          {s, bid, st.parent_sub}
+      end
+
+    it =
+      Store.new_item(
+        st.id,
+        left,
+        left_it && Store.last_id(left_it),
+        right,
+        right,
+        parent,
+        parent_sub,
+        st.content,
+        st.len
+      )
+
+    it = %{it | right_origin: right}
+    {s, _} = Store.integrate(s, it, offset)
+    s
+  end
+
+  @doc "Applies a delete set. Returns {s, unapplied_ds}."
+  def apply_ds(s, ds) do
+    Enum.reduce(ds, {s, %{}}, fn {client, ranges}, {s, un} ->
+      state = Store.get_state(s, client)
+
+      Enum.reduce(ranges, {s, un}, fn {clock, len}, {s, un} ->
+        end_clock = clock + len
+
+        if clock < state do
+          un = if state < end_clock, do: add_range(un, client, state, end_clock - state), else: un
+
+          s =
+            Store.iterate_range(s, client, clock, min(end_clock, state) - clock, fn s, it ->
+              if it.deleted or it.content == {:gc} or it.parent == nil,
+                do: s,
+                else: Store.delete(s, it.id)
+            end)
+
+          {s, un}
+        else
+          {s, add_range(un, client, clock, len)}
+        end
+      end)
+    end)
+  end
+
+  defp add_range(ds, c, k, l), do: Map.update(ds, c, [{k, l}], &(&1 ++ [{k, l}]))
+
+  # ------------------------------------------------------------------ update utilities (no doc)
+
+  @doc "Merges several updates into one (by integrating them into a scratch store)."
+  def merge_updates(updates) do
+    decoded = Enum.map(updates, &decode/1)
+
+    structs =
+      Enum.reduce(decoded, %{}, fn {cl, _, _}, acc ->
+        Map.merge(acc, cl, fn _, a, b -> a ++ b end)
+      end)
+
+    ds =
+      Enum.reduce(decoded, %{}, fn {_, d, _}, acc ->
+        Map.merge(acc, d, fn _, a, b -> a ++ b end)
+      end)
+
+    structs = Map.new(structs, fn {c, l} -> {c, dedupe_structs(l)} end)
+    encode_decoded(structs, Store.normalize_ds(ds))
+  end
+
+  # Removes duplicated / overlapping structs, keeping a clock-ordered sequence. Overlaps are
+  # trimmed by slicing the later struct.
+  def dedupe_structs(list) do
+    list
+    |> Enum.reject(&(&1.kind == :skip))
+    |> Enum.sort_by(fn %{id: {_, k}, len: len} -> {k, -len} end)
+    |> Enum.reduce({[], nil}, fn %{id: {c, k}, len: len} = st, {acc, next} ->
+      cond do
+        next == nil or k >= next ->
+          {[st | acc], k + len}
+
+        k + len <= next ->
+          {acc, next}
+
+        true ->
+          off = next - k
+          {[slice_decoded(st, off, c, k) | acc], k + len}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  def slice_decoded(%{kind: :gc} = st, off, c, k), do: %{st | id: {c, k + off}, len: st.len - off}
+
+  def slice_decoded(%{kind: :item} = st, off, c, k) do
+    content =
+      case st.content do
+        {:deleted} -> {:deleted}
+        other -> elem(Content.split(other, off), 1)
+      end
+
+    %{st | id: {c, k + off}, len: st.len - off, origin: {c, k + off - 1}, content: content}
+  end
+
+  def state_vector_of_decoded(structs_by_client) do
+    structs_by_client
+    |> Enum.map(fn {c, l} ->
+      l = Enum.reject(l, &(&1.kind == :skip)) |> Enum.sort_by(fn %{id: {_, k}} -> k end)
+
+      # state vector of an update only counts structs contiguous from clock 0
+      clock =
+        Enum.reduce_while(l, nil, fn %{id: {_, k}, len: len}, acc ->
+          cond do
+            acc == nil and k == 0 -> {:cont, len}
+            acc == nil -> {:halt, nil}
+            k <= acc -> {:cont, max(acc, k + len)}
+            true -> {:halt, acc}
+          end
+        end)
+
+      {c, clock}
+    end)
+    |> Enum.reject(fn {_, k} -> k == nil end)
+    |> Map.new()
+  end
+
+  def diff_update(update, sv) do
+    {structs, ds, _} = decode(update)
+
+    structs =
+      structs
+      |> Enum.map(fn {c, l} ->
+        from = Map.get(sv, c, 0)
+
+        l =
+          l
+          |> Enum.reject(&(&1.kind == :skip))
+          |> Enum.flat_map(fn %{id: {_, k}, len: len} = st ->
+            cond do
+              k + len <= from -> []
+              k >= from -> [st]
+              true -> [slice_decoded(st, from - k, c, k)]
+            end
+          end)
+
+        {c, l}
+      end)
+      |> Map.new()
+
+    encode_decoded(structs, ds)
+  end
+end
