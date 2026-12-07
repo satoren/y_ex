@@ -1396,7 +1396,7 @@ defmodule Yex.Nif do
   end
 
   defp um_raw(%Yex.UndoManager{doc: doc, reference: ref}, fun),
-    do: DocProc.raw(doc.reference, fn s -> fun.(s, ref) end)
+    do: DocProc.raw(doc.reference, fn s -> fun.(Yex.Pure.Undo.adopt(s, ref), ref) end)
 
   def undo_manager_new(doc, scope),
     do: undo_manager_new_with_options(doc, scope, %Yex.UndoManager.Options{})

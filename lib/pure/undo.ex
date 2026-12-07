@@ -16,6 +16,29 @@ defmodule Yex.Pure.Undo do
 
   def get(s, ref), do: Map.fetch!(managers(s), ref)
 
+  @doc """
+  A manager whose creating process exited is orphaned: it keeps its stacks but
+  stops capturing changes (the NIF freed it once nothing referenced it). Using it
+  again from any process adopts it back.
+  """
+  def orphan(s, refs) do
+    ums = Enum.reduce(refs, managers(s), fn ref, acc ->
+      case acc do
+        %{^ref => um} -> Map.put(acc, ref, Map.put(um, :orphan, true))
+        _ -> acc
+      end
+    end)
+
+    %{s | extra: Map.put(s.extra, :undo, ums)}
+  end
+
+  def adopt(s, ref) do
+    case managers(s) do
+      %{^ref => %{orphan: true} = um} -> put(s, ref, Map.delete(um, :orphan))
+      _ -> s
+    end
+  end
+
   def put(s, ref, um), do: %{s | extra: Map.put(s.extra, :undo, Map.put(managers(s), ref, um))}
 
   def new(s, struct, scope_bid, capture_timeout, tracked) do
@@ -199,6 +222,7 @@ defmodule Yex.Pure.Undo do
       changed = changed_parent_types(s, t)
 
       ums
+      |> Enum.reject(fn {_, um} -> Map.get(um, :orphan, false) end)
       |> Enum.sort_by(fn {_, um} -> um.seq end)
       |> Enum.reduce(s, fn {ref, _}, s -> handle_after(s, ref, t, changed) end)
     end

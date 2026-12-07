@@ -46,7 +46,9 @@ defmodule Yex.Pure.DocProc do
   # A NIF resource lived as long as something referenced it. A process cannot know that,
   # so a document process stays alive after its creator exits (known limitation of the
   # experiment) and only hibernates when idle.
-  def handle_info({:DOWN, mon, :process, _, _}, s) do
+  def handle_info({:DOWN, mon, :process, pid, _}, s) do
+    s = drop_owner(s, pid)
+
     case s.txn do
       %{owner_mon: ^mon} ->
         # The owner of the open transaction died: commit it (like the NIF resource being
@@ -66,7 +68,49 @@ defmodule Yex.Pure.DocProc do
   @impl true
   def handle_call(msg, {pid, _} = from, s) do
     Process.put(:yex_pure_caller, pid)
-    handle(msg, from, s)
+    subs = Map.keys(s.subs)
+    ums = Map.keys(Yex.Pure.Undo.managers(s))
+
+    case handle(msg, from, s) do
+      {:reply, r, s2, t} -> {:reply, r, track_owner(s2, pid, subs, ums), t}
+    end
+  end
+
+  # NIF subscriptions and undo managers were freed with the last term referencing them,
+  # usually when the process that made them exited. Approximate that: whatever a call
+  # registers belongs to the caller. When the caller goes down its subscriptions are
+  # dropped and its undo managers are orphaned (see Yex.Pure.Undo.orphan/2).
+  defp track_owner(s, pid, subs0, ums0) do
+    new_subs = Map.keys(s.subs) -- subs0
+    new_ums = Map.keys(Yex.Pure.Undo.managers(s)) -- ums0
+
+    if new_subs == [] and new_ums == [] do
+      s
+    else
+      owners = Map.get(s.extra, :owners, %{})
+
+      {mon, old_subs, old_ums} =
+        case owners do
+          %{^pid => e} -> e
+          _ -> {Process.monitor(pid), [], []}
+        end
+
+      e = {mon, new_subs ++ old_subs, new_ums ++ old_ums}
+      %{s | extra: Map.put(s.extra, :owners, Map.put(owners, pid, e))}
+    end
+  end
+
+  defp drop_owner(s, pid) do
+    owners = Map.get(s.extra, :owners, %{})
+
+    case owners do
+      %{^pid => {_mon, subs, ums}} ->
+        s = Yex.Pure.Undo.orphan(s, ums)
+        %{s | subs: Map.drop(s.subs, subs), extra: Map.put(s.extra, :owners, Map.delete(owners, pid))}
+
+      _ ->
+        s
+    end
   end
 
   defp handle({:write, ref, fun}, _from, s) do
