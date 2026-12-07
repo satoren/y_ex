@@ -64,7 +64,6 @@ defmodule Yex.Pure.Txn do
 
       notify(s, :update_v1, fn -> update end, t.origin)
       notify(s, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
-
     end
 
     s = Yex.Pure.Subdocs.after_commit(s, t)
@@ -73,15 +72,24 @@ defmodule Yex.Pure.Txn do
     s
   end
 
-  def ds_to_public(ds), do: Map.new(ds, fn {c, r} -> {c, Enum.map(r, fn {k, l} -> {k, l} end)} end)
+  def ds_to_public(ds),
+    do: Map.new(ds, fn {c, r} -> {c, Enum.map(r, fn {k, l} -> {k, l} end)} end)
 
   defp merge_all(s, t, ds, after_state) do
     s =
       Enum.reduce(ds, s, fn {client, ranges}, s ->
-        Enum.reduce(ranges, s, fn {k, l}, s ->
-          ids = Store.client_structs_between(s, client, k, k + l + 1)
+        # ranges inside this transaction's new structs are covered by the pass below
+        before = Map.get(t.before_state, client, 0)
+        fresh? = Map.get(after_state, client, 0) != before
 
-          Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
+        Enum.reduce(ranges, s, fn
+          {k, _l}, s when fresh? and k > before ->
+            s
+
+          {k, l}, s ->
+            ids = Store.client_structs_between(s, client, k, k + l + 1)
+
+            Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
         end)
       end)
 

@@ -36,11 +36,17 @@ defmodule Yex.Pure.Update do
     case info &&& 0x1F do
       0 ->
         {len, r} = Lib0.read_var_uint(r)
-        read_structs(r, n - 1, client, clock + len, [%{kind: :gc, id: {client, clock}, len: len} | acc])
+
+        read_structs(r, n - 1, client, clock + len, [
+          %{kind: :gc, id: {client, clock}, len: len} | acc
+        ])
 
       10 ->
         {len, r} = Lib0.read_var_uint(r)
-        read_structs(r, n - 1, client, clock + len, [%{kind: :skip, id: {client, clock}, len: len} | acc])
+
+        read_structs(r, n - 1, client, clock + len, [
+          %{kind: :skip, id: {client, clock}, len: len} | acc
+        ])
 
       ref ->
         {origin, r} = if (info &&& 0x80) != 0, do: read_id(r), else: {nil, r}
@@ -126,7 +132,11 @@ defmodule Yex.Pure.Update do
 
   def encode_sv(sv) do
     entries = sv |> Enum.filter(fn {_, k} -> k > 0 end) |> Enum.sort_by(fn {c, _} -> -c end)
-    IO.iodata_to_binary([Lib0.var_uint(length(entries)), Enum.map(entries, fn {c, k} -> [Lib0.var_uint(c), Lib0.var_uint(k)] end)])
+
+    IO.iodata_to_binary([
+      Lib0.var_uint(length(entries)),
+      Enum.map(entries, fn {c, k} -> [Lib0.var_uint(c), Lib0.var_uint(k)] end)
+    ])
   end
 
   def encode_ds(ds) do
@@ -145,7 +155,9 @@ defmodule Yex.Pure.Update do
   end
 
   defp ranges_io([], acc), do: Enum.reverse(acc)
-  defp ranges_io([{k, l} | rest], acc), do: ranges_io(rest, [Lib0.var_uint(l), Lib0.var_uint(k) | acc])
+
+  defp ranges_io([{k, l} | rest], acc),
+    do: ranges_io(rest, [Lib0.var_uint(l), Lib0.var_uint(k) | acc])
 
   @doc "Encodes all structs newer than `remote_sv` plus the full delete set."
   def encode_state_as_update(%Store{} = s, remote_sv) do
@@ -181,7 +193,8 @@ defmodule Yex.Pure.Update do
   defp first_clock(s, c), do: Store.first_clock(s, c) || 0
 
   @doc "Encodes one stored item with offset."
-  def write_item(_s, %{content: {:gc}, len: len}, offset), do: [<<0>>, Lib0.var_uint(len - offset)]
+  def write_item(_s, %{content: {:gc}, len: len}, offset),
+    do: [<<0>>, Lib0.var_uint(len - offset)]
 
   def write_item(s, it, offset) do
     {c, k} = it.id
@@ -253,7 +266,13 @@ defmodule Yex.Pure.Update do
         structs = Enum.sort_by(structs, fn %{id: {_, k}} -> k end)
         [%{id: {_, k0}} | _] = structs
         {written, _} = fill_gaps(structs, k0)
-        [Lib0.var_uint(length(written)), Lib0.var_uint(c), Lib0.var_uint(k0), Enum.map(written, &write_decoded/1)]
+
+        [
+          Lib0.var_uint(length(written)),
+          Lib0.var_uint(c),
+          Lib0.var_uint(k0),
+          Enum.map(written, &write_decoded/1)
+        ]
       end),
       encode_ds(ds)
     ])
@@ -322,7 +341,10 @@ defmodule Yex.Pure.Update do
 
     queues =
       Map.new(queues, fn {c, l} ->
-        {c, l |> Enum.reject(&(&1.kind == :skip)) |> Enum.sort_by(fn %{id: {_, k}} -> k end)}
+        if sorted_no_skip?(l, -1),
+          do: {c, l},
+          else:
+            {c, l |> Enum.reject(&(&1.kind == :skip)) |> Enum.sort_by(fn %{id: {_, k}} -> k end)}
       end)
 
     {s, rest} = integrate_loop(s, queues)
@@ -340,6 +362,12 @@ defmodule Yex.Pure.Update do
     {s, unapplied} = apply_ds(s, all_ds)
     %{s | pending_ds: if(unapplied == %{}, do: nil, else: unapplied)}
   end
+
+  # decoded updates are normally already in clock order with no skips
+  defp sorted_no_skip?([], _), do: true
+  defp sorted_no_skip?([%{kind: :skip} | _], _), do: false
+  defp sorted_no_skip?([%{id: {_, k}} | t], prev) when k > prev, do: sorted_no_skip?(t, k)
+  defp sorted_no_skip?(_, _), do: false
 
   defp integrate_loop(s, queues) do
     {s, queues, progress} =
@@ -380,18 +408,24 @@ defmodule Yex.Pure.Update do
 
   defp missing(_s, %{kind: :gc}), do: nil
 
-  defp missing(s, %{id: {client, _}} = st) do
-    dep = fn
-      {c, k} when c != client -> if k >= Store.get_state(s, c), do: c, else: nil
-      _ -> nil
-    end
+  defp missing(s, %{id: {client, _}, origin: o, right_origin: ro, parent: p}) do
+    sv = s.sv
 
-    dep.(st.origin) || dep.(st.right_origin) ||
-      case st.parent do
-        {:id, pid} -> dep.(pid)
+    dep_missing?(sv, client, o) || dep_missing?(sv, client, ro) ||
+      case p do
+        {:id, pid} -> dep_missing?(sv, client, pid)
         _ -> nil
       end
   end
+
+  defp dep_missing?(sv, client, {c, k}) when c != client do
+    case sv do
+      %{^c => state} when k < state -> nil
+      _ -> c
+    end
+  end
+
+  defp dep_missing?(_sv, _client, _), do: nil
 
   defp integrate_struct(s, %{kind: :gc, id: {c, k}, len: len}, offset) do
     it = Store.new_item({c, k + offset}, nil, nil, nil, nil, nil, nil, {:gc}, len - offset)
@@ -413,11 +447,10 @@ defmodule Yex.Pure.Update do
 
     left_it = left && Store.item(s, left)
     right_it = right && Store.item(s, right)
-    gc? = fn it -> it != nil and it.content == {:gc} end
 
     {s, parent, parent_sub} =
       cond do
-        gc?.(left_it) or gc?.(right_it) ->
+        gc_item?(left_it) or gc_item?(right_it) ->
           {s, nil, nil}
 
         st.parent == nil ->
@@ -450,7 +483,8 @@ defmodule Yex.Pure.Update do
       Store.new_item(
         st.id,
         left,
-        left_it && Store.last_id(left_it),
+        # clean_end left the origin as the last unit of `left`
+        left && st.origin,
         right,
         right,
         parent,
@@ -463,6 +497,9 @@ defmodule Yex.Pure.Update do
     {s, _} = Store.integrate(s, it, offset)
     s
   end
+
+  defp gc_item?(%{content: {:gc}}), do: true
+  defp gc_item?(_), do: false
 
   @doc "Applies a delete set. Returns {s, unapplied_ds}."
   def apply_ds(s, ds) do

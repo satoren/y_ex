@@ -102,30 +102,34 @@ defmodule Yex.Pure.Store do
 
   def put_item(s, %{id: id} = it), do: %{s | items: Map.put(s.items, id, it)}
 
-  def add_struct(s, %{id: {client, clock} = id, len: len} = it) do
-    # the index holds exactly the keys of `items`, so a known id is already indexed
-    index =
-      if Map.has_key?(s.items, id) do
-        s.index
-      else
-        Map.put(
-          s.index,
-          client,
-          ClockIndex.insert(Map.get_lazy(s.index, client, &ClockIndex.new/0), clock)
-        )
+  def add_struct(%{items: items} = s, %{id: {client, clock} = id, len: len} = it) do
+    stop = clock + len
+
+    sv =
+      case s.sv do
+        %{^client => st} = sv when st >= stop -> sv
+        sv -> Map.put(sv, client, stop)
       end
 
-    s =
-      if it.deleted and not Map.has_key?(s.items, id),
-        do: note_deleted(s, client, clock, len),
-        else: s
+    # the index holds exactly the keys of `items`, so a known id is already indexed
+    if Map.has_key?(items, id) do
+      %{s | items: Map.put(items, id, it), sv: sv}
+    else
+      idx =
+        case s.index do
+          %{^client => idx} -> idx
+          _ -> ClockIndex.new()
+        end
 
-    %{
-      s
-      | items: Map.put(s.items, id, it),
-        index: index,
-        sv: Map.update(s.sv, client, clock + len, &max(&1, clock + len))
-    }
+      s = if it.deleted, do: note_deleted(s, client, clock, len), else: s
+
+      %{
+        s
+        | items: Map.put(items, id, it),
+          index: Map.put(s.index, client, ClockIndex.insert(idx, clock)),
+          sv: sv
+      }
+    end
   end
 
   defp remove_struct(s, {client, clock} = id) do
@@ -333,38 +337,38 @@ defmodule Yex.Pure.Store do
     {add_struct(s, gc), it.id}
   end
 
-  def integrate(s, it, 0) do
+  def integrate(%{items: items} = s, it, 0) do
     parent = it.parent
     b = branch(s, parent)
 
-    left_right = if it.left, do: item(s, it.left).right, else: :none
-    right_left = if it.right, do: item(s, it.right).left, else: :none
+    left_it = if it.left, do: Map.fetch!(items, it.left)
+    right_it = if it.right, do: Map.fetch!(items, it.right)
 
     needs_conflict =
-      (it.left == nil and (it.right == nil or right_left != nil)) or
-        (it.left != nil and left_right != it.right)
+      if left_it == nil,
+        do: right_it == nil or right_it.left != nil,
+        else: left_it.right != it.right
 
-    it =
+    {it, left_it} =
       if needs_conflict do
         o =
           cond do
-            it.left != nil -> left_right
+            left_it != nil -> left_it.right
             it.parent_sub != nil -> leftmost(s, Map.get(b.map, it.parent_sub))
             true -> b.start
           end
 
         left = resolve_conflicts(s, it, o, it.left, MapSet.new(), MapSet.new())
-        %{it | left: left}
+        {%{it | left: left}, if(left == it.left, do: left_it, else: left && item(s, left))}
       else
-        it
+        {it, left_it}
       end
 
     # reconnect
     {s, it, b} =
-      if it.left != nil do
-        l = item(s, it.left)
-        s = put_item(s, %{l | right: it.id})
-        {s, %{it | right: l.right}, b}
+      if left_it != nil do
+        s = put_item(s, %{left_it | right: it.id})
+        {s, %{it | right: left_it.right}, b}
       else
         if it.parent_sub != nil do
           r = leftmost(s, Map.get(b.map, it.parent_sub))
