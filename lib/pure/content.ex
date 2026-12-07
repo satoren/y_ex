@@ -236,21 +236,8 @@ defmodule Yex.Pure.Content do
   def read_weak_source_raw(bin), do: read_weak_source(bin)
 
   defp read_weak_source(bin) do
-    <<flags, rest::binary>> = bin
-    {_c, r1} = Lib0.read_var_uint(rest)
-    {_k, r2} = Lib0.read_var_uint(r1)
-
-    r3 =
-      if Bitwise.band(flags, 4) != 0 do
-        {_c, r} = Lib0.read_var_uint(r2)
-        {_k, r} = Lib0.read_var_uint(r)
-        r
-      else
-        r2
-      end
-
-    used = byte_size(bin) - byte_size(r3)
-    {binary_part(bin, 0, used), r3}
+    {_src, rest} = Yex.Pure.Weak.decode(bin)
+    {binary_part(bin, 0, byte_size(bin) - byte_size(rest)), rest}
   end
 
   # ---- JSON for ContentJSON/Embed/Format ----

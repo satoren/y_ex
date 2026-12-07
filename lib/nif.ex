@@ -987,7 +987,7 @@ defmodule Yex.Nif do
     do: encode_diff_and_state_vector_v1(doc, txn, sv, nil)
 
   def apply_update_v1(doc, txn, update) do
-    case guard_decode(fn -> {:ok, Update.decode(update)} end) do
+    case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(Update.decode(update))} end) do
       {:ok, {structs, ds, _rest}} ->
         w(doc, txn, fn s ->
           s = if s.txn, do: %{s | txn: %{s.txn | local: false}}, else: s
@@ -1148,7 +1148,7 @@ defmodule Yex.Nif do
   def encode_state_as_update_v2_dirty(doc, txn, sv), do: encode_state_as_update_v2(doc, txn, sv, nil)
 
   def apply_update_v2(doc, txn, update) do
-    case guard_decode(fn -> {:ok, UpdateV2.decode(update)} end) do
+    case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(UpdateV2.decode(update))} end) do
       {:ok, {structs, ds, _rest}} ->
         w(doc, txn, fn s ->
           s = if s.txn, do: %{s | txn: %{s.txn | local: false}}, else: s
@@ -1482,6 +1482,39 @@ defmodule Yex.Nif do
         _ -> {:ok, Undo.put_meta(s, ref, id, value)}
       end
     end)
+  end
+
+  # ------------------------------------------------------------------ weak links
+
+  defp quote_range(t, txn, len_fun, index, length) do
+    tr(t, txn, fn s ->
+      with {i, n} <- capped(len_fun.(s), index, length),
+           {:ok, prelim} <- Yex.Pure.Weak.quote(s, bid(t), i, n) do
+        prelim
+      else
+        _ -> {:error, :out_of_bounds}
+      end
+    end)
+  end
+
+  def text_quote(t, txn, index, length), do: quote_range(t, txn, &Text.length(&1, bid(t)), index, length)
+  def xml_text_quote(t, txn, index, length), do: quote_range(t, txn, &Text.length(&1, bid(t)), index, length)
+  def array_quote(a, txn, index, length), do: quote_range(a, txn, &Types.list_length(&1, bid(a)), index, length)
+
+  def map_link(m, txn, key), do: tr(m, txn, fn s -> Yex.Pure.Weak.link(s, bid(m), key) end)
+
+  def weak_string(w, txn), do: tr(w, txn, fn s -> Yex.Pure.Weak.to_string(s, bid(w)) end)
+  def weak_unquote(w, txn), do: tr(w, txn, fn s -> Yex.Pure.Weak.unquote(s, w.doc, bid(w)) end)
+  def weak_deref(w, txn), do: tr(w, txn, fn s -> Yex.Pure.Weak.deref(s, w.doc, bid(w)) end)
+  def weak_as_prelim(w, txn), do: tr(w, txn, fn s -> Yex.Pure.Weak.as_prelim(s, bid(w)) end)
+
+  # ------------------------------------------------------------------ json path
+
+  def transaction_json_path_all(doc, txn, path) do
+    case Yex.Pure.JsonPath.parse(path) do
+      {:ok, tokens} -> r(doc, txn, fn s -> {{:ok, Yex.Pure.JsonPath.eval(s, doc, tokens)}, s} end)
+      {:error, msg} -> {:error, {:invalid_json_path, msg}}
+    end
   end
 
   # ------------------------------------------------------------------ not implemented yet

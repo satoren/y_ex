@@ -48,6 +48,27 @@ defmodule Yex.Pure.Sticky do
     end
   end
 
+  @doc "Id of the countable unit at `index` (yrs quote boundary), or nil when out of range."
+  def id_at(s, bid, index) do
+    b = Store.branch(s, bid)
+
+    with true <- b != nil and b.start != nil and index >= 0,
+         {:at, id, rel} <- forward(s, b.start, index) do
+      it = Store.item(s, id)
+      {c, k} = id
+
+      off =
+        case it.content do
+          {:string, u} when s.offset_kind != :utf16 -> Content.utf16_offset_for_bytes(u, rel)
+          _ -> rel
+        end
+
+      {c, k + off}
+    else
+      _ -> nil
+    end
+  end
+
   defp from_branch({:root, name}), do: {:root, name}
   defp from_branch({:item, id}), do: {:nested, id}
 
