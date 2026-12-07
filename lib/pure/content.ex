@@ -199,9 +199,13 @@ defmodule Yex.Pure.Content do
     kind = Map.get(@type_refs_rev, r, :undefined)
 
     case kind do
-      k when k in [:xml_element, :xml_hook] ->
+      :xml_element ->
         {tag, rest} = Lib0.read_var_string(rest)
-        {{:type, k, tag}, 1, rest}
+        {{:type, :xml_element, tag}, 1, rest}
+
+      :xml_hook ->
+        # yrs 0.28 rejects updates holding a yjs XmlHook; y_ex documents that behaviour
+        throw(:xml_hook_not_supported)
 
       :weak_link ->
         {weak, rest} = read_weak_source(rest)

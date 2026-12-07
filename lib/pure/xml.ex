@@ -1,0 +1,186 @@
+defmodule Yex.Pure.Xml do
+  @moduledoc false
+  # XmlFragment / XmlElement / XmlText on top of the list, map and text operations.
+  alias Yex.Pure.{Store, Types, Text, Content}
+
+  def xml_input(%Yex.XmlTextPrelim{} = p), do: {:prelim, :xml_text, p}
+  def xml_input(%Yex.XmlElementPrelim{tag: tag} = p), do: {:prelim, {:xml_element, tag}, p}
+  def xml_input(%Yex.XmlFragmentPrelim{} = p), do: {:prelim, :xml_fragment, p}
+  def xml_input(_), do: raise(ArgumentError, "argument error")
+
+  def fill_text(s, bid, %Yex.XmlTextPrelim{delta: delta, attributes: attrs}) do
+    s = Enum.reduce(attrs || %{}, s, fn {k, v}, s -> Types.map_set(s, bid, k, Types.to_input(v)) end)
+    Text.apply_delta(s, bid, delta || [])
+  end
+
+  def fill_element(s, bid, %Yex.XmlElementPrelim{attributes: attrs, children: children}) do
+    s = Enum.reduce(attrs || %{}, s, fn {k, v}, s -> Types.map_set(s, bid, k, Types.to_input(v)) end)
+    push_children(s, bid, children || [])
+  end
+
+  def fill_fragment(s, bid, %Yex.XmlFragmentPrelim{children: children}) do
+    push_children(s, bid, children || [])
+  end
+
+  defp push_children(s, bid, children) do
+    Enum.reduce(children, s, fn c, s ->
+      Types.list_insert(s, bid, Types.list_length(s, bid), [xml_input(c)])
+    end)
+  end
+
+  # ---- reading
+
+  # yrs walks XML children through siblings, which end at the first child that is not
+  # an XML node (yjs lets a peer put e.g. a Y.Map there).
+  def children(s, doc, bid) do
+    child_items(s, bid) |> Enum.map(&Types.out_value(s, doc, &1))
+  end
+
+  def child_items(s, bid) do
+    Types.list_items(s, bid) |> Enum.take_while(&xml_node?/1)
+  end
+
+  def xml_node?(%{content: {:type, k, _}}) when k in [:xml_element, :xml_text, :xml_fragment], do: true
+  def xml_node?(_), do: false
+
+  @doc "Pre-order walk over every descendant node."
+  def tree_walk(s, bid) do
+    child_items(s, bid)
+    |> Enum.flat_map(fn it ->
+      cbid = {:item, it.id}
+      b = Store.branch(s, cbid)
+
+      if b && b.kind in [:xml_element, :xml_fragment] do
+        [it | tree_walk(s, cbid)]
+      else
+        [it]
+      end
+    end)
+  end
+
+  def to_string(s, bid) do
+    b = Store.branch(s, bid)
+
+    case b.kind do
+      :xml_text ->
+        text_string(s, bid)
+
+      :xml_element ->
+        attrs =
+          Types.map_entries(s, bid)
+          |> Enum.sort_by(&elem(&1, 0))
+          |> Enum.map(fn {k, it} -> [" ", k, "=\"", value_string(s, it), "\""] end)
+
+        IO.iodata_to_binary(["<", b.tag || "", attrs, ">", inner_string(s, bid), "</", b.tag || "", ">"])
+
+      _ ->
+        IO.iodata_to_binary(inner_string(s, bid))
+    end
+  end
+
+  defp inner_string(s, bid) do
+    Types.list_items(s, bid)
+    |> Enum.map(fn it ->
+      case it.content do
+        {:type, _, _} -> to_string(s, {:item, it.id})
+        c -> c |> Content.values() |> Enum.map(&any_string/1)
+      end
+    end)
+  end
+
+  defp value_string(s, it) do
+    case it.content do
+      {:type, _, _} -> to_string_any_type(s, {:item, it.id})
+      c -> c |> Content.values() |> List.last() |> any_string()
+    end
+  end
+
+  defp to_string_any_type(s, bid) do
+    case Store.branch(s, bid).kind do
+      k when k in [:xml_text, :xml_element, :xml_fragment] -> to_string(s, bid)
+      :text -> Text.to_string(s, bid)
+      _ -> any_string(Types.to_json(s, bid))
+    end
+  end
+
+  def any_string(nil), do: "null"
+  def any_string(:undefined), do: "undefined"
+  def any_string(true), do: "true"
+  def any_string(false), do: "false"
+  def any_string(n) when is_integer(n), do: Integer.to_string(n)
+
+  def any_string(f) when is_float(f) do
+    if f == Float.round(f) and abs(f) < 1.0e16, do: Integer.to_string(trunc(f)), else: Float.to_string(f)
+  end
+
+  def any_string(s) when is_binary(s), do: s
+  def any_string(%Yex.Buffer{data: d}), do: inspect(:binary.bin_to_list(d))
+  def any_string({:buffer, d}), do: inspect(:binary.bin_to_list(d))
+  def any_string(l) when is_list(l), do: "[" <> Enum.map_join(l, ", ", &any_string/1) <> "]"
+
+  def any_string(m) when is_map(m),
+    do: "{" <> Enum.map_join(m, ", ", fn {k, v} -> "#{k}: #{any_string(v)}" end) <> "}"
+
+  # yrs XmlTextRef::get_string_fragment
+  defp text_string(s, bid) do
+    Text.to_delta_raw(s, bid)
+    |> Enum.map(fn {insert, attrs} ->
+      attrs = attrs |> Enum.sort_by(&elem(&1, 0))
+
+      open =
+        Enum.map(attrs, fn {node, at} ->
+          inner =
+            case at do
+              m when is_map(m) -> Enum.map(m, fn {k, v} -> [" ", k, "=\"", any_string(v), "\""] end)
+              _ -> []
+            end
+
+          ["<", node, inner, ">"]
+        end)
+
+      body =
+        case insert do
+          {:str, str} -> str
+          {:any, v} -> any_string(v)
+          _ -> ""
+        end
+
+      close = attrs |> Enum.reverse() |> Enum.map(fn {k, _} -> ["</", k, ">"] end)
+      [open, body, close]
+    end)
+    |> IO.iodata_to_binary()
+  end
+
+  def parent(s, doc, bid) do
+    case bid do
+      {:root, _} ->
+        nil
+
+      {:item, id} ->
+        it = Store.item(s, id)
+
+        case it.parent && Store.branch(s, it.parent) do
+          %{kind: k} when k in [:xml_element, :xml_fragment, :xml_text] -> Types.out_type(s, doc, it.parent)
+          _ -> nil
+        end
+    end
+  end
+
+  def sibling(s, doc, {:item, id}, dir) do
+    it = Store.item(s, id)
+    next_sibling(s, doc, Map.get(it, dir), dir)
+  end
+
+  def sibling(_s, _doc, _, _), do: nil
+
+  defp next_sibling(_s, _doc, nil, _dir), do: nil
+
+  defp next_sibling(s, doc, id, dir) do
+    it = Store.item(s, id)
+
+    case it do
+      %{deleted: false, content: {:type, _, _}} -> Types.out_value(s, doc, it)
+      _ -> next_sibling(s, doc, Map.get(it, dir), dir)
+    end
+  end
+end

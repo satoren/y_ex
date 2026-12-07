@@ -88,6 +88,9 @@ defmodule Yex.Nif do
     if actual <= 0 or index < 0, do: nil, else: {index, actual}
   end
 
+  defp exceeds?(_s, nil), do: false
+  defp exceeds?(s, limit), do: Enum.reduce(s.sv, 0, fn {_, k}, acc -> acc + k end) > limit
+
   defp encoding_error(msg), do: {:error, {:encoding_exception, msg}}
 
   defp guard_decode(fun) do
@@ -210,6 +213,7 @@ defmodule Yex.Nif do
   # ------------------------------------------------------------------ subscriptions
 
   defp subscribe(doc, txn, kind, pid, metadata, buffer, extra \\ %{}) do
+    Yex.Pure.EventBuffer.validate!(buffer, pid)
     {:ok, sub_id} =
       w(doc, txn, fn s ->
         id = s.next_sub
@@ -249,6 +253,10 @@ defmodule Yex.Nif do
 
   def doc_monitor_destroy(doc, txn, pid, metadata),
     do: subscribe(doc, txn, :destroy, pid, metadata, nil)
+
+  def sub_unsubscribe(%Yex.Subscription{reference: {:awareness, pid, id}}, _txn) do
+    Yex.Pure.Awareness.call(pid, fn st -> {:ok, %{st | subs: Map.delete(st.subs, id)}} end)
+  end
 
   def sub_unsubscribe(%Yex.Subscription{reference: id, doc: doc}, _txn) do
     DocProc.raw(doc.reference, fn s -> {:ok, %{s | subs: Map.delete(s.subs, id)}} end)
@@ -384,7 +392,8 @@ defmodule Yex.Nif do
     end)
   end
 
-  def array_to_json(a, txn, _limit), do: tr(a, txn, fn s -> Types.to_json(s, bid(a)) end)
+  def array_to_json(a, txn, limit),
+    do: tr(a, txn, fn s -> if exceeds?(s, limit), do: :dirty, else: Types.to_json(s, bid(a)) end)
   def array_to_json_dirty(a, txn), do: array_to_json(a, txn, nil)
 
   # ------------------------------------------------------------------ map
@@ -410,14 +419,18 @@ defmodule Yex.Nif do
 
   def map_delete(m, txn, key), do: tw(m, txn, fn s -> {:ok, Types.map_delete(s, bid(m), key)} end)
 
-  def map_clear(m, txn, _limit) do
-    tw(m, txn, fn s ->
-      s =
-        Types.map_entries(s, bid(m))
-        |> Enum.reduce(s, fn {_k, it}, s -> Store.delete(s, it.id) end)
+  def map_clear(m, txn, limit) do
+    if tr(m, txn, fn s -> exceeds?(s, limit) end) do
+      :dirty
+    else
+      tw(m, txn, fn s ->
+        s =
+          Types.map_entries(s, bid(m))
+          |> Enum.reduce(s, fn {_k, it}, s -> Store.delete(s, it.id) end)
 
-      {:ok, s}
-    end)
+        {:ok, s}
+      end)
+    end
   end
 
   def map_clear_dirty(m, txn), do: map_clear(m, txn, nil)
@@ -434,7 +447,8 @@ defmodule Yex.Nif do
     tr(m, txn, fn s -> Types.map_entries(s, bid(m)) |> Enum.map(fn {_, it} -> Types.item_value(s, m.doc, it) end) end)
   end
 
-  def map_to_json(m, txn, _limit), do: tr(m, txn, fn s -> Types.to_json(s, bid(m)) end)
+  def map_to_json(m, txn, limit),
+    do: tr(m, txn, fn s -> if exceeds?(s, limit), do: :dirty, else: Types.to_json(s, bid(m)) end)
   def map_to_json_dirty(m, txn), do: map_to_json(m, txn, nil)
 
   # ------------------------------------------------------------------ shared types
@@ -494,15 +508,352 @@ defmodule Yex.Nif do
     end)
   end
 
+  # ------------------------------------------------------------------ xml
+
+  alias Yex.Pure.Xml
+
+  for kind <- [:fragment, :element] do
+    def unquote(:"xml_#{kind}_insert")(x, txn, index, value) do
+      input = Xml.xml_input(value)
+
+      tw(x, txn, fn s ->
+        idx = norm_insert_index(Types.list_length(s, bid(x)), index)
+        {:ok, Types.list_insert(s, bid(x), idx, [input])}
+      end)
+    end
+
+    def unquote(:"xml_#{kind}_insert_and_get")(x, txn, index, value) do
+      input = Xml.xml_input(value)
+
+      tw(x, txn, fn s ->
+        idx = norm_insert_index(Types.list_length(s, bid(x)), index)
+        s = Types.list_insert(s, bid(x), idx, [input])
+        {it, off} = Types.list_get(s, bid(x), idx)
+        {Types.out_value(s, x.doc, it, off), s}
+      end)
+    end
+
+    def unquote(:"xml_#{kind}_length")(x, txn), do: tr(x, txn, fn s -> Types.list_length(s, bid(x)) end)
+
+    def unquote(:"xml_#{kind}_get")(x, txn, index) do
+      tr(x, txn, fn s ->
+        idx = norm_index(Types.list_length(s, bid(x)), index)
+
+        case Types.list_get(s, bid(x), idx) do
+          {%{content: {:type, _, _}} = it, off} -> {:ok, Types.out_value(s, x.doc, it, off)}
+          _ -> :error
+        end
+      end)
+    end
+
+    def unquote(:"xml_#{kind}_delete_range")(x, txn, index, length) do
+      tw(x, txn, fn s ->
+        case capped(Types.list_length(s, bid(x)), index, length) do
+          nil -> {:ok, s}
+          {i, l} -> {:ok, Types.list_delete(s, bid(x), i, l)}
+        end
+      end)
+    end
+
+    def unquote(:"xml_#{kind}_to_string")(x, txn), do: tr(x, txn, fn s -> Xml.to_string(s, bid(x)) end)
+    def unquote(:"xml_#{kind}_parent")(x, txn), do: tr(x, txn, fn s -> Xml.parent(s, x.doc, bid(x)) end)
+
+    def unquote(:"xml_#{kind}_children")(x, txn, limit) do
+      tr(x, txn, fn s ->
+        if limit != nil and Types.list_length(s, bid(x)) > limit,
+          do: :dirty,
+          else: Xml.children(s, x.doc, bid(x))
+      end)
+    end
+
+    def unquote(:"xml_#{kind}_children_dirty")(x, txn),
+      do: tr(x, txn, fn s -> Xml.children(s, x.doc, bid(x)) end)
+
+    def unquote(:"xml_#{kind}_tree_walker")(x, txn) do
+      tr(x, txn, fn s -> Xml.tree_walk(s, bid(x)) |> Enum.map(&Types.out_value(s, x.doc, &1)) end)
+    end
+
+    def unquote(:"xml_#{kind}_child_index")(x, txn, node) do
+      tr(x, txn, fn s ->
+        with %{doc: %Yex.Doc{reference: ref}, reference: nref} when is_binary(nref) <- node,
+             true <- ref == x.doc.reference,
+             {:item, nid} <- (try do
+                                Yex.Pure.Ref.decode(nref)
+                              rescue
+                                _ -> nil
+                              end) do
+          Xml.child_items(s, bid(x)) |> Enum.find_index(&(&1.id == nid))
+        else
+          _ -> nil
+        end
+      end)
+    end
+
+    def unquote(:"xml_#{kind}_query_selector")(x, txn, tag, first_only) do
+      tr(x, txn, fn s ->
+        up = String.upcase(tag)
+
+        matches =
+          Xml.tree_walk(s, bid(x))
+          |> Enum.filter(fn it ->
+            match?({:type, :xml_element, t} when is_binary(t), it.content) and
+              String.upcase(elem(it.content, 2)) == up
+          end)
+
+        matches = if first_only, do: Enum.take(matches, 1), else: matches
+        Enum.map(matches, &Types.out_value(s, x.doc, &1))
+      end)
+    end
+  end
+
+  for kind <- [:element, :text] do
+    def unquote(:"xml_#{kind}_insert_attribute")(x, txn, key, value) do
+      input = Types.to_input(value)
+      tw(x, txn, fn s -> {:ok, Types.map_set(s, bid(x), key, input)} end)
+    end
+
+    def unquote(:"xml_#{kind}_remove_attribute")(x, txn, key),
+      do: tw(x, txn, fn s -> {:ok, Types.map_delete(s, bid(x), key)} end)
+
+    def unquote(:"xml_#{kind}_get_attribute")(x, txn, key) do
+      tr(x, txn, fn s ->
+        case Types.map_get_item(s, bid(x), key) do
+          nil -> nil
+          it -> Types.item_value(s, x.doc, it)
+        end
+      end)
+    end
+
+    def unquote(:"xml_#{kind}_get_attributes")(x, txn) do
+      tr(x, txn, fn s ->
+        Types.map_entries(s, bid(x)) |> Map.new(fn {k, it} -> {k, Types.item_value(s, x.doc, it)} end)
+      end)
+    end
+
+    def unquote(:"xml_#{kind}_next_sibling")(x, txn), do: tr(x, txn, fn s -> Xml.sibling(s, x.doc, bid(x), :right) end)
+    def unquote(:"xml_#{kind}_prev_sibling")(x, txn), do: tr(x, txn, fn s -> Xml.sibling(s, x.doc, bid(x), :left) end)
+  end
+
+  def xml_element_get_tag(x, txn), do: tr(x, txn, fn s -> Store.branch(s, bid(x)).tag end)
+  def xml_text_parent(x, txn), do: tr(x, txn, fn s -> Xml.parent(s, x.doc, bid(x)) end)
+  def xml_text_to_string(x, txn), do: tr(x, txn, fn s -> Xml.to_string(s, bid(x)) end)
+  def xml_text_insert(x, txn, i, c), do: text_insert(x, txn, i, c)
+  def xml_text_insert_with_attributes(x, txn, i, c, a), do: text_insert_with_attributes(x, txn, i, c, a)
+  def xml_text_insert_embed(x, txn, i, e), do: text_insert_embed(x, txn, i, e)
+  def xml_text_insert_embed_with_attributes(x, txn, i, e, a), do: text_insert_embed_with_attributes(x, txn, i, e, a)
+  def xml_text_delete(x, txn, i, l), do: text_delete(x, txn, i, l)
+  def xml_text_format(x, txn, i, l, a), do: text_format(x, txn, i, l, a)
+  def xml_text_apply_delta(x, txn, d), do: text_apply_delta(x, txn, d)
+  def xml_text_length(x, txn), do: text_length(x, txn)
+  def xml_text_to_delta(x, txn), do: text_to_delta(x, txn)
+
+  # ------------------------------------------------------------------ event buffers
+
+  alias Yex.Pure.EventBuffer, as: EB
+
+  def event_buffer_new(), do: EB.new()
+  def event_buffer_take(buffer), do: EB.take(buffer)
+  def event_buffer_size(buffer), do: EB.size(buffer)
+  def event_buffer_clear(buffer), do: EB.clear(buffer)
+
+  # ------------------------------------------------------------------ awareness
+
+  alias Yex.Pure.Awareness, as: Aw
+
+  def awareness_new(doc) do
+    pid = Aw.start({doc_client_id(doc), doc})
+    %Yex.Awareness{reference: pid}
+  end
+
+  defp aw(%Yex.Awareness{reference: pid}, fun), do: Aw.call(pid, fun)
+
+  def awareness_client_id(a), do: aw(a, fn st -> {st.client_id, st} end)
+
+  def awareness_get_client_ids(a),
+    do: aw(a, fn st -> {for({id, {_, _, d}} <- st.states, d != nil, do: id), st} end)
+
+  def awareness_get_states(a), do: aw(a, fn st -> {Aw.states(st), st} end)
+
+  def awareness_get_local_state(a) do
+    aw(a, fn st ->
+      case Map.get(st.states, st.client_id) do
+        {_, _, d} when d != nil -> {d |> Aw.decode_json() |> Types.out_any(), st}
+        _ -> {nil, st}
+      end
+    end)
+  end
+
+  def awareness_set_local_state(a, map) do
+    json = Aw.encode_json(Types.to_any!(map))
+    aw(a, fn st -> {:ok, Aw.set_local(st, json)} end)
+  end
+
+  def awareness_clean_local_state(a), do: aw(a, fn st -> {:ok, Aw.remove_state(st, st.client_id)} end)
+
+  def awareness_monitor_update(a, pid, metadata, buffer), do: aw_subscribe(a, :awareness_update, pid, metadata, buffer)
+  def awareness_monitor_change(a, pid, metadata, buffer), do: aw_subscribe(a, :awareness_change, pid, metadata, buffer)
+
+  defp aw_subscribe(a, kind, pid, metadata, buffer) do
+    EB.validate!(buffer, pid)
+
+    id =
+      aw(a, fn st ->
+        id = st.next
+        sub = %{kind: kind, pid: pid, metadata: metadata, buffer: buffer}
+        {id, %{st | subs: Map.put(st.subs, id, sub), next: id + 1}}
+      end)
+
+    doc = aw(a, fn st -> {st.doc, st} end)
+    %Yex.Subscription{reference: {:awareness, a.reference, id}, doc: doc}
+  end
+
+  def awareness_encode_update_v1(a, clients) do
+    aw(a, fn st ->
+      try do
+        {{:ok, Aw.encode_update(st, clients)}, st}
+      catch
+        :throw, {:client_not_found, id} -> raise ArgumentError, "client ID `#{id}` not found"
+      end
+    end)
+  end
+
+  def awareness_apply_update_v1(a, update, origin) do
+    case guard_decode(fn -> {:ok, Aw.decode_update(update)} end) do
+      {:ok, entries} -> aw(a, fn st -> {:ok, Aw.apply_update(st, entries, origin)} end)
+      err -> err
+    end
+  end
+
+  def awareness_remove_states(a, clients) do
+    Enum.each(clients, fn c -> if c > @max_client_id, do: raise(ArgumentError, "invalid client id") end)
+    aw(a, fn st -> {:ok, Enum.reduce(clients, st, &Aw.remove_state(&2, &1))} end)
+  end
+
+  # ------------------------------------------------------------------ sync protocol (y-protocols)
+
+  def sync_message_decode_v1(msg) do
+    guard_decode(fn ->
+      {tag, rest} = Lib0.read_var_uint(msg)
+
+      case tag do
+        0 ->
+          {sub, rest} = Lib0.read_var_uint(rest)
+          {data, _} = Lib0.read_var_buf(rest)
+
+          case sub do
+            0 -> {:ok, {:sync, {:sync_step1, data}}}
+            1 -> {:ok, {:sync, {:sync_step2, data}}}
+            2 -> {:ok, {:sync, {:sync_update, data}}}
+            t -> throw("Unexpected tag value: #{t}")
+          end
+
+        1 ->
+          {data, _} = Lib0.read_var_buf(rest)
+          {:ok, {:awareness, data}}
+
+        2 ->
+          {perm, rest} = Lib0.read_var_uint(rest)
+
+          if perm == 0 do
+            {reason, _} = Lib0.read_var_string(rest)
+            {:ok, {:auth, reason}}
+          else
+            {:ok, {:auth, nil}}
+          end
+
+        3 ->
+          {:ok, :query_awareness}
+
+        t ->
+          {data, _} = Lib0.read_var_buf(rest)
+          {:ok, {:custom, t, data}}
+      end
+    end)
+  end
+
+  def sync_message_encode_v1(msg) do
+    {:ok, encode_msg!(msg)}
+  end
+
+  defp encode_msg!({:sync, {:sync_step1, b}}) when is_binary(b), do: IO.iodata_to_binary([0, 0, Lib0.var_buf(b)])
+  defp encode_msg!({:sync, {:sync_step2, b}}) when is_binary(b), do: IO.iodata_to_binary([0, 1, Lib0.var_buf(b)])
+  defp encode_msg!({:sync, {:sync_update, b}}) when is_binary(b), do: IO.iodata_to_binary([0, 2, Lib0.var_buf(b)])
+  defp encode_msg!({:awareness, b}) when is_binary(b), do: IO.iodata_to_binary([1, Lib0.var_buf(b)])
+  defp encode_msg!({:auth, nil}), do: <<2, 1>>
+  defp encode_msg!({:auth, reason}) when is_binary(reason), do: IO.iodata_to_binary([2, 0, Lib0.var_string(reason)])
+  defp encode_msg!(:query_awareness), do: <<3>>
+
+  defp encode_msg!({:custom, tag, b}) when is_integer(tag) and is_binary(b),
+    do: IO.iodata_to_binary([Lib0.var_uint(tag), Lib0.var_buf(b)])
+
+  defp encode_msg!(_), do: raise(ErlangError, original: "Unexpected structure")
+
+  def sync_messages_encode_v1(msgs), do: {:ok, Enum.map(msgs, &encode_msg!/1)}
+
+  def sync_step1_replies_encode_v1(diff, sv, aw_update) do
+    bins = [encode_msg!({:sync, {:sync_step2, diff}}), encode_msg!({:sync, {:sync_step1, sv}})]
+    bins = if aw_update, do: bins ++ [encode_msg!({:awareness, aw_update})], else: bins
+    {:ok, bins}
+  end
+
+  def awareness_message_encode_v1(update), do: {:ok, encode_msg!({:awareness, update})}
+
+  def encode_awareness_reply_v1(a) do
+    {:ok, update} = awareness_encode_update_v1(a, nil)
+    {:ok, [encode_msg!({:awareness, update})]}
+  end
+
+  def encode_sync_step1_response_v1(doc, txn, sv_payload, awareness, limit) do
+    with {:ok, sv_bin} <- guard_decode(fn -> {:ok, elem(Lib0.read_var_buf(sv_payload), 0)} end),
+         {:ok, remote} <- decode_sv_arg(sv_bin) do
+      res =
+        r(doc, txn, fn s ->
+          if exceeds?(s, limit),
+            do: {:dirty, s},
+            else: {{Update.encode_state_as_update(s, remote), Update.encode_sv(s.sv)}, s}
+        end)
+
+      case res do
+        :dirty ->
+          :dirty
+
+        {diff, local_sv} ->
+          aw_update =
+            if awareness do
+              {:ok, u} = awareness_encode_update_v1(awareness, nil)
+              u
+            end
+
+          sync_step1_replies_encode_v1(diff, local_sv, aw_update)
+      end
+    end
+  end
+
+  def encode_sync_step1_response_v1_dirty(doc, txn, sv_payload, awareness),
+    do: encode_sync_step1_response_v1(doc, txn, sv_payload, awareness, nil)
+
+  def apply_sync_update_payload_v1(doc, txn, payload) do
+    case guard_decode(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
+      {:ok, update} -> apply_update_v1(doc, txn, update)
+      err -> err
+    end
+  end
+
+  def apply_sync_update_payload_v1_dirty(doc, txn, payload), do: apply_sync_update_payload_v1(doc, txn, payload)
+
   # ------------------------------------------------------------------ encoding / updates
 
   def encode_state_vector_v1(doc, txn) do
     r(doc, txn, fn s -> {{:ok, Update.encode_sv(s.sv)}, s} end)
   end
 
-  def encode_state_as_update_v1(doc, txn, sv, _limit) do
+  def encode_state_as_update_v1(doc, txn, sv, limit) do
     with {:ok, remote} <- decode_sv_arg(sv) do
-      r(doc, txn, fn s -> {{:ok, Update.encode_state_as_update(s, remote)}, s} end)
+      r(doc, txn, fn s ->
+        if exceeds?(s, limit),
+          do: {:dirty, s},
+          else: {{:ok, Update.encode_state_as_update(s, remote)}, s}
+      end)
     end
   end
 
@@ -517,10 +868,12 @@ defmodule Yex.Nif do
     end)
   end
 
-  def encode_diff_and_state_vector_v1(doc, txn, sv, _limit) do
+  def encode_diff_and_state_vector_v1(doc, txn, sv, limit) do
     with {:ok, remote} <- decode_sv_arg(sv) do
       r(doc, txn, fn s ->
-        {{:ok, Update.encode_state_as_update(s, remote), Update.encode_sv(s.sv)}, s}
+        if exceeds?(s, limit),
+          do: {:dirty, s},
+          else: {{:ok, Update.encode_state_as_update(s, remote), Update.encode_sv(s.sv)}, s}
       end)
     end
   end

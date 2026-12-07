@@ -48,7 +48,12 @@ defmodule Yex.Pure.DocProc do
   def handle_info(_, s), do: {:noreply, s, @idle}
 
   @impl true
-  def handle_call({:write, ref, fun}, _from, s) do
+  def handle_call(msg, {pid, _} = from, s) do
+    Process.put(:yex_pure_caller, pid)
+    handle(msg, from, s)
+  end
+
+  defp handle({:write, ref, fun}, _from, s) do
     guarded(s, fn ->
       cond do
         s.txn != nil and s.txn.ref == ref ->
@@ -65,7 +70,7 @@ defmodule Yex.Pure.DocProc do
     end)
   end
 
-  def handle_call({:read, ref, fun}, _from, s) do
+  defp handle({:read, ref, fun}, _from, s) do
     guarded(s, fn ->
       cond do
         s.txn != nil and s.txn.ref != ref ->
@@ -78,9 +83,9 @@ defmodule Yex.Pure.DocProc do
     end)
   end
 
-  def handle_call({:raw, fun}, _from, s), do: guarded(s, fn -> fun.(s) end)
+  defp handle({:raw, fun}, _from, s), do: guarded(s, fn -> fun.(s) end)
 
-  def handle_call({:begin, origin}, _from, s) do
+  defp handle({:begin, origin}, _from, s) do
     guarded(s, fn ->
       if s.txn != nil do
         raise Yex.TransactionAcqError, "Failed to acquire transaction: another transaction is in progress"
@@ -91,7 +96,7 @@ defmodule Yex.Pure.DocProc do
     end)
   end
 
-  def handle_call({:commit, ref}, _from, s) do
+  defp handle({:commit, ref}, _from, s) do
     guarded(s, fn ->
       if s.txn != nil and s.txn.ref == ref, do: {:ok, Txn.commit(s)}, else: {:ok, s}
     end)

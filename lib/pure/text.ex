@@ -535,6 +535,46 @@ defmodule Yex.Pure.Text do
   defp with_attrs(op, attrs) when map_size(attrs) == 0, do: op
   defp with_attrs(op, attrs), do: Map.put(op, :attributes, Map.new(attrs, fn {k, v} -> {k, Types.out_any(v)} end))
 
+  @doc "Delta with internal values: [{{:str, utf8} | {:any, v} | {:type, id}, attrs}]"
+  def to_delta_raw(s, bid) do
+    b = Store.branch(s, bid)
+    raw_loop(s, b && b.start, %{}, [], [])
+  end
+
+  defp raw_loop(_s, nil, attrs, buf, ops), do: ops |> raw_pack(buf, attrs) |> Enum.reverse()
+
+  defp raw_loop(s, id, attrs, buf, ops) do
+    it = Store.item(s, id)
+
+    if it.deleted do
+      raw_loop(s, it.right, attrs, buf, ops)
+    else
+      case it.content do
+        {:string, u} ->
+          raw_loop(s, it.right, attrs, [u | buf], ops)
+
+        {:format, k, v} ->
+          raw_loop(s, it.right, update_attrs(attrs, k, v), [], raw_pack(ops, buf, attrs))
+
+        {:embed, v} ->
+          raw_loop(s, it.right, attrs, [], [{{:any, v}, attrs} | raw_pack(ops, buf, attrs)])
+
+        {:type, _, _} ->
+          raw_loop(s, it.right, attrs, [], [{{:type, it.id}, attrs} | raw_pack(ops, buf, attrs)])
+
+        _ ->
+          raw_loop(s, it.right, attrs, buf, ops)
+      end
+    end
+  end
+
+  defp raw_pack(ops, [], _attrs), do: ops
+
+  defp raw_pack(ops, buf, attrs) do
+    str = buf |> Enum.reverse() |> IO.iodata_to_binary() |> Content.to_utf8()
+    [{{:str, str}, attrs} | ops]
+  end
+
   # ------------------------------------------------------------------ remote formatting cleanup
 
   def cleanup_formatting(s), do: s
