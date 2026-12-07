@@ -1,0 +1,107 @@
+# Pure Elixir backend vs Rust NIF: run the same script on each checkout with `mix run benchmark/pure_vs_nif.exs`.
+# Same script for both backends. Prints "name<TAB>median_us" lines.
+alias Yex.{Doc, Text, Array, Map}
+
+measure = fn name, runs, setup, fun ->
+  # warmup
+  st = setup.()
+  fun.(st)
+
+  times =
+    for _ <- 1..runs do
+      st = setup.()
+      {t, _} = :timer.tc(fn -> fun.(st) end)
+      t
+    end
+
+  med = times |> Enum.sort() |> Enum.at(div(runs, 2))
+  IO.puts("#{name}\t#{med}")
+end
+
+none = fn -> nil end
+new_text = fn -> d = Doc.new(); {d, Doc.get_text(d, "t")} end
+
+:rand.seed(:exsss, {1, 2, 3})
+ops = for i <- 1..5_000, do: {:rand.uniform(), :rand.uniform(1_000_000), i}
+
+random_edits = fn {d, t} ->
+  Enum.reduce(ops, 0, fn {p, r, _}, len ->
+    if p < 0.7 or len < 10 do
+      Text.insert(t, rem(r, len + 1), "abc")
+      len + 3
+    else
+      Text.delete(t, rem(r, len - 5), 3)
+      len - 3
+    end
+  end)
+  d
+end
+
+big_doc = fn ->
+  {d, t} = new_text.()
+  random_edits.({d, t})
+  a = Doc.get_array(d, "a")
+  Array.insert_list(a, 0, Enum.to_list(1..2_000))
+  m = Doc.get_map(d, "m")
+  Doc.transaction(d, fn -> for i <- 1..1_000, do: Map.set(m, "k#{i}", i) end)
+  d
+end
+
+measure.("text: 1,000 appends (1 call each)", 7, new_text, fn {_d, t} ->
+  for i <- 1..1_000, do: Text.insert(t, i - 1, "x")
+end)
+
+measure.("text: 1,000 appends in 1 transaction", 7, new_text, fn {d, t} ->
+  Doc.transaction(d, fn -> for i <- 1..1_000, do: Text.insert(t, i - 1, "x") end)
+end)
+
+measure.("text: 5,000 random insert/delete", 3, new_text, random_edits)
+
+measure.("array: insert_list 10,000", 7, fn -> Doc.get_array(Doc.new(), "a") end, fn a ->
+  Array.insert_list(a, 0, Enum.to_list(1..10_000))
+end)
+
+measure.("array: 1,000 push", 7, fn -> Doc.get_array(Doc.new(), "a") end, fn a ->
+  for i <- 1..1_000, do: Array.push(a, i)
+end)
+
+measure.("map: 1,000 set", 7, fn -> Doc.get_map(Doc.new(), "m") end, fn m ->
+  for i <- 1..1_000, do: Map.set(m, "k#{i}", i)
+end)
+
+measure.("encode_state_as_update (large doc)", 7, big_doc, fn d -> Yex.encode_state_as_update(d) end)
+measure.("encode_state_as_update_v2 (large doc)", 7, big_doc, fn d -> Yex.encode_state_as_update_v2(d) end)
+
+measure.("apply_update v1 (large doc, into empty)", 7, fn ->
+  {:ok, u} = Yex.encode_state_as_update(big_doc.())
+  {Doc.new(), u}
+end, fn {d, u} -> Yex.apply_update(d, u) end)
+
+measure.("apply_update v2 (large doc, into empty)", 7, fn ->
+  {:ok, u} = Yex.encode_state_as_update_v2(big_doc.())
+  {Doc.new(), u}
+end, fn {d, u} -> Yex.apply_update_v2(d, u) end)
+
+measure.("read: Text.to_string x100 (large doc)", 7, big_doc, fn d ->
+  t = Doc.get_text(d, "t")
+  for _ <- 1..100, do: Text.to_string(t)
+end)
+
+measure.("read: Map.to_map + Array.to_list x100", 7, big_doc, fn d ->
+  m = Doc.get_map(d, "m"); a = Doc.get_array(d, "a")
+  for _ <- 1..100, do: {Map.to_map(m), Array.to_list(a)}
+end)
+
+measure.("sync: 2 docs x 500 edits each, exchange every 10", 3, fn ->
+  {d1, t1} = new_text.(); {d2, t2} = new_text.(); {d1, t1, d2, t2}
+end, fn {d1, t1, d2, t2} ->
+  for i <- 1..500 do
+    Text.insert(t1, 0, "a"); Text.insert(t2, 0, "b")
+    if rem(i, 10) == 0 do
+      {:ok, sv2} = Yex.encode_state_vector(d2); {:ok, u1} = Yex.encode_state_as_update(d1, sv2); Yex.apply_update(d2, u1)
+      {:ok, sv1} = Yex.encode_state_vector(d1); {:ok, u2} = Yex.encode_state_as_update(d2, sv1); Yex.apply_update(d1, u2)
+    end
+  end
+end)
+
+measure.("Doc.new x1,000", 7, none, fn _ -> for _ <- 1..1_000, do: Doc.new() end)
