@@ -6,6 +6,15 @@ defmodule Yex.Pure.Lib0 do
   # ---- encoding ----
 
   def var_uint(n) when n >= 0 and n < 128, do: <<n>>
+  def var_uint(n) when n < 0x4000, do: <<1::1, n &&& 0x7F::7, n >>> 7>>
+  def var_uint(n) when n < 0x200000, do: <<1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, n >>> 14>>
+
+  def var_uint(n) when n < 0x10000000,
+    do: <<1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7, n >>> 21>>
+
+  def var_uint(n) when n < 0x800000000,
+    do: <<1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7, 1::1, n >>> 21 &&& 0x7F::7, n >>> 28>>
+
   def var_uint(n) when n >= 128, do: <<1::1, n &&& 0x7F::7, var_uint(n >>> 7)::binary>>
 
   def var_int(n) do
