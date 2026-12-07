@@ -108,11 +108,17 @@ defmodule Yex.Pure.Store do
       if Map.has_key?(s.items, id) do
         s.index
       else
-        Map.put(s.index, client, ClockIndex.insert(Map.get_lazy(s.index, client, &ClockIndex.new/0), clock))
+        Map.put(
+          s.index,
+          client,
+          ClockIndex.insert(Map.get_lazy(s.index, client, &ClockIndex.new/0), clock)
+        )
       end
 
     s =
-      if it.deleted and not Map.has_key?(s.items, id), do: note_deleted(s, client, clock, len), else: s
+      if it.deleted and not Map.has_key?(s.items, id),
+        do: note_deleted(s, client, clock, len),
+        else: s
 
     %{
       s
@@ -124,7 +130,12 @@ defmodule Yex.Pure.Store do
 
   defp remove_struct(s, {client, clock} = id) do
     idx = Map.fetch!(s.index, client)
-    %{s | items: Map.delete(s.items, id), index: Map.put(s.index, client, ClockIndex.delete(idx, clock))}
+
+    %{
+      s
+      | items: Map.delete(s.items, id),
+        index: Map.put(s.index, client, ClockIndex.delete(idx, clock))
+    }
   end
 
   def last_id(%{id: {c, k}, len: len}), do: {c, k + len - 1}
@@ -207,7 +218,9 @@ defmodule Yex.Pure.Store do
 
     s =
       if right.parent_sub != nil and right.right == nil and right.parent != nil do
-        update_branch(s, right.parent, fn b -> %{b | map: Map.put(b.map, right.parent_sub, right.id)} end)
+        update_branch(s, right.parent, fn b ->
+          %{b | map: Map.put(b.map, right.parent_sub, right.id)}
+        end)
       else
         s
       end
@@ -218,7 +231,12 @@ defmodule Yex.Pure.Store do
 
   defp add_struct_raw(s, %{id: {client, clock} = id} = it) do
     idx = Map.get_lazy(s.index, client, &ClockIndex.new/0)
-    %{s | items: Map.put(s.items, id, it), index: Map.put(s.index, client, ClockIndex.insert(idx, clock))}
+
+    %{
+      s
+      | items: Map.put(s.items, id, it),
+        index: Map.put(s.index, client, ClockIndex.insert(idx, clock))
+    }
   end
 
   defp add_merge(%{txn: nil} = s, _), do: s
@@ -287,12 +305,31 @@ defmodule Yex.Pure.Store do
     left_it = item(s, left)
     {_, rc} = Content.split(it.content, offset)
 
-    it = %{it | id: {c, nk}, left: left, origin: last_id(left_it), content: rc, len: it.len - offset, ulen: Content.ulen(rc)}
+    it = %{
+      it
+      | id: {c, nk},
+        left: left,
+        origin: last_id(left_it),
+        content: rc,
+        len: it.len - offset,
+        ulen: Content.ulen(rc)
+    }
+
     integrate(s, it, 0)
   end
 
   def integrate(s, %{parent: nil} = it, 0) do
-    gc = %{it | content: {:gc}, left: nil, right: nil, origin: nil, right_origin: nil, parent_sub: nil, deleted: true}
+    gc = %{
+      it
+      | content: {:gc},
+        left: nil,
+        right: nil,
+        origin: nil,
+        right_origin: nil,
+        parent_sub: nil,
+        deleted: true
+    }
+
     {add_struct(s, gc), it.id}
   end
 
@@ -459,7 +496,9 @@ defmodule Yex.Pure.Store do
     else
       s =
         if countable?(it) and it.parent_sub == nil do
-          update_branch(s, it.parent, fn b -> %{b | len: b.len - it.len, ilen: b.ilen - Yex.Pure.Text.index_len(s, it)} end)
+          update_branch(s, it.parent, fn b ->
+            %{b | len: b.len - it.len, ilen: b.ilen - Yex.Pure.Text.index_len(s, it)}
+          end)
         else
           s
         end
@@ -532,13 +571,20 @@ defmodule Yex.Pure.Store do
           false
 
         {c, k} = pid ->
-          k >= Map.get(t.before_state, c, 0) or (find_start(s, pid) && item(s, find_start(s, pid)).deleted)
+          k >= Map.get(t.before_state, c, 0) or
+            (find_start(s, pid) && item(s, find_start(s, pid)).deleted)
       end
 
     if created_here do
       s
     else
-      %{s | txn: %{t | changed: Map.update(t.changed, parent, MapSet.new([sub]), &MapSet.put(&1, sub))}}
+      %{
+        s
+        | txn: %{
+            t
+            | changed: Map.update(t.changed, parent, MapSet.new([sub]), &MapSet.put(&1, sub))
+          }
+      }
     end
   end
 
@@ -553,7 +599,9 @@ defmodule Yex.Pure.Store do
     if normalized?(ranges), do: ranges, else: do_merge_ranges(ranges)
   end
 
-  defp normalized?([{k, l}, {k2, _} = b | rest]) when l > 0 and k + l < k2, do: normalized?([b | rest])
+  defp normalized?([{k, l}, {k2, _} = b | rest]) when l > 0 and k + l < k2,
+    do: normalized?([b | rest])
+
   defp normalized?([{_, l}]) when l > 0, do: true
   defp normalized?([]), do: true
   defp normalized?(_), do: false
@@ -574,7 +622,9 @@ defmodule Yex.Pure.Store do
 
   # The store's delete set is kept incrementally: every path that marks a struct
   # deleted calls note_deleted/4, and commit folds the pending ranges in.
-  def note_deleted(%{dsx: {ds, pend}} = s, c, k, len) when len > 0, do: %{s | dsx: {ds, [{c, k, len} | pend]}}
+  def note_deleted(%{dsx: {ds, pend}} = s, c, k, len) when len > 0,
+    do: %{s | dsx: {ds, [{c, k, len} | pend]}}
+
   def note_deleted(s, _c, _k, _len), do: s
 
   def compact_ds(%{dsx: {_, []}} = s), do: s
@@ -586,7 +636,9 @@ defmodule Yex.Pure.Store do
   def ds_from_store(%{dsx: {ds, pend}}) do
     pend
     |> Enum.group_by(&elem(&1, 0), fn {_, k, l} -> {k, l} end)
-    |> Enum.reduce(ds, fn {c, ranges}, acc -> Map.put(acc, c, merge_ranges(ranges ++ Map.get(acc, c, []))) end)
+    |> Enum.reduce(ds, fn {c, ranges}, acc ->
+      Map.put(acc, c, merge_ranges(ranges ++ Map.get(acc, c, [])))
+    end)
   end
 
   @doc "Delete set recomputed by walking every struct (reference for ds_from_store/1)."
@@ -739,77 +791,95 @@ defmodule Yex.Pure.Store do
 
       it ->
         next = Map.get(it, dir)
+
         s =
           cond do
-            it.content == {:gc} -> s
-            it.deleted -> gc_item(s, it, true)
-            true -> gc_item(note_deleted(s, elem(it.id, 0), elem(it.id, 1), it.len), %{it | deleted: true}, true)
+            it.content == {:gc} ->
+              s
+
+            it.deleted ->
+              gc_item(s, it, true)
+
+            true ->
+              gc_item(
+                note_deleted(s, elem(it.id, 0), elem(it.id, 1), it.len),
+                %{it | deleted: true},
+                true
+              )
           end
+
         gc_chain(s, next, dir)
     end
   end
 
   @doc "Try to merge struct at id with its left neighbours (in client order)."
   def try_merge_left(s, {client, clock} = id) do
-    if clock == 0 or not Map.has_key?(s.items, id) do
-      s
-    else
-      # the list neighbour is almost always the clock neighbour: skip the index lookup
-      lid =
-        case s.items do
-          %{^id => %{left: {^client, lk} = l}} ->
-            case s.items do
-              %{^l => %{len: ll}} when lk + ll == clock -> l
-              _ -> find_start(s, {client, clock - 1})
+    prev = {client, clock - 1}
+
+    case s.items do
+      # an item can only merge into its left neighbour if that is its origin (see mergeable?/2)
+      %{^id => %{content: c, origin: o}} when c != {:gc} and o != prev -> s
+      %{^id => _} when clock > 0 -> do_try_merge_left(s, id)
+      _ -> s
+    end
+  end
+
+  defp do_try_merge_left(s, {client, clock} = id) do
+    # the list neighbour is almost always the clock neighbour: skip the index lookup
+    lid =
+      case s.items do
+        %{^id => %{left: {^client, lk} = l}} ->
+          case s.items do
+            %{^l => %{len: ll}} when lk + ll == clock -> l
+            _ -> find_start(s, {client, clock - 1})
+          end
+
+        _ ->
+          find_start(s, {client, clock - 1})
+      end
+
+    case lid do
+      nil ->
+        s
+
+      lid ->
+        left = item(s, lid)
+        right = item(s, id)
+
+        if mergeable?(left, right) do
+          merged = %{
+            left
+            | len: left.len + right.len,
+              content: Content.merge(left.content, right.content),
+              ulen: if(left[:ulen] && right[:ulen], do: left.ulen + right.ulen, else: nil),
+              right: right.right,
+              keep: left.keep or right.keep
+          }
+
+          s = s |> remove_struct(id) |> put_item(merged)
+
+          s =
+            case right.right do
+              nil -> s
+              rr when merged.content != {:gc} -> put_item(s, %{item(s, rr) | left: lid})
+              _ -> s
             end
 
-          _ ->
-            find_start(s, {client, clock - 1})
-        end
+          s =
+            if right.parent_sub != nil and right.parent != nil do
+              update_branch(s, right.parent, fn b ->
+                if Map.get(b.map, right.parent_sub) == id,
+                  do: %{b | map: Map.put(b.map, right.parent_sub, lid)},
+                  else: b
+              end)
+            else
+              s
+            end
 
-      case lid do
-        nil ->
+          try_merge_left(s, lid)
+        else
           s
-
-        lid ->
-          left = item(s, lid)
-          right = item(s, id)
-
-          if mergeable?(left, right) do
-            merged = %{
-              left
-              | len: left.len + right.len,
-                content: Content.merge(left.content, right.content),
-                ulen: if(left[:ulen] && right[:ulen], do: left.ulen + right.ulen, else: nil),
-                right: right.right,
-                keep: left.keep or right.keep
-            }
-
-            s = s |> remove_struct(id) |> put_item(merged)
-
-            s =
-              case right.right do
-                nil -> s
-                rr when merged.content != {:gc} -> put_item(s, %{item(s, rr) | left: lid})
-                _ -> s
-              end
-
-            s =
-              if right.parent_sub != nil and right.parent != nil do
-                update_branch(s, right.parent, fn b ->
-                  if Map.get(b.map, right.parent_sub) == id,
-                    do: %{b | map: Map.put(b.map, right.parent_sub, lid)},
-                    else: b
-                end)
-              else
-                s
-              end
-
-            try_merge_left(s, lid)
-          else
-            s
-          end
-      end
+        end
     end
   end
 
