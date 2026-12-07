@@ -147,6 +147,9 @@ defmodule Yex.Pure.Content do
   # become U+FFFD, 3 bytes, as in to_utf8/1)
   def utf8_len_of_utf16(u), do: u8len(u, 0)
 
+  def ulen({:string, u}), do: u8len(u, 0)
+  def ulen(_), do: nil
+
   defp u8len(<<h::16, l::16, rest::binary>>, n) when h in 0xD800..0xDBFF and l in 0xDC00..0xDFFF,
     do: u8len(rest, n + 4)
 

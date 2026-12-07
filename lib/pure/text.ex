@@ -7,9 +7,12 @@ defmodule Yex.Pure.Text do
 
   # ------------------------------------------------------------------ measuring
 
+  def index_len(%{offset_kind: :utf16}, it), do: it.len
+
   def index_len(s, it) do
-    case it.content do
-      {:string, u} -> str_len(s, u)
+    case it do
+      %{content: {:string, _}, ulen: n} when is_integer(n) -> n
+      %{content: {:string, u}} -> str_len(s, u)
       _ -> it.len
     end
   end

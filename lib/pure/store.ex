@@ -6,7 +6,7 @@ defmodule Yex.Pure.Store do
   # left/right/origin pointers are ids. Each client also has a gb_tree of negated start
   # clocks so that the struct containing any clock can be found in O(log n).
 
-  alias Yex.Pure.Content
+  alias Yex.Pure.{ClockIndex, Content}
 
   defstruct client_id: 0,
             guid: nil,
@@ -77,17 +77,15 @@ defmodule Yex.Pure.Store do
 
   defp find_start_tree(s, client, clock) do
     case s.index do
-      %{^client => tree} ->
-        iter = :gb_trees.iterator_from(-clock, tree)
-
-        case :gb_trees.next(iter) do
-          {neg, _, _} ->
-            start = {client, -neg}
-            it = Map.fetch!(s.items, start)
-            if -neg + it.len > clock, do: start, else: nil
-
-          :none ->
+      %{^client => idx} ->
+        case ClockIndex.floor(idx, clock) do
+          nil ->
             nil
+
+          k ->
+            start = {client, k}
+            it = Map.fetch!(s.items, start)
+            if k + it.len > clock, do: start, else: nil
         end
 
       _ ->
@@ -110,7 +108,7 @@ defmodule Yex.Pure.Store do
       if Map.has_key?(s.items, id) do
         s.index
       else
-        Map.put(s.index, client, :gb_trees.insert(-clock, true, Map.get(s.index, client, :gb_trees.empty())))
+        Map.put(s.index, client, ClockIndex.insert(Map.get_lazy(s.index, client, &ClockIndex.new/0), clock))
       end
 
     s =
@@ -125,8 +123,8 @@ defmodule Yex.Pure.Store do
   end
 
   defp remove_struct(s, {client, clock} = id) do
-    tree = Map.fetch!(s.index, client)
-    %{s | items: Map.delete(s.items, id), index: Map.put(s.index, client, :gb_trees.delete_any(-clock, tree))}
+    idx = Map.fetch!(s.index, client)
+    %{s | items: Map.delete(s.items, id), index: Map.put(s.index, client, ClockIndex.delete(idx, clock))}
   end
 
   def last_id(%{id: {c, k}, len: len}), do: {c, k + len - 1}
@@ -134,7 +132,7 @@ defmodule Yex.Pure.Store do
   @doc "Ordered list of the structs of a client (start ids)."
   def client_structs(s, client) do
     case s.index do
-      %{^client => tree} -> :gb_trees.keys(tree) |> Enum.reverse() |> Enum.map(&{client, -&1})
+      %{^client => idx} -> idx |> ClockIndex.to_list() |> Enum.map(&{client, &1})
       _ -> []
     end
   end
@@ -147,24 +145,23 @@ defmodule Yex.Pure.Store do
   start at `to` or later (`nil` = no bound). Only walks the structs it returns.
   """
   def client_structs_between(s, client, from, to) do
-    with %{^client => tree} <- s.index,
+    with %{^client => idx} <- s.index,
          {_, lo} <- find_start(s, {client, from}) do
-      iter = if to == nil, do: :gb_trees.iterator(tree), else: :gb_trees.iterator_from(-(to - 1), tree)
-      collect_desc(:gb_trees.next(iter), client, lo, [])
+      upper = if to == nil, do: nil, else: to - 1
+
+      ClockIndex.fold_desc(idx, upper, [], fn
+        k, acc when k >= lo -> {:cont, [{client, k} | acc]}
+        _, acc -> {:halt, acc}
+      end)
     else
       _ -> []
     end
   end
 
-  defp collect_desc({neg, _, iter}, client, lo, acc) when -neg >= lo,
-    do: collect_desc(:gb_trees.next(iter), client, lo, [{client, -neg} | acc])
-
-  defp collect_desc(_, _client, _lo, acc), do: acc
-
   @doc "Clock of the client's first struct, or nil."
   def first_clock(s, client) do
     case s.index do
-      %{^client => tree} -> if :gb_trees.is_empty(tree), do: nil, else: -elem(:gb_trees.largest(tree), 0)
+      %{^client => idx} -> ClockIndex.min(idx)
       _ -> nil
     end
   end
@@ -174,11 +171,14 @@ defmodule Yex.Pure.Store do
   @doc "Splits item at `diff`; returns {s, left_id, right_id}."
   def split_item(s, %{id: {c, k}} = left, diff) do
     {lc, rc} = Content.split(left.content, diff)
+    lu = Content.ulen(lc)
+    ru = if lu && left[:ulen], do: left.ulen - lu, else: Content.ulen(rc)
 
     right = %{
       left
       | id: {c, k + diff},
         len: left.len - diff,
+        ulen: ru,
         left: left.id,
         origin: {c, k + diff - 1},
         content: rc,
@@ -189,7 +189,7 @@ defmodule Yex.Pure.Store do
           end
     }
 
-    left = %{left | len: diff, right: right.id, content: lc}
+    left = %{left | len: diff, right: right.id, content: lc, ulen: lu}
 
     s =
       s
@@ -214,8 +214,8 @@ defmodule Yex.Pure.Store do
   end
 
   defp add_struct_raw(s, %{id: {client, clock} = id} = it) do
-    tree = Map.get(s.index, client, :gb_trees.empty())
-    %{s | items: Map.put(s.items, id, it), index: Map.put(s.index, client, :gb_trees.enter(-clock, true, tree))}
+    idx = Map.get_lazy(s.index, client, &ClockIndex.new/0)
+    %{s | items: Map.put(s.items, id, it), index: Map.put(s.index, client, ClockIndex.insert(idx, clock))}
   end
 
   defp add_merge(%{txn: nil} = s, _), do: s
@@ -262,6 +262,8 @@ defmodule Yex.Pure.Store do
       parent: parent,
       parent_sub: parent_sub,
       content: content,
+      # UTF-8 byte length of string content, so text walks need not recount it
+      ulen: Content.ulen(content),
       deleted: false,
       keep: false,
       redone: nil
@@ -282,7 +284,7 @@ defmodule Yex.Pure.Store do
     left_it = item(s, left)
     {_, rc} = Content.split(it.content, offset)
 
-    it = %{it | id: {c, nk}, left: left, origin: last_id(left_it), content: rc, len: it.len - offset}
+    it = %{it | id: {c, nk}, left: left, origin: last_id(left_it), content: rc, len: it.len - offset, ulen: Content.ulen(rc)}
     integrate(s, it, 0)
   end
 
@@ -581,33 +583,23 @@ defmodule Yex.Pure.Store do
 
   @doc "Delete set recomputed by walking every struct (reference for ds_from_store/1)."
   def ds_from_walk(%{items: items} = s) do
-    Enum.reduce(s.index, %{}, fn {client, tree}, acc ->
-      # keys are -clock, so the iterator walks from the newest struct down
-      case ds_walk(:gb_trees.next(:gb_trees.iterator(tree)), client, items, []) do
-        [] -> acc
-        ranges -> Map.put(acc, client, ranges)
-      end
-    end)
-  end
+    Enum.reduce(s.index, %{}, fn {client, idx}, acc ->
+      ranges =
+        ClockIndex.fold_desc(idx, nil, [], fn k, acc ->
+          case items do
+            %{{^client, ^k} => %{deleted: true, len: len}} ->
+              case acc do
+                [{pk, pl} | rest] when k + len == pk -> {:cont, [{k, pl + len} | rest]}
+                _ -> {:cont, [{k, len} | acc]}
+              end
 
-  defp ds_walk(:none, _client, _items, acc), do: acc
-
-  defp ds_walk({neg, _, iter}, client, items, acc) do
-    k = -neg
-
-    acc =
-      case items do
-        %{{^client, ^k} => %{deleted: true, len: len}} ->
-          case acc do
-            [{pk, pl} | rest] when k + len == pk -> [{k, pl + len} | rest]
-            _ -> [{k, len} | acc]
+            _ ->
+              {:cont, acc}
           end
+        end)
 
-        _ ->
-          acc
-      end
-
-    ds_walk(:gb_trees.next(iter), client, items, acc)
+      if ranges == [], do: acc, else: Map.put(acc, client, ranges)
+    end)
   end
 
   @doc "Iterates over the structs inside a delete range, splitting as needed, calling fun."
@@ -780,6 +772,7 @@ defmodule Yex.Pure.Store do
               left
               | len: left.len + right.len,
                 content: Content.merge(left.content, right.content),
+                ulen: if(left[:ulen] && right[:ulen], do: left.ulen + right.ulen, else: nil),
                 right: right.right,
                 keep: left.keep or right.keep
             }
