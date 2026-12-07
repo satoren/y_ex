@@ -4,6 +4,8 @@ defmodule Yex.Pure.Events do
   # them to observe / observe_deep subscribers.
   alias Yex.Pure.{Store, Types, Text, Content, Ref}
 
+  def emit(%{subs: subs} = s) when map_size(subs) == 0, do: s
+
   def emit(%{txn: t} = s) do
     observers = Enum.filter(s.subs, fn {_, sub} -> sub.kind in [:observe, :observe_deep] end)
 

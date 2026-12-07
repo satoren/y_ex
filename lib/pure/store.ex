@@ -517,6 +517,11 @@ defmodule Yex.Pure.Store do
 
   def add_changed(%{txn: nil} = s, _p, _sub), do: s
 
+  # changed types only feed observers and undo managers: skip the bookkeeping without them
+  def add_changed(%{subs: subs, extra: extra} = s, _p, _sub)
+      when map_size(subs) == 0 and not is_map_key(extra, :undo),
+      do: s
+
   def add_changed(%{txn: t} = s, parent, sub) do
     b = branch(s, parent)
 

@@ -24,13 +24,13 @@ defmodule Yex.Pure.Txn do
   def commit(%Store{txn: nil} = s), do: s
 
   def commit(%Store{txn: t} = s) do
-    ds = Store.normalize_ds(t.ds)
+    ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
     s = %{s | txn: %{t | ds: ds}}
     after_state = s.sv
 
     s = if MapSet.size(t.format_cleanup) > 0, do: Yex.Pure.Text.cleanup_formatting(s), else: s
     t = s.txn
-    ds = Store.normalize_ds(t.ds)
+    ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
     s = %{s | txn: %{t | ds: ds}}
 
     changed? = after_state != t.before_state or ds != %{}
@@ -116,7 +116,10 @@ defmodule Yex.Pure.Txn do
     end)
   end
 
+  def has_subs?(%{subs: subs}, _kinds) when map_size(subs) == 0, do: false
   def has_subs?(s, kinds), do: Enum.any?(s.subs, fn {_, sub} -> sub.kind in kinds end)
+
+  def notify(%{subs: subs}, _kind, _payload_fun, _origin) when map_size(subs) == 0, do: :ok
 
   def notify(s, kind, payload_fun, origin) do
     subs = Enum.filter(s.subs, fn {_, sub} -> sub.kind == kind end) |> Enum.sort_by(&elem(&1, 0))
