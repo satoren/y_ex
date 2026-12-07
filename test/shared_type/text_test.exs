@@ -619,6 +619,104 @@ defmodule Yex.TextTest do
                %{insert: "World", attributes: %{"italic" => true}}
              ] = prelim.delta
     end
+
+    test "copies an embedded shared type as a prelim", %{doc: doc, text: text} do
+      Text.insert(text, 0, "ab")
+      Text.insert_embed(text, 1, Yex.MapPrelim.from(%{"type" => "paragraph"}), %{"bold" => true})
+
+      prelim = Text.as_prelim(text)
+
+      assert [
+               %{insert: "a"},
+               %{insert: %Yex.MapPrelim{map: %{"type" => "paragraph"}}, attributes: attributes},
+               %{insert: "b"}
+             ] = prelim.delta
+
+      assert %{"bold" => true} == attributes
+
+      copy = Yex.Map.set_and_get(Doc.get_map(doc, "map"), "copy", prelim)
+
+      assert [%{insert: "a"}, %{insert: %Yex.Map{} = copied, attributes: ^attributes}, _] =
+               Text.to_delta(copy)
+
+      assert %{"type" => "paragraph"} == Yex.Map.to_map(copied)
+
+      # The copy is independent of the original.
+      Yex.Map.set(copied, "type", "changed")
+      assert [_, %{insert: original}, _] = Text.to_delta(text)
+      assert %{"type" => "paragraph"} == Yex.Map.to_map(original)
+    end
+
+    test "copies shared types nested inside an embed into another document", %{text: text} do
+      nested =
+        TextPrelim.from([
+          %{insert: "x"},
+          %{insert: Yex.ArrayPrelim.from([1, Yex.MapPrelim.from(%{"k" => "v"})])}
+        ])
+
+      Text.insert_embed(
+        text,
+        0,
+        Yex.MapPrelim.from(%{"inner" => Yex.MapPrelim.from(%{"text" => nested})})
+      )
+
+      other = Doc.new()
+      copy = Yex.Map.set_and_get(Doc.get_map(other, "map"), "copy", Text.as_prelim(text))
+
+      assert [%{insert: %Yex.Map{} = outer}] = Text.to_delta(copy)
+      inner = Yex.Map.fetch!(outer, "inner")
+
+      assert [%{insert: "x"}, %{insert: %Yex.Array{} = array}] =
+               Text.to_delta(Yex.Map.fetch!(inner, "text"))
+
+      assert [1.0, %Yex.Map{} = leaf] = Yex.Array.to_list(array)
+      assert %{"k" => "v"} == Yex.Map.to_map(leaf)
+    end
+
+    test "leaves an embed that is not a shared type as it is", %{text: text} do
+      Text.insert_embed(text, 0, %{"image" => "a.png"}, %{"width" => 100})
+
+      assert [%{insert: %{"image" => "a.png"}, attributes: %{"width" => 100}}] ==
+               Text.as_prelim(text).delta
+    end
+
+    test "copies an embedded weak link to the same source", %{doc: doc, text: text} do
+      map = Doc.get_map(doc, "map")
+      array = Yex.Map.set_and_get(map, "array", Yex.ArrayPrelim.from([1, 2, 3, 4]))
+      Text.insert_embed(text, 0, Yex.Array.quote(array, 1, 2))
+
+      prelim = Text.as_prelim(text)
+      assert [%{insert: %Yex.WeakPrelim{}}] = prelim.delta
+
+      copy = Yex.Map.set_and_get(map, "copy", prelim)
+      assert [%{insert: %Yex.WeakLink{} = link}] = Text.to_delta(copy)
+      assert [2.0, 3.0] == Yex.WeakLink.to_list(link)
+    end
+
+    test "reads the text and its embeds in one call to the worker process" do
+      {:ok, worker} = GenServer.start_link(__MODULE__.CountingWorker, 0)
+      doc = Doc.new(worker)
+      text = Doc.get_text(doc, "text")
+      Text.insert_embed(text, 0, Yex.MapPrelim.from(%{"a" => 1}))
+      Text.insert_embed(text, 1, Yex.MapPrelim.from(%{"b" => 2}))
+      GenServer.call(worker, :reset)
+
+      assert %TextPrelim{delta: [%{insert: %Yex.MapPrelim{}}, %{insert: %Yex.MapPrelim{}}]} =
+               Text.as_prelim(text)
+
+      assert 1 == GenServer.call(worker, :reset)
+    end
+  end
+
+  defmodule CountingWorker do
+    use GenServer
+
+    @impl true
+    def init(count), do: {:ok, count}
+
+    @impl true
+    def handle_call({Yex.Doc, :run, fun}, _from, count), do: {:reply, fun.(), count + 1}
+    def handle_call(:reset, _from, count), do: {:reply, count, 0}
   end
 
   describe "boundary cases" do
