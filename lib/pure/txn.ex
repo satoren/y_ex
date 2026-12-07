@@ -37,6 +37,7 @@ defmodule Yex.Pure.Txn do
 
     # observer events (computed before gc)
     s = Events.emit(s)
+    s = Yex.Pure.Undo.after_transaction(s)
 
     # update messages
     update =
@@ -51,9 +52,6 @@ defmodule Yex.Pure.Txn do
     s = %{s | txn: nil}
 
     if changed? do
-      notify(s, :update_v1, fn -> update end, t.origin)
-      notify(s, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
-
       if has_subs?(s, [:transaction_cleanup]) do
         ev = %Yex.TransactionCleanupEvent{
           before_state: t.before_state,
@@ -63,6 +61,10 @@ defmodule Yex.Pure.Txn do
 
         notify(s, :transaction_cleanup, fn -> ev end, t.origin)
       end
+
+      notify(s, :update_v1, fn -> update end, t.origin)
+      notify(s, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
+
     end
 
     s = Yex.Pure.Subdocs.after_commit(s, t)

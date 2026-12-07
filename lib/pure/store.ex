@@ -152,7 +152,12 @@ defmodule Yex.Pure.Store do
         len: left.len - diff,
         left: left.id,
         origin: {c, k + diff - 1},
-        content: rc
+        content: rc,
+        redone:
+          case left.redone do
+            nil -> nil
+            {rc2, rk2} -> {rc2, rk2 + diff}
+          end
     }
 
     left = %{left | len: diff, right: right.id, content: lc}

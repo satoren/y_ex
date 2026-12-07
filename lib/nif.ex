@@ -1002,6 +1002,109 @@ defmodule Yex.Nif do
 
   def normalize_number(n), do: n
 
+  # ------------------------------------------------------------------ undo manager
+
+  alias Yex.Pure.Undo
+
+  defp no_txn!(s) do
+    if s.txn != nil,
+      do: raise(Yex.TransactionAcqError, "Failed to acquire transaction: another transaction is in progress")
+
+    s
+  end
+
+  defp same_doc!(%Yex.Doc{reference: pid}, %{doc: %Yex.Doc{reference: pid}}), do: :ok
+  defp same_doc!(_, _), do: raise(ArgumentError, "scope belongs to a different document")
+
+  defp um_raw(%Yex.UndoManager{doc: doc, reference: ref}, fun),
+    do: DocProc.raw(doc.reference, fn s -> fun.(s, ref) end)
+
+  def undo_manager_new(doc, scope),
+    do: undo_manager_new_with_options(doc, scope, %Yex.UndoManager.Options{})
+
+  def undo_manager_new_with_options(%Yex.Doc{} = doc, scope, options) do
+    same_doc!(doc, scope)
+    tracked = options.tracked_origins || []
+
+    if Enum.any?(tracked, &is_nil/1) do
+      {:error, "Invalid origin term"}
+    else
+      um = %Yex.UndoManager{reference: make_ref(), doc: doc}
+
+      DocProc.raw(doc.reference, fn s ->
+        s = no_txn!(s) |> ensure_alive(scope)
+        s = Undo.new(s, um, bid(scope), options.capture_timeout, tracked)
+        {{:ok, um}, s}
+      end)
+    end
+  end
+
+  def undo_manager_include_origin(um, origin) do
+    if origin == nil,
+      do: {:error, "Invalid origin term"},
+      else: um_raw(um, fn s, ref -> {:ok, Undo.include_origin(s, ref, origin)} end)
+  end
+
+  def undo_manager_exclude_origin(um, origin) do
+    if origin == nil,
+      do: {:error, "Invalid origin term"},
+      else: um_raw(um, fn s, ref -> {:ok, Undo.exclude_origin(s, ref, origin)} end)
+  end
+
+  def undo_manager_undo(um),
+    do: um_raw(um, fn s, ref -> {changed, s} = Undo.pop(no_txn!(s), ref, true); {{:ok, changed}, s} end)
+
+  def undo_manager_redo(um),
+    do: um_raw(um, fn s, ref -> {changed, s} = Undo.pop(no_txn!(s), ref, false); {{:ok, changed}, s} end)
+
+  def undo_manager_can_undo(um), do: um_raw(um, fn s, ref -> {Undo.get(s, ref).undo != [], s} end)
+  def undo_manager_can_redo(um), do: um_raw(um, fn s, ref -> {Undo.get(s, ref).redo != [], s} end)
+
+  def undo_manager_undo_stack_size(um),
+    do: um_raw(um, fn s, ref -> {length(Undo.get(s, ref).undo), s} end)
+
+  def undo_manager_redo_stack_size(um),
+    do: um_raw(um, fn s, ref -> {length(Undo.get(s, ref).redo), s} end)
+
+  def undo_manager_expand_scope(%Yex.UndoManager{doc: doc} = um, scope) do
+    same_doc!(doc, scope)
+
+    um_raw(um, fn s, ref ->
+      s = no_txn!(s) |> ensure_alive(scope)
+      {:ok, Undo.expand_scope(s, ref, bid(scope))}
+    end)
+  end
+
+  def undo_manager_stop_capturing(um), do: um_raw(um, fn s, ref -> {:ok, Undo.stop_capturing(s, ref)} end)
+
+  def undo_manager_clear(um), do: um_raw(um, fn s, ref -> {:ok, Undo.clear(no_txn!(s), ref)} end)
+
+  def undo_manager_observe(%Yex.UndoManager{doc: doc} = um, pid, ref_term, metadata) do
+    um_raw(um, fn s, ref ->
+      id = s.next_sub
+      sub = %{kind: :undo_manager, um: ref, pid: pid, ref: ref_term, metadata: metadata, buffer: nil}
+      {%Yex.Subscription{reference: id, doc: doc}, %{s | subs: Map.put(s.subs, id, sub), next_sub: id + 1}}
+    end)
+  end
+
+  def undo_manager_get_meta(um, id) do
+    um_raw(um, fn s, ref ->
+      case Undo.find_item(s, ref, id) do
+        nil -> {{:error, :not_found}, s}
+        item -> {{:ok, item.meta}, s}
+      end
+    end)
+  end
+
+  def undo_manager_put_meta(um, id, value) do
+    um_raw(um, fn s, ref ->
+      case Undo.find_item(s, ref, id) do
+        nil -> {{:error, :not_found}, s}
+        _ -> {:ok, Undo.put_meta(s, ref, id, value)}
+      end
+    end)
+  end
+
   # ------------------------------------------------------------------ not implemented yet
 
   @all_nifs File.read!(Path.join(__DIR__, "pure/nif_defs.txt"))
