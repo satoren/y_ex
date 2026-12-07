@@ -77,9 +77,7 @@ defmodule Yex.Pure.Txn do
     s =
       Enum.reduce(ds, s, fn {client, ranges}, s ->
         Enum.reduce(ranges, s, fn {k, l}, s ->
-          ids =
-            Store.client_structs_from(s, client, k)
-            |> Enum.take_while(fn {_, ck} -> ck < k + l + 1 end)
+          ids = Store.client_structs_between(s, client, k, k + l + 1)
 
           Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
         end)

@@ -71,6 +71,9 @@ defmodule Yex.Pure.Lib0 do
   def read_u8(<<b, rest::binary>>), do: {b, rest}
   def read_u8(<<>>), do: throw({:end_of_buffer, 1})
 
+  def read_var_uint(<<0::1, v::7, rest::binary>>), do: {v, rest}
+  def read_var_uint(<<1::1, a::7, 0::1, b::7, rest::binary>>), do: {a ||| b <<< 7, rest}
+  def read_var_uint(<<1::1, a::7, 1::1, b::7, 0::1, c::7, rest::binary>>), do: {a ||| b <<< 7 ||| c <<< 14, rest}
   def read_var_uint(bin), do: read_var_uint(bin, 0, 0)
   defp read_var_uint(<<1::1, v::7, rest::binary>>, acc, shift), do: read_var_uint(rest, acc ||| v <<< shift, shift + 7)
   defp read_var_uint(<<0::1, v::7, rest::binary>>, acc, shift), do: {acc ||| v <<< shift, rest}

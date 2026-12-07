@@ -175,12 +175,7 @@ defmodule Yex.Pure.Update do
     ]
   end
 
-  defp first_clock(s, c) do
-    case Store.client_structs(s, c) do
-      [{_, k} | _] -> k
-      [] -> 0
-    end
-  end
+  defp first_clock(s, c), do: Store.first_clock(s, c) || 0
 
   @doc "Encodes one stored item with offset."
   def write_item(_s, %{content: {:gc}, len: len}, offset), do: [<<0>>, Lib0.var_uint(len - offset)]

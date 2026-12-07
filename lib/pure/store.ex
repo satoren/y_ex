@@ -69,7 +69,11 @@ defmodule Yex.Pure.Store do
   def item(s, id), do: Map.fetch!(s.items, id)
 
   @doc "Start id of the struct that contains `{client, clock}`, or nil."
-  def find_start(s, {client, clock}) do
+  def find_start(%{items: items} = s, {client, clock} = id) do
+    if Map.has_key?(items, id), do: id, else: find_start_tree(s, client, clock)
+  end
+
+  defp find_start_tree(s, client, clock) do
     case s.index do
       %{^client => tree} ->
         iter = :gb_trees.iterator_from(-clock, tree)
@@ -99,12 +103,18 @@ defmodule Yex.Pure.Store do
   def put_item(s, %{id: id} = it), do: %{s | items: Map.put(s.items, id, it)}
 
   def add_struct(s, %{id: {client, clock} = id, len: len} = it) do
-    tree = Map.get(s.index, client, :gb_trees.empty())
+    # the index holds exactly the keys of `items`, so a known id is already indexed
+    index =
+      if Map.has_key?(s.items, id) do
+        s.index
+      else
+        Map.put(s.index, client, :gb_trees.insert(-clock, true, Map.get(s.index, client, :gb_trees.empty())))
+      end
 
     %{
       s
       | items: Map.put(s.items, id, it),
-        index: Map.put(s.index, client, :gb_trees.enter(-clock, true, tree)),
+        index: index,
         sv: Map.update(s.sv, client, clock + len, &max(&1, clock + len))
     }
   end
@@ -124,19 +134,33 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  def client_structs_from(s, client, clock) do
+  @doc "Start ids (ascending) from the struct holding `clock` to the client's end."
+  def client_structs_from(s, client, clock), do: client_structs_between(s, client, clock, nil)
+
+  @doc """
+  Start ids (ascending) from the struct holding `from` up to, but excluding, structs that
+  start at `to` or later (`nil` = no bound). Only walks the structs it returns.
+  """
+  def client_structs_between(s, client, from, to) do
+    with %{^client => tree} <- s.index,
+         {_, lo} <- find_start(s, {client, from}) do
+      iter = if to == nil, do: :gb_trees.iterator(tree), else: :gb_trees.iterator_from(-(to - 1), tree)
+      collect_desc(:gb_trees.next(iter), client, lo, [])
+    else
+      _ -> []
+    end
+  end
+
+  defp collect_desc({neg, _, iter}, client, lo, acc) when -neg >= lo,
+    do: collect_desc(:gb_trees.next(iter), client, lo, [{client, -neg} | acc])
+
+  defp collect_desc(_, _client, _lo, acc), do: acc
+
+  @doc "Clock of the client's first struct, or nil."
+  def first_clock(s, client) do
     case s.index do
-      %{^client => tree} ->
-        first = find_start(s, {client, clock})
-
-        :gb_trees.keys(tree)
-        |> Enum.reverse()
-        |> Enum.map(&(-&1))
-        |> Enum.drop_while(fn k -> first == nil or k < elem(first, 1) end)
-        |> Enum.map(&{client, &1})
-
-      _ ->
-        []
+      %{^client => tree} -> if :gb_trees.is_empty(tree), do: nil, else: -elem(:gb_trees.largest(tree), 0)
+      _ -> nil
     end
   end
 
@@ -687,7 +711,20 @@ defmodule Yex.Pure.Store do
     if clock == 0 or not Map.has_key?(s.items, id) do
       s
     else
-      case find_start(s, {client, clock - 1}) do
+      # the list neighbour is almost always the clock neighbour: skip the index lookup
+      lid =
+        case s.items do
+          %{^id => %{left: {^client, lk} = l}} ->
+            case s.items do
+              %{^l => %{len: ll}} when lk + ll == clock -> l
+              _ -> find_start(s, {client, clock - 1})
+            end
+
+          _ ->
+            find_start(s, {client, clock - 1})
+        end
+
+      case lid do
         nil ->
           s
 
