@@ -139,10 +139,13 @@ defmodule Yex.Pure.Update do
     [
       Lib0.var_uint(length(entries)),
       Enum.map(entries, fn {c, ranges} ->
-        [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), Enum.map(ranges, fn {k, l} -> [Lib0.var_uint(k), Lib0.var_uint(l)] end)]
+        [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), ranges_io(ranges, [])]
       end)
     ]
   end
+
+  defp ranges_io([], acc), do: Enum.reverse(acc)
+  defp ranges_io([{k, l} | rest], acc), do: ranges_io(rest, [Lib0.var_uint(l), Lib0.var_uint(k) | acc])
 
   @doc "Encodes all structs newer than `remote_sv` plus the full delete set."
   def encode_state_as_update(%Store{} = s, remote_sv) do
@@ -463,8 +466,12 @@ defmodule Yex.Pure.Update do
 
   @doc "Applies a delete set. Returns {s, unapplied_ds}."
   def apply_ds(s, ds) do
+    # Updates carry the sender's whole delete set; skip what is already deleted here.
+    known = Store.ds_from_store(s)
+
     Enum.reduce(ds, {s, %{}}, fn {client, ranges}, {s, un} ->
       state = Store.get_state(s, client)
+      ranges = subtract_ranges(Store.merge_ranges(ranges), Map.get(known, client, []))
 
       Enum.reduce(ranges, {s, un}, fn {clock, len}, {s, un} ->
         end_clock = clock + len
@@ -485,6 +492,20 @@ defmodule Yex.Pure.Update do
         end
       end)
     end)
+  end
+
+  # both lists sorted and non-overlapping; returns the parts of `rs` not covered by `known`
+  defp subtract_ranges([], _known), do: []
+  defp subtract_ranges(rs, []), do: rs
+
+  defp subtract_ranges([{k, l} | rest] = rs, [{kk, kl} | krest] = known) do
+    cond do
+      kk + kl <= k -> subtract_ranges(rs, krest)
+      k + l <= kk -> [{k, l} | subtract_ranges(rest, known)]
+      k < kk -> [{k, kk - k} | subtract_ranges([{kk, k + l - kk} | rest], known)]
+      k + l <= kk + kl -> subtract_ranges(rest, known)
+      true -> subtract_ranges([{kk + kl, k + l - kk - kl} | rest], krest)
+    end
   end
 
   defp add_range(ds, c, k, l), do: Map.update(ds, c, [{k, l}], &(&1 ++ [{k, l}]))

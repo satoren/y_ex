@@ -540,6 +540,15 @@ defmodule Yex.Pure.Store do
   end
 
   def merge_ranges(ranges) do
+    if normalized?(ranges), do: ranges, else: do_merge_ranges(ranges)
+  end
+
+  defp normalized?([{k, l}, {k2, _} = b | rest]) when l > 0 and k + l < k2, do: normalized?([b | rest])
+  defp normalized?([{_, l}]) when l > 0, do: true
+  defp normalized?([]), do: true
+  defp normalized?(_), do: false
+
+  defp do_merge_ranges(ranges) do
     ranges
     |> Enum.sort()
     |> Enum.reduce([], fn
