@@ -149,6 +149,8 @@ defmodule Yex.Pure.Content do
   @type_refs %{array: 0, map: 1, text: 2, xml_element: 3, xml_fragment: 4, xml_hook: 5, xml_text: 6, weak_link: 7, undefined: 15}
   @type_refs_rev Map.new(@type_refs, fn {k, v} -> {v, k} end)
 
+  def encode_type_ref(:xml_hook, nil), do: Lib0.var_uint(5)
+
   def encode_type_ref(kind, tag) when kind in [:xml_element, :xml_hook],
     do: [Lib0.var_uint(@type_refs[kind]), Lib0.var_string(tag)]
 
@@ -204,8 +206,8 @@ defmodule Yex.Pure.Content do
         {{:type, :xml_element, tag}, 1, rest}
 
       :xml_hook ->
-        # yrs 0.28 rejects updates holding a yjs XmlHook; y_ex documents that behaviour
-        throw(:xml_hook_not_supported)
+        # yrs writes an XmlHook without its hook name (a yjs one does not decode)
+        {{:type, :xml_hook, nil}, 1, rest}
 
       :weak_link ->
         {weak, rest} = read_weak_source(rest)

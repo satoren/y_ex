@@ -69,11 +69,12 @@ defmodule Yex.Pure.Lib0 do
   # ---- decoding ----  (all decoders take a binary and return {value, rest})
 
   def read_u8(<<b, rest::binary>>), do: {b, rest}
+  def read_u8(<<>>), do: throw({:end_of_buffer, 1})
 
   def read_var_uint(bin), do: read_var_uint(bin, 0, 0)
   defp read_var_uint(<<1::1, v::7, rest::binary>>, acc, shift), do: read_var_uint(rest, acc ||| v <<< shift, shift + 7)
   defp read_var_uint(<<0::1, v::7, rest::binary>>, acc, shift), do: {acc ||| v <<< shift, rest}
-  defp read_var_uint(<<>>, _, _), do: throw(:unexpected_end)
+  defp read_var_uint(<<>>, _, _), do: throw(:invalid_var_int)
 
   def read_var_int(<<cont::1, sign::1, v::6, rest::binary>>) do
     {n, rest} =
@@ -87,14 +88,14 @@ defmodule Yex.Pure.Lib0 do
     {if(sign == 1, do: -n, else: n), rest}
   end
 
-  def read_var_int(<<>>), do: throw(:unexpected_end)
+  def read_var_int(<<>>), do: throw(:invalid_var_int)
 
   def read_var_string(bin) do
     {len, rest} = read_var_uint(bin)
 
     case rest do
       <<s::binary-size(len), rest::binary>> -> {s, rest}
-      _ -> throw(:unexpected_end)
+      _ -> throw({:end_of_buffer, len})
     end
   end
 
@@ -133,7 +134,8 @@ defmodule Yex.Pure.Lib0 do
     {{:buffer, b}, rest}
   end
 
-  def read_any(_), do: throw(:invalid_any)
+  def read_any(<<>>), do: throw({:end_of_buffer, 1})
+  def read_any(_), do: throw(:unexpected_value)
 
   def read_n(bin, n, fun), do: read_n(bin, n, fun, [])
   defp read_n(bin, 0, _fun, acc), do: {Enum.reverse(acc), bin}

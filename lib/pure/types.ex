@@ -16,12 +16,23 @@ defmodule Yex.Pure.Types do
   def to_input(%Yex.Doc{} = d), do: {:subdoc, d}
   def to_input(v), do: {:any, to_any!(v)}
 
+  # a document inside a prelim cannot be decoded by the NIF's derived decoders
+  defp nested_input(%Yex.Doc{}), do: :erlang.error(:invalid_variant)
+  defp nested_input(v), do: to_input(v)
+
   def to_any!(v) do
     case to_any(v) do
       {:ok, a} -> a
-      :error -> raise ArgumentError, "argument error"
+      :error -> if has_struct?(v), do: :erlang.error({:invalid_value, v}), else: raise(ArgumentError, "argument error")
     end
   end
+
+  # a struct other than a valid Yex.Buffer cannot be decoded (rustler raises ErlangError)
+  defp has_struct?(%Yex.Buffer{data: d}) when is_binary(d), do: false
+  defp has_struct?(%_{}), do: true
+  defp has_struct?(l) when is_list(l), do: Enum.any?(l, &has_struct?/1)
+  defp has_struct?(m) when is_map(m), do: Enum.any?(m, fn {_, v} -> has_struct?(v) end)
+  defp has_struct?(_), do: false
 
   def to_any(nil), do: {:ok, nil}
   def to_any(true), do: {:ok, true}
@@ -127,11 +138,11 @@ defmodule Yex.Pure.Types do
   end
 
   def fill_prelim(s, bid, {:map, m}) do
-    Enum.reduce(m, s, fn {k, v}, s -> map_set(s, bid, k, to_input(v)) end)
+    Enum.reduce(m, s, fn {k, v}, s -> map_set(s, bid, k, nested_input(v)) end)
   end
 
   def fill_prelim(s, bid, {:array, l}) do
-    list_insert(s, bid, 0, Enum.map(l, &to_input/1))
+    list_insert(s, bid, 0, Enum.map(l, &nested_input/1))
   end
 
   def fill_prelim(s, bid, {:text, delta}), do: Yex.Pure.Text.apply_delta(s, bid, delta)

@@ -179,7 +179,7 @@ defmodule Yex.Pure.Xml do
     it = Store.item(s, id)
 
     case it do
-      %{deleted: false, content: {:type, _, _}} -> Types.out_value(s, doc, it)
+      %{deleted: false, content: {:type, _, _}} -> if xml_node?(it), do: Types.out_value(s, doc, it), else: nil
       _ -> next_sibling(s, doc, Map.get(it, dir), dir)
     end
   end

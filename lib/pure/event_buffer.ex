@@ -22,6 +22,7 @@ defmodule Yex.Pure.EventBuffer do
   @impl true
   def init(_) do
     :ets.new(@table, [:named_table, :public, :set, write_concurrency: true, read_concurrency: true])
+    :ets.new(:yex_pure_doc_parents, [:named_table, :public, :set, read_concurrency: true])
     {:ok, %{}}
   end
 
@@ -68,7 +69,8 @@ defmodule Yex.Pure.EventBuffer do
               "a Yex.EventBuffer can only be subscribed with by the process that created it"
 
       nil ->
-        raise ArgumentError, "argument error"
+        raise ArgumentError,
+              "a Yex.EventBuffer can only be subscribed with by the process that created it"
     end
   end
 

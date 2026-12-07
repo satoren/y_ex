@@ -99,8 +99,20 @@ defmodule Yex.Nif do
     e in [MatchError, FunctionClauseError, CaseClauseError, ArgumentError] ->
       encoding_error(Exception.message(e))
   catch
-    :throw, reason -> encoding_error(inspect(reason))
+    :throw, {:plain, msg} -> {:error, msg}
+    :throw, reason -> encoding_error(decode_message(reason))
   end
+
+  @doc false
+  def decode_message(:invalid_var_int), do: "failed to decode variable length integer"
+
+  def decode_message({:end_of_buffer, n}),
+    do: "while trying to read more data (expected: #{n} bytes), an unexpected end of buffer was reached"
+
+  def decode_message(r) when r in [:unexpected_end, :unexpected_end_of_buffer], do: decode_message({:end_of_buffer, 1})
+  def decode_message(:unexpected_value), do: "while reading, an unexpected value was found"
+  def decode_message(msg) when is_binary(msg), do: msg
+  def decode_message(other), do: inspect(other)
 
   # ------------------------------------------------------------------ doc
 
@@ -113,7 +125,7 @@ defmodule Yex.Nif do
       case o.client_id do
         nil -> :rand.uniform(4_294_967_295)
         c when is_integer(c) and c >= 0 and c <= @max_client_id -> c
-        _ -> raise ArgumentError, "client_id must be in 0..9007199254740991"
+        _ -> raise ArgumentError, "client id must be in 0..9007199254740991"
       end
 
     new_doc(%{
@@ -246,7 +258,79 @@ defmodule Yex.Nif do
     do: subscribe(doc, txn, :update_v2, pid, metadata, buffer)
 
   def doc_monitor_subdocs(doc, txn, pid, metadata),
-    do: subscribe(doc, txn, :subdocs, pid, metadata, nil)
+    do: subscribe(doc, txn, :subdocs, pid, metadata, nil, %{doc: doc})
+
+  # ------------------------------------------------------------------ subdocuments
+
+  alias Yex.Pure.Subdocs
+
+  def doc_subdocs(doc, txn) do
+    r(doc, txn, fn s ->
+      {Enum.map(Subdocs.active(s), fn {_, e} -> Subdocs.wrapper(e, doc.worker_pid) end), s}
+    end)
+  end
+
+  def doc_load(%Yex.Doc{reference: ref}) do
+    case DocProc.raw(ref, fn cs -> {{cs.should_load, Map.get(cs.extra, :parent)}, cs} end) do
+      {_, nil} ->
+        DocProc.raw(ref, fn cs -> {:ok, %{cs | should_load: true}} end)
+
+      {true, {ppid, _id}} ->
+        DocProc.raw(ppid, fn ps -> {:ok, no_txn!(ps)} end)
+
+      {false, {ppid, id}} ->
+        child = DocProc.proc(ref)
+
+        DocProc.raw(ppid, fn ps ->
+          ps = no_txn!(ps)
+          DocProc.raw(child, fn cs -> {:ok, %{cs | should_load: true}} end)
+          ps = Yex.Pure.Txn.begin(ps, nil, make_ref())
+          ps = %{ps | txn: %{ps.txn | subdocs_loaded: ps.txn.subdocs_loaded ++ [id]}}
+          {:ok, Yex.Pure.Txn.commit(ps)}
+        end)
+    end
+  end
+
+  def doc_destroy(%Yex.Doc{reference: ref}) do
+    destroy_tree(DocProc.proc(ref))
+    :ok
+  end
+
+  defp destroy_tree(pid) do
+    {parent, children} =
+      DocProc.raw(pid, fn cs ->
+        cs = no_txn!(cs)
+        {{Map.get(cs.extra, :parent), Subdocs.subdocs(cs)}, cs}
+      end)
+
+    # subdocuments first, each replaced in this document
+    Enum.each(children, fn {_id, %{pid: cpid}} -> destroy_tree(cpid) end)
+
+    case parent do
+      nil ->
+        Subdocs.destroy_local(pid)
+
+      {ppid, id} ->
+        DocProc.raw(ppid, fn ps ->
+          ps = no_txn!(ps)
+
+          case Subdocs.subdocs(ps)[id] do
+            %{pid: ^pid} = e ->
+              deleted = match?(%{deleted: true}, Store.get_item(ps, id))
+              ps = Yex.Pure.Txn.begin(ps, nil, make_ref())
+              ps = Subdocs.replace_destroyed(ps, id, e)
+              t = ps.txn
+              t = %{t | subdocs_removed: t.subdocs_removed ++ [{:entry, e}]}
+              t = if deleted, do: t, else: %{t | subdocs_added: t.subdocs_added ++ [id]}
+              {:ok, Yex.Pure.Txn.commit(%{ps | txn: t})}
+
+            _ ->
+              Subdocs.destroy_local(pid)
+              {:ok, ps}
+          end
+        end)
+    end
+  end
 
   def doc_monitor_transaction_cleanup(doc, txn, pid, metadata),
     do: subscribe(doc, txn, :transaction_cleanup, pid, metadata, nil)
@@ -481,8 +565,16 @@ defmodule Yex.Nif do
     r(doc, txn, fn s ->
       bid =
         case branch_id do
-          {:root, name} -> {:root, name}
-          {:nested, c, k} -> {:item, {c, k}}
+          {:root, name} when is_binary(name) ->
+            if String.valid?(name), do: {:root, name}, else: raise(ArgumentError, "invalid root name")
+
+          {:nested, c, k}
+          when is_integer(c) and c >= 0 and c <= 9_007_199_254_740_991 and is_integer(k) and k >= 0 and
+                 k < 4_294_967_296 ->
+            {:item, {c, k}}
+
+          _ ->
+            raise ArgumentError, "malformed branch id"
         end
 
       res =
@@ -708,6 +800,8 @@ defmodule Yex.Nif do
   end
 
   def awareness_encode_update_v1(a, clients) do
+    check_clients!(clients)
+
     aw(a, fn st ->
       try do
         {{:ok, Aw.encode_update(st, clients)}, st}
@@ -724,8 +818,15 @@ defmodule Yex.Nif do
     end
   end
 
+  defp check_clients!(clients) do
+    Enum.each(clients, fn c ->
+      if is_integer(c) and (c < 0 or c > @max_client_id),
+        do: raise(ArgumentError, "client id must be in 0..9007199254740991")
+    end)
+  end
+
   def awareness_remove_states(a, clients) do
-    Enum.each(clients, fn c -> if c > @max_client_id, do: raise(ArgumentError, "invalid client id") end)
+    check_clients!(clients)
     aw(a, fn st -> {:ok, Enum.reduce(clients, st, &Aw.remove_state(&2, &1))} end)
   end
 
@@ -738,13 +839,13 @@ defmodule Yex.Nif do
       case tag do
         0 ->
           {sub, rest} = Lib0.read_var_uint(rest)
+          if sub not in [0, 1, 2], do: throw({:plain, "Unexpected tag value: #{sub}"})
           {data, _} = Lib0.read_var_buf(rest)
 
           case sub do
             0 -> {:ok, {:sync, {:sync_step1, data}}}
             1 -> {:ok, {:sync, {:sync_step2, data}}}
             2 -> {:ok, {:sync, {:sync_update, data}}}
-            t -> throw("Unexpected tag value: #{t}")
           end
 
         1 ->
@@ -773,6 +874,8 @@ defmodule Yex.Nif do
 
   def sync_message_encode_v1(msg) do
     {:ok, encode_msg!(msg)}
+  rescue
+    ErlangError -> {:error, "Unexpected structure"}
   end
 
   defp encode_msg!({:sync, {:sync_step1, b}}) when is_binary(b), do: IO.iodata_to_binary([0, 0, Lib0.var_buf(b)])
@@ -904,7 +1007,9 @@ defmodule Yex.Nif do
 
   def diff_update_v1(update, sv) do
     guard_decode(fn ->
-      {sv, _} = Update.decode_sv(sv)
+      {sv, rest} = Update.decode_sv(sv)
+      if rest != <<>>, do: throw("malformed state vector: trailing bytes")
+      Update.decode_exact(update)
       {:ok, Update.diff_update(update, sv)}
     end)
   end
@@ -913,7 +1018,7 @@ defmodule Yex.Nif do
 
   def encode_state_vector_from_update_v1(update) do
     guard_decode(fn ->
-      {structs, _, _} = Update.decode(update)
+      {structs, _, _} = Update.decode_exact(update)
       {:ok, Update.encode_sv(Update.state_vector_of_decoded(structs))}
     end)
   end
@@ -1086,7 +1191,11 @@ defmodule Yex.Nif do
   def sync_message_encode_v2({:auth, reason}) when is_binary(reason),
     do: {:ok, UpdateV2.frame([2, 0], [reason])}
 
-  def sync_message_encode_v2(msg), do: {:ok, UpdateV2.frame(encode_msg!(msg))}
+  def sync_message_encode_v2(msg) do
+    {:ok, UpdateV2.frame(encode_msg!(msg))}
+  rescue
+    ErlangError -> {:error, "Unexpected structure"}
+  end
 
   def sync_message_decode_v2(msg) do
     guard_decode(fn ->

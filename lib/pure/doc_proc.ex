@@ -14,8 +14,12 @@ defmodule Yex.Pure.DocProc do
     pid
   end
 
-  def call(pid, msg) do
-    case GenServer.call(pid, msg, :infinity) do
+  @doc "The document process behind a doc reference (a pid, or a subdocument wrapper)."
+  def proc({:yex_subdoc, pid, _tag}), do: pid
+  def proc(pid), do: pid
+
+  def call(ref, msg) do
+    case GenServer.call(proc(ref), msg, :infinity) do
       {:ok, r} -> r
       {:raise, kind, reason, stack} -> :erlang.raise(kind, reason, stack)
     end
@@ -42,7 +46,19 @@ defmodule Yex.Pure.DocProc do
   # A NIF resource lived as long as something referenced it. A process cannot know that,
   # so a document process stays alive after its creator exits (known limitation of the
   # experiment) and only hibernates when idle.
-  def handle_info({:DOWN, _, :process, _, _}, s), do: {:noreply, s, @idle}
+  def handle_info({:DOWN, mon, :process, _, _}, s) do
+    case s.txn do
+      %{owner_mon: ^mon} ->
+        # The owner of the open transaction died: commit it (like the NIF resource being
+        # freed) without delivering events, since there is nobody to deliver them for.
+        subs = s.subs
+        s = Txn.commit(%{s | subs: %{}})
+        {:noreply, %{s | subs: subs}, @idle}
+
+      _ ->
+        {:noreply, s, @idle}
+    end
+  end
   def handle_info(:timeout, s), do: {:noreply, s, :hibernate}
 
   def handle_info(_, s), do: {:noreply, s, @idle}
@@ -85,28 +101,33 @@ defmodule Yex.Pure.DocProc do
 
   defp handle({:raw, fun}, _from, s), do: guarded(s, fn -> fun.(s) end)
 
-  defp handle({:begin, origin}, _from, s) do
+  defp handle({:begin, origin}, {caller, _}, s) do
     guarded(s, fn ->
       if s.txn != nil do
         raise Yex.TransactionAcqError, "Failed to acquire transaction: another transaction is in progress"
       end
 
       ref = make_ref()
-      {{:yex_txn, self(), ref}, Txn.begin(s, origin, ref)}
+      s = Txn.begin(s, origin, ref)
+      s = put_in(s.txn[:owner_mon], Process.monitor(caller))
+      {{:yex_txn, self(), ref}, s}
     end)
   end
 
   defp handle({:commit, ref}, _from, s) do
     guarded(s, fn ->
-      if s.txn != nil and s.txn.ref == ref, do: {:ok, Txn.commit(s)}, else: {:ok, s}
+      if s.txn != nil and s.txn.ref == ref do
+        if mon = s.txn[:owner_mon], do: Process.demonitor(mon, [:flush])
+        {:ok, Txn.commit(s)}
+      else
+        {:ok, s}
+      end
     end)
   end
 
   defp guarded(s, f) do
     {r, s2} = f.()
     {:reply, {:ok, r}, s2, @idle}
-  rescue
-    e -> {:reply, {:raise, :error, e, __STACKTRACE__}, s, @idle}
   catch
     kind, reason -> {:reply, {:raise, kind, reason, __STACKTRACE__}, s, @idle}
   end

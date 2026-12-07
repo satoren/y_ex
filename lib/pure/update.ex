@@ -6,6 +6,13 @@ defmodule Yex.Pure.Update do
 
   # ------------------------------------------------------------------ decoding
 
+  @doc "Like decode/1 but the update must span all of `bin`."
+  def decode_exact(bin) do
+    {structs, ds, rest} = decode(bin)
+    if rest != <<>>, do: throw("malformed update: trailing bytes")
+    {structs, ds, rest}
+  end
+
   @doc "Decodes an update into {structs_by_client, delete_set}. Throws on malformed input."
   def decode(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
@@ -82,8 +89,6 @@ defmodule Yex.Pure.Update do
     {k, r} = Lib0.read_var_uint(r)
     {{c, k}, r}
   end
-
-  def decode_ds(<<>>), do: {%{}, <<>>}
 
   def decode_ds(bin) do
     {n, rest} = Lib0.read_var_uint(bin)

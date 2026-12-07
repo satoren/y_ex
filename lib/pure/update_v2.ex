@@ -134,7 +134,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   @doc "Converts a v1 update to v2."
   def from_v1(v1) when is_binary(v1) do
-    {clients, ds, _rest} = Update.decode(v1)
+    {clients, ds, _rest} = Update.decode_exact(v1)
     encode_decoded(clients, ds)
   end
 
@@ -207,6 +207,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp write_content(e, {:type, kind, tag}, _) do
     case kind do
+      :xml_hook when tag == nil -> push(e, :type_ref, 5)
       k when k in [:xml_element, :xml_hook] -> e |> push(:type_ref, type_ref(k)) |> write_key(tag)
       :weak_link -> e |> push(:type_ref, 7) |> rest(tag)
       k -> push(e, :type_ref, type_ref(k))
@@ -500,7 +501,7 @@ defmodule Yex.Pure.UpdateV2 do
         {{:type, :xml_element, tag}, 1, d}
 
       :xml_hook ->
-        throw(:xml_hook_not_supported)
+        {{:type, :xml_hook, nil}, 1, d}
 
       :weak_link ->
         {raw, rest} = Content.read_weak_source_raw(d.rest)
@@ -526,8 +527,6 @@ defmodule Yex.Pure.UpdateV2 do
   defp read_content(_d, ref), do: throw({:unsupported_content, ref})
 
   @doc "Decodes a v2 delete set (from the rest buffer)."
-  def decode_ds(<<>>), do: {%{}, <<>>}
-
   def decode_ds(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
 
