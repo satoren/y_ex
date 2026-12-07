@@ -7,7 +7,7 @@ defmodule Yex.Pure.Content do
   #   {:deleted}                 ContentDeleted (length in the item)
   #   {:json, [term]}            ContentJSON
   #   {:binary, bin}             ContentBinary
-  #   {:string, utf16}           ContentString
+  #   {:string, utf8}            ContentString (valid UTF-8; clock length = UTF-16 units)
   #   {:embed, term}             ContentEmbed
   #   {:format, key, term}       ContentFormat
   #   {:type, kind, tag}         ContentType (branch lives in state.branches)
@@ -34,23 +34,22 @@ defmodule Yex.Pure.Content do
   def countable?({:gc}), do: false
   def countable?(_), do: true
 
-  def len({:string, s}), do: div(byte_size(s), 2)
+  def len({:string, s}), do: len16(s)
   def len({:any, l}), do: length(l)
   def len({:json, l}), do: length(l)
   def len(_), do: 1
 
   # Splits at `offset` (offset in clock units). Deleted/gc length lives in the item.
   def split({:string, s}, offset) do
-    at = offset * 2
-    <<a::binary-size(at), b::binary>> = s
-    <<_::binary-size(at - 2), last::16>> = a
+    case byte_at16(s, offset) do
+      {:ok, b} ->
+        <<a::binary-size(b), rest::binary>> = s
+        {{:string, a}, {:string, rest}}
 
-    if last >= 0xD800 and last <= 0xDBFF do
-      <<a0::binary-size(at - 2), _::16>> = a
-      <<_::16, b0::binary>> = b
-      {{:string, a0 <> <<0xFFFD::16>>}, {:string, <<0xFFFD::16>> <> b0}}
-    else
-      {{:string, a}, {:string, b}}
+      {:mid, b} ->
+        # the offset falls inside a surrogate pair: both halves become U+FFFD (as yrs does)
+        <<a::binary-size(b), _::binary-size(4), rest::binary>> = s
+        {{:string, a <> "\uFFFD"}, {:string, "\uFFFD" <> rest}}
     end
   end
 
@@ -85,101 +84,94 @@ defmodule Yex.Pure.Content do
   def values({:json, l}), do: l
   def values({:binary, b}), do: [{:buffer, b}]
   def values({:embed, e}), do: [e]
-  def values({:string, s}), do: for(<<c::16 <- s>>, do: c) |> utf16_chars()
+  def values({:string, s}), do: s |> String.codepoints() |> Enum.flat_map(&if(byte_size(&1) == 4, do: [&1, ""], else: [&1]))
   def values(_), do: []
 
-  defp utf16_chars(units), do: Enum.map(units, fn u -> :unicode.characters_to_binary(<<u::16>>, {:utf16, :big}) end)
 
-  # ---- utf16 helpers ----
-  # Binary comprehensions are much faster than :unicode for the short strings of
-  # an update; :unicode stays as the fallback for invalid input.
-  def to_utf16(s) when byte_size(s) > 64, do: to_utf16_slow(s)
+  # ---- string helpers ----
+  # Strings are kept as UTF-8. Yjs counts clocks and (by default) indexes in UTF-16
+  # code units, so these walk the UTF-8 bytes by their lead byte: 1-3 byte
+  # sequences are one unit, 4 byte sequences (astral characters) are two.
 
-  def to_utf16(s) when is_binary(s) do
-    case u8to16(s, <<>>) do
-      :error -> to_utf16_slow(s)
-      u -> u
+  @doc "Internal form of a string from outside: valid UTF-8."
+  def internal(s) when is_binary(s), do: if(String.valid?(s), do: s, else: String.replace_invalid(s))
+
+  @doc "UTF-16 length of a UTF-8 string."
+  def len16(s), do: len16(s, 0)
+
+  defp len16(<<c, rest::binary>>, n) when c < 0x80, do: len16(rest, n + 1)
+  defp len16(<<c, _, rest::binary>>, n) when c < 0xE0, do: len16(rest, n + 1)
+  defp len16(<<c, _, _, rest::binary>>, n) when c < 0xF0, do: len16(rest, n + 1)
+  defp len16(<<_, _, _, _, rest::binary>>, n), do: len16(rest, n + 2)
+  defp len16(_, n), do: n
+
+  @doc "Byte offset of UTF-16 offset `n`: {:ok, byte} or {:mid, byte of the astral char it splits}."
+  def byte_at16(s, n), do: byte_at16(s, n, 0)
+
+  defp byte_at16(_s, 0, b), do: {:ok, b}
+  defp byte_at16(<<c, rest::binary>>, n, b) when c < 0x80, do: byte_at16(rest, n - 1, b + 1)
+  defp byte_at16(<<c, _, rest::binary>>, n, b) when c < 0xE0, do: byte_at16(rest, n - 1, b + 2)
+  defp byte_at16(<<c, _, _, rest::binary>>, n, b) when c < 0xF0, do: byte_at16(rest, n - 1, b + 3)
+  defp byte_at16(<<_, _, _, _, _::binary>>, 1, b), do: {:mid, b}
+  defp byte_at16(<<_, _, _, _, rest::binary>>, n, b), do: byte_at16(rest, n - 2, b + 4)
+  defp byte_at16(<<>>, _n, b), do: {:ok, b}
+
+  @doc "Takes `n` UTF-16 units off the front: {taken, rest}."
+  def take16(s, n) do
+    case byte_at16(s, n) do
+      {:ok, b} when b <= byte_size(s) -> {binary_part(s, 0, b), binary_part(s, b, byte_size(s) - b)}
+      _ -> throw(:unexpected_end_of_buffer)
     end
   end
 
-  defp u8to16(<<cp::utf8, rest::binary>>, acc), do: u8to16(rest, <<acc::binary, cp::utf16>>)
-  defp u8to16(<<>>, acc), do: acc
-  defp u8to16(_, _), do: :error
+  @doc "Substring by UTF-16 units (from, count)."
+  def slice16(s, from, n) do
+    {_, rest} = split16(s, from)
+    {taken, _} = split16(rest, n)
+    taken
+  end
 
-  defp u16to8(<<cp::utf16, rest::binary>>, acc), do: u16to8(rest, <<acc::binary, cp::utf8>>)
-  defp u16to8(<<>>, acc), do: acc
-  defp u16to8(_, _), do: :error
+  defp split16(s, n) do
+    {{:string, a}, {:string, b}} = split({:string, s}, n)
+    {a, b}
+  end
 
-  defp to_utf16_slow(s) do
-    case :unicode.characters_to_binary(s, :utf8, {:utf16, :big}) do
-      b when is_binary(b) -> b
-      _ -> :unicode.characters_to_binary(String.replace_invalid(s), :utf8, {:utf16, :big})
+  @doc "UTF-8 bytes of the first `n` UTF-16 units (a split pair counts as U+FFFD)."
+  def bytes_for_units(s, n) do
+    case byte_at16(s, n) do
+      {:ok, b} -> min(b, byte_size(s))
+      {:mid, b} -> b + 3
     end
   end
 
-  def to_utf8(u) when byte_size(u) > 128, do: to_utf8_slow(u)
+  @doc "UTF-16 units in the first `nbytes` bytes (a partly covered character counts whole)."
+  def units_for_bytes(s, nbytes), do: ufb(s, nbytes, 0)
 
-  def to_utf8(u) when is_binary(u) do
-    case u16to8(u, <<>>) do
-      :error -> to_utf8_slow(u)
-      b -> b
-    end
-  end
+  defp ufb(<<c, rest::binary>>, nb, u) when c < 0x80 and nb >= 1, do: ufb(rest, nb - 1, u + 1)
+  defp ufb(<<c, _, rest::binary>>, nb, u) when c < 0xE0 and nb >= 2, do: ufb(rest, nb - 2, u + 1)
+  defp ufb(<<c, _, _, rest::binary>>, nb, u) when c < 0xF0 and nb >= 3, do: ufb(rest, nb - 3, u + 1)
+  defp ufb(<<c, _, _, _, rest::binary>>, nb, u) when c >= 0xF0 and nb >= 4, do: ufb(rest, nb - 4, u + 2)
+  # an offset inside a character rounds up to the end of that character
+  defp ufb(<<c, _::binary>>, nb, u) when nb > 0 and c >= 0xF0, do: u + 2
+  defp ufb(<<_, _::binary>>, nb, u) when nb > 0, do: u + 1
+  defp ufb(_, _, u), do: u
 
-  defp to_utf8_slow(u) do
-    case :unicode.characters_to_binary(u, {:utf16, :big}, :utf8) do
-      b when is_binary(b) -> b
-      _ -> repair_utf16(u)
-    end
-  end
-
-  # replaces lone surrogates with U+FFFD
-  defp repair_utf16(u) do
-    fix(u, []) |> IO.iodata_to_binary() |> :unicode.characters_to_binary({:utf16, :big}, :utf8)
-  end
-
-  defp fix(<<>>, acc), do: Enum.reverse(acc)
-
-  defp fix(<<h::16, l::16, rest::binary>>, acc) when h in 0xD800..0xDBFF and l in 0xDC00..0xDFFF,
-    do: fix(rest, [<<h::16, l::16>> | acc])
-
-  defp fix(<<c::16, rest::binary>>, acc) when c in 0xD800..0xDFFF, do: fix(rest, [<<0xFFFD::16>> | acc])
-  defp fix(<<c::16, rest::binary>>, acc), do: fix(rest, [<<c::16>> | acc])
-
-  # utf16 units of the first `n` bytes of the utf8 version / conversions for offset kinds
-  # byte length of the UTF-8 form, counted without converting (lone surrogates
-  # become U+FFFD, 3 bytes, as in to_utf8/1)
-  def utf8_len_of_utf16(u), do: u8len(u, 0)
-
-  def ulen({:string, u}), do: u8len(u, 0)
+  @doc "UTF-8 byte length of string content (nil for other content)."
+  def ulen({:string, s}), do: byte_size(s)
   def ulen(_), do: nil
 
-  defp u8len(<<h::16, l::16, rest::binary>>, n) when h in 0xD800..0xDBFF and l in 0xDC00..0xDFFF,
-    do: u8len(rest, n + 4)
+  # kept for callers that still speak in conversions: strings are already UTF-8
+  def to_utf8(s), do: s
+  def utf8_len_of_utf16(s), do: byte_size(s)
+  def utf16_offset_for_bytes(s, byte_off), do: units_for_bytes(s, byte_off)
 
-  defp u8len(<<c::16, rest::binary>>, n) when c < 0x80, do: u8len(rest, n + 1)
-  defp u8len(<<c::16, rest::binary>>, n) when c < 0x800, do: u8len(rest, n + 2)
-  defp u8len(<<_::16, rest::binary>>, n), do: u8len(rest, n + 3)
-  defp u8len(_, n), do: n
-
-  # Given utf16 binary and a utf8 byte offset, return utf16 unit offset
-  def utf16_offset_for_bytes(u, byte_off) do
-    s = to_utf8(u)
-    prefix = binary_part(s, 0, min(byte_off, byte_size(s)))
-    prefix = trim_to_valid(prefix)
-    div(byte_size(to_utf16(prefix)), 2)
-  end
-
-  defp trim_to_valid(b) do
-    if String.valid?(b), do: b, else: trim_to_valid(binary_part(b, 0, byte_size(b) - 1))
-  end
 
   # ---- encoding (v1) ----
   def encode({:gc}), do: []
   def encode({:deleted}), do: raise("deleted content is encoded with its length")
   def encode({:json, l}), do: [Lib0.var_uint(length(l)), Enum.map(l, &Lib0.var_string(json_encode(&1)))]
   def encode({:binary, b}), do: Lib0.var_buf(b)
-  def encode({:string, s}), do: Lib0.var_string(to_utf8(s))
+  def encode({:string, s}), do: Lib0.var_string(s)
   def encode({:embed, e}), do: Lib0.var_string(json_encode(e))
   def encode({:format, k, v}), do: [Lib0.var_string(k), Lib0.var_string(json_encode(v))]
   def encode({:type, kind, tag}), do: encode_type_ref(kind, tag)
@@ -222,8 +214,8 @@ defmodule Yex.Pure.Content do
 
   def decode(4, bin, _) do
     {s, rest} = Lib0.read_var_string(bin)
-    u = to_utf16(s)
-    {{:string, u}, div(byte_size(u), 2), rest}
+    s = internal(s)
+    {{:string, s}, len16(s), rest}
   end
 
   def decode(5, bin, _) do

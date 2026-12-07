@@ -177,8 +177,7 @@ defmodule Yex.Pure.Sticky do
   defp units_to_index(%{offset_kind: :utf16}, _u, n), do: n
 
   defp units_to_index(_s, u, n) do
-    n = min(n, div(byte_size(u), 2))
-    byte_size(Content.to_utf8(binary_part(u, 0, n * 2)))
+    Content.bytes_for_units(u, n)
   end
 
   defp left_len(_s, nil, acc), do: acc

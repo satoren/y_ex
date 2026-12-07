@@ -97,7 +97,7 @@ defmodule Yex.Pure.UpdateV2 do
   # strings: utf8 binaries
   defp enc_strings(strings) do
     joined = IO.iodata_to_binary(strings)
-    lens = Enum.map(strings, fn s -> div(byte_size(Content.to_utf16(s)), 2) end)
+    lens = Enum.map(strings, &Content.len16/1)
     IO.iodata_to_binary([Lib0.var_string(joined), enc_uint_opt_rle(lens)])
   end
 
@@ -299,17 +299,14 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp dec_strings(bin) do
     {str, rest} = Lib0.read_var_string(bin)
-    %{t: :str, u: Content.to_utf16(str), pos: 0, lens: dec_uint(rest)}
+    %{t: :str, u: Content.internal(str), lens: dec_uint(rest)}
   end
 
-  # returns the utf16 slice
+  # takes the next string (its length is in UTF-16 units) off the column
   defp str_read(%{t: :str} = d) do
     {n, lens} = col_read(d.lens)
-
-    if (d.pos + n) * 2 > byte_size(d.u), do: throw(:unexpected_end_of_buffer)
-
-    slice = binary_part(d.u, d.pos * 2, n * 2)
-    {slice, %{d | pos: d.pos + n, lens: lens}}
+    {slice, rest} = Content.take16(d.u, n)
+    {slice, %{d | u: rest, lens: lens}}
   end
 
   # ================================================================== decoder
@@ -478,7 +475,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp read_content(d, 4) do
     {u, d} = rd_str16(d)
-    {{:string, u}, div(byte_size(u), 2), d}
+    {{:string, u}, Content.len16(u), d}
   end
 
   defp read_content(d, 5) do

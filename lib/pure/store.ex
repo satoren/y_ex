@@ -169,6 +169,9 @@ defmodule Yex.Pure.Store do
   # ---------------------------------------------------------------- split
 
   @doc "Splits item at `diff`; returns {s, left_id, right_id}."
+  # a byte offset inside the last character can round up to the item's end: nothing to split
+  def split_item(s, %{len: len} = left, diff) when diff >= len, do: {s, left.id, left.right}
+
   def split_item(s, %{id: {c, k}} = left, diff) do
     {lc, rc} = Content.split(left.content, diff)
     lu = Content.ulen(lc)

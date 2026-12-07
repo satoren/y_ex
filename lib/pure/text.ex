@@ -17,7 +17,7 @@ defmodule Yex.Pure.Text do
     end
   end
 
-  def str_len(%{offset_kind: :utf16}, u), do: div(byte_size(u), 2)
+  def str_len(%{offset_kind: :utf16}, u), do: Content.len16(u)
   def str_len(_s, u), do: Content.utf8_len_of_utf16(u)
 
   # clock offset inside a string item for an index offset
@@ -123,7 +123,7 @@ defmodule Yex.Pure.Text do
   # ------------------------------------------------------------------ operations
 
   def insert(s, bid, index, str, attrs \\ nil) do
-    u = Content.to_utf16(str)
+    u = Content.internal(str)
 
     if u == "" do
       s
@@ -417,7 +417,7 @@ defmodule Yex.Pure.Text do
 
             input =
               case d.insert do
-                v when is_binary(v) -> {:string, Content.to_utf16(v)}
+                v when is_binary(v) -> {:string, Content.internal(v)}
                 v -> embed_input(v)
               end
 

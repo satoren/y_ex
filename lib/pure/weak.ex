@@ -157,7 +157,7 @@ defmodule Yex.Pure.Weak do
     |> Enum.flat_map(fn
       {it, from, n} ->
         case it.content do
-          {:string, u} -> [binary_part(u, from * 2, n * 2)]
+          {:string, u} -> [Content.slice16(u, from, n)]
           _ -> []
         end
     end)
