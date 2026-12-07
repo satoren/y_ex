@@ -575,6 +575,100 @@ defmodule Yex.Pure.Text do
     [{{:str, str}, attrs} | ops]
   end
 
+  # ------------------------------------------------------------------ snapshots
+
+  @doc "Port of yrs Text::diff_range (hi/lo are {sv, ds} snapshots; hi is required)."
+  def diff_range(s, doc, bid, hi, lo) do
+    s = %{s | txn: nil} |> Yex.Pure.Snapshot.split_by(hi) |> Yex.Pure.Snapshot.split_by(lo)
+    b = Store.branch(s, bid)
+    acc = %{attrs: %{}, buf: [], ychange: nil, ops: []}
+    acc = diff_loop(s, doc, b && b.start, hi, lo, acc)
+    acc = diff_pack(acc)
+    Enum.reverse(acc.ops)
+  end
+
+  defp seen(nil, it), do: not it.deleted
+  defp seen(snap, it), do: Yex.Pure.Snapshot.visible?(snap, it.id)
+
+  defp diff_loop(_s, _doc, nil, _hi, _lo, acc), do: acc
+
+  defp diff_loop(s, doc, id, hi, lo, acc) do
+    it = Store.item(s, id)
+
+    acc =
+      if seen(hi, it) or (lo != nil and seen(lo, it)) do
+        case it.content do
+          {:string, u} ->
+            acc =
+              cond do
+                hi == nil ->
+                  acc
+
+                not seen(hi, it) ->
+                  %{diff_pack(acc) | ychange: {"removed", it.id}}
+
+                lo != nil and not seen(lo, it) ->
+                  %{diff_pack(acc) | ychange: {"added", it.id}}
+
+                lo != nil and acc.ychange != nil ->
+                  diff_pack(acc)
+
+                true ->
+                  acc
+              end
+
+            %{acc | buf: [u | acc.buf]}
+
+          {:embed, v} ->
+            acc = diff_pack(acc)
+            %{acc | ops: [with_attrs(%{insert: Types.out_any(v)}, acc.attrs) | acc.ops]}
+
+          {:type, _, _} ->
+            acc = diff_pack(acc)
+            %{acc | ops: [with_attrs(%{insert: Types.out_value(s, doc, it)}, acc.attrs) | acc.ops]}
+
+          {:format, k, v} ->
+            if seen(hi, it) do
+              acc = diff_pack(acc)
+              %{acc | attrs: update_attrs(acc.attrs, k, v)}
+            else
+              acc
+            end
+
+          _ ->
+            acc
+        end
+      else
+        acc
+      end
+
+    diff_loop(s, doc, it.right, hi, lo, acc)
+  end
+
+  defp diff_pack(%{buf: []} = acc), do: acc
+
+  defp diff_pack(acc) do
+    str = acc.buf |> Enum.reverse() |> IO.iodata_to_binary() |> Content.to_utf8()
+    op = %{insert: str}
+
+    op =
+      case acc.ychange do
+        nil ->
+          with_attrs(op, acc.attrs)
+
+        {kind, {c, k}} ->
+          attrs =
+            acc.attrs
+            |> Map.delete("ychange")
+            |> Map.new(fn {k2, v} -> {k2, Types.out_any(v)} end)
+            |> Map.put("ychange", %{"type" => kind, "id" => %{"client" => c, "clock" => k}})
+
+          Map.put(op, :attributes, attrs)
+      end
+
+    %{acc | buf: [], ychange: nil, ops: [op | acc.ops]}
+  end
+
   # ------------------------------------------------------------------ remote formatting cleanup
 
   def cleanup_formatting(s), do: s

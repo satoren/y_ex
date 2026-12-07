@@ -231,6 +231,8 @@ defmodule Yex.Pure.Content do
   def decode(ref, _bin, _), do: throw({:unsupported_content, ref})
 
   # yrs weak link source: flags byte, start id, optional end id. Kept as raw bytes.
+  def read_weak_source_raw(bin), do: read_weak_source(bin)
+
   defp read_weak_source(bin) do
     <<flags, rest::binary>> = bin
     {_c, r1} = Lib0.read_var_uint(rest)

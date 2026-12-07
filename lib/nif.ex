@@ -1002,6 +1002,201 @@ defmodule Yex.Nif do
 
   def normalize_number(n), do: n
 
+  # ------------------------------------------------------------------ update v2
+
+  alias Yex.Pure.UpdateV2
+
+  defp v2_to_v1!(update), do: UpdateV2.to_v1(update)
+
+  defp with_v1(update, fun) do
+    case guard_decode(fn -> {:ok, v2_to_v1!(update)} end) do
+      {:ok, v1} -> fun.(v1)
+      err -> err
+    end
+  end
+
+  defp to_v2_result({:ok, v1}), do: {:ok, UpdateV2.from_v1(v1)}
+  defp to_v2_result(other), do: other
+
+  def encode_state_vector_v2(doc, txn) do
+    r(doc, txn, fn s -> {{:ok, UpdateV2.encode_sv_framed(s.sv)}, s} end)
+  end
+
+  defp decode_sv_v2_arg(nil), do: {:ok, %{}}
+
+  defp decode_sv_v2_arg(bin) do
+    guard_decode(fn -> {:ok, UpdateV2.decode_sv_framed(bin)} end)
+  end
+
+  def encode_state_as_update_v2(doc, txn, sv, limit) do
+    with {:ok, remote} <- decode_sv_v2_arg(sv) do
+      r(doc, txn, fn s ->
+        if exceeds?(s, limit),
+          do: {:dirty, s},
+          else: {{:ok, UpdateV2.from_v1(Update.encode_state_as_update(s, remote))}, s}
+      end)
+    end
+  end
+
+  def encode_state_as_update_v2_dirty(doc, txn, sv), do: encode_state_as_update_v2(doc, txn, sv, nil)
+
+  def apply_update_v2(doc, txn, update) do
+    case guard_decode(fn -> {:ok, UpdateV2.decode(update)} end) do
+      {:ok, {structs, ds, _rest}} ->
+        w(doc, txn, fn s ->
+          s = if s.txn, do: %{s | txn: %{s.txn | local: false}}, else: s
+          {:ok, Update.apply(s, structs, ds)}
+        end)
+
+      err ->
+        err
+    end
+  end
+
+  def apply_update_v2_dirty(doc, txn, update), do: apply_update_v2(doc, txn, update)
+
+  def merge_updates_v2(updates) do
+    guard_decode(fn ->
+      v1s = Enum.map(updates, &v2_to_v1!/1)
+      {:ok, UpdateV2.from_v1(Update.merge_updates(v1s))}
+    end)
+  end
+
+  def merge_updates_v2_dirty(updates), do: merge_updates_v2(updates)
+
+  def diff_update_v2(update, sv), do: with_v1(update, &to_v2_result(diff_update_v1(&1, sv)))
+  def diff_update_v2_dirty(update, sv), do: diff_update_v2(update, sv)
+
+  def encode_state_vector_from_update_v2(update),
+    do: with_v1(update, &encode_state_vector_from_update_v1/1)
+
+  def encode_state_vector_from_update_v2_dirty(update), do: encode_state_vector_from_update_v2(update)
+
+  def convert_update_format_v1_to_v2(update),
+    do: guard_decode(fn -> {:ok, UpdateV2.from_v1(update)} end)
+
+  def convert_update_format_v1_to_v2_dirty(update), do: convert_update_format_v1_to_v2(update)
+
+  def convert_update_format_v2_to_v1(update), do: guard_decode(fn -> {:ok, v2_to_v1!(update)} end)
+  def convert_update_format_v2_to_v1_dirty(update), do: convert_update_format_v2_to_v1(update)
+
+  def parse_update_meta_v2(update), do: with_v1(update, &parse_update_meta_v1/1)
+  def parse_update_meta_v2_dirty(update), do: parse_update_meta_v2(update)
+
+  def sync_message_encode_v2({:auth, reason}) when is_binary(reason),
+    do: {:ok, UpdateV2.frame([2, 0], [reason])}
+
+  def sync_message_encode_v2(msg), do: {:ok, UpdateV2.frame(encode_msg!(msg))}
+
+  def sync_message_decode_v2(msg) do
+    guard_decode(fn ->
+      {rest, d} = UpdateV2.unframe(msg)
+
+      case rest do
+        <<2, rest2::binary>> ->
+          {perm, _} = Lib0.read_var_uint(rest2)
+
+          if perm == 0 do
+            {reason, _} = UpdateV2.next_string(d)
+            {:ok, {:auth, reason}}
+          else
+            {:ok, {:auth, nil}}
+          end
+
+        _ ->
+          sync_message_decode_v1(rest)
+      end
+    end)
+  end
+
+  def update_debug_v1(update) do
+    guard_decode(fn ->
+      {structs, ds, _} = Update.decode(update)
+      {:ok, debug_string(structs, ds)}
+    end)
+  end
+
+  def update_debug_v2(update) do
+    guard_decode(fn ->
+      {structs, ds, _} = UpdateV2.decode(update)
+      {:ok, debug_string(structs, ds)}
+    end)
+  end
+
+  defp debug_string(structs, ds) do
+    blocks =
+      structs
+      |> Enum.sort_by(fn {c, _} -> -c end)
+      |> Enum.map(fn {c, l} ->
+        items =
+          Enum.map(l, fn
+            %{kind: :gc, id: {c, k}, len: len} -> "    gc(#{c}##{k}..#{k + len})"
+            %{kind: :skip, id: {c, k}, len: len} -> "    skip(#{c}##{k}..#{k + len})"
+            %{id: {c, k}, len: len} = st -> "    item(#{c}##{k}, len: #{len}, content: #{inspect(st.content)})"
+          end)
+
+        "  client #{c}:\n" <> Enum.join(items, "\n")
+      end)
+
+    "Update {\n blocks: [\n" <> Enum.join(blocks, "\n") <> "\n ],\n delete_set: #{inspect(ds)}\n}"
+  end
+
+  # ------------------------------------------------------------------ snapshots
+
+  alias Yex.Pure.Snapshot, as: Snap
+
+  def transaction_snapshot(doc, txn) do
+    bytes = r(doc, txn, fn s -> {Snap.encode(Snap.take(s)), s} end)
+    {:ok, %Yex.Snapshot{doc: doc, reference: bytes}}
+  end
+
+  def snapshot_decode_v1(bytes), do: snapshot_decode(bytes, false)
+  def snapshot_decode_v2(bytes), do: snapshot_decode(bytes, true)
+
+  defp snapshot_decode(bytes, v2) do
+    guard_decode(fn ->
+      snap = Snap.decode(bytes, v2)
+      {:ok, %Yex.Snapshot{doc: nil, reference: Snap.encode(snap)}}
+    end)
+  end
+
+  def snapshot_encode_v1(ref), do: {:ok, Snap.encode(Snap.from_ref(ref))}
+  def snapshot_encode_v2(ref), do: {:ok, Snap.encode(Snap.from_ref(ref), true)}
+
+  def transaction_encode_state_from_snapshot_v1(doc, txn, ref) do
+    snap = Snap.from_ref(ref)
+
+    r(doc, txn, fn s ->
+      if s.skip_gc,
+        do: {{:ok, Snap.encode_state_v1(s, snap)}, s},
+        else: {encoding_error("Cannot execute this operation when document garbage collection is set"), s}
+    end)
+  end
+
+  def transaction_encode_state_from_snapshot_v2(doc, txn, ref) do
+    case transaction_encode_state_from_snapshot_v1(doc, txn, ref) do
+      {:ok, v1} -> {:ok, Yex.Pure.UpdateV2.from_v1(v1)}
+      other -> other
+    end
+  end
+
+  def text_to_delta_with_snapshots(t, txn, hi, lo), do: delta_with_snapshots(t, txn, hi, lo)
+  def xml_text_to_delta_with_snapshots(t, txn, hi, lo), do: delta_with_snapshots(t, txn, hi, lo)
+
+  defp delta_with_snapshots(%{doc: doc} = t, txn, hi, lo) do
+    hi = hi && Snap.from_ref(hi)
+    lo = lo && Snap.from_ref(lo)
+
+    tr(t, txn, fn s ->
+      unless s.skip_gc do
+        raise ArgumentError,
+              "garbage collection must be disabled (skip_gc: true) to read a document through a snapshot"
+      end
+
+      Yex.Pure.Text.diff_range(s, doc, bid(t), hi || Snap.take(s), lo)
+    end)
+  end
+
   # ------------------------------------------------------------------ undo manager
 
   alias Yex.Pure.Undo
