@@ -12,6 +12,12 @@ the commit history.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Yex.Text.as_prelim/1` and `Yex.XmlText.as_prelim/1` copy an embedded shared
+  type as a prelim, so the result can be inserted; before, inserting it raised
+  `:invalid_variant`.
+
 ## [0.14.0] - 2026-12-03
 
 ### Breaking

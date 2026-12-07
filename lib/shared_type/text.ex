@@ -161,8 +161,19 @@ defmodule Yex.Text do
     * `text` - The text object to convert
   """
   @spec as_prelim(t) :: Yex.TextPrelim.t()
-  def as_prelim(%__MODULE__{} = text) do
-    Yex.Text.to_delta(text) |> Yex.TextPrelim.from()
+  def as_prelim(%__MODULE__{doc: doc} = text) do
+    Doc.run_in_worker_process doc do
+      text |> to_delta() |> embeds_as_prelim() |> Yex.TextPrelim.from()
+    end
+  end
+
+  @doc false
+  # `to_delta/1` returns an embedded shared type as a live handle, which cannot be
+  # inserted. Every other insert (a string, a plain embed) is returned as it is.
+  def embeds_as_prelim(delta) do
+    Enum.map(delta, fn %{insert: insert} = op ->
+      %{op | insert: Yex.Output.as_prelim(insert)}
+    end)
   end
 
   defimpl Yex.Output do
