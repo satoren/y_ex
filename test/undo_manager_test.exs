@@ -1171,8 +1171,7 @@ defmodule Yex.UndoManagerTest do
     test "undo and redo on empty stacks inside a transaction still report the open transaction" do
       assert {{:raised, Yex.TransactionAcqError}, {:raised, Yex.TransactionAcqError},
               {:raised, Yex.TransactionAcqError}, {:raised, Yex.TransactionAcqError},
-              {:ok, false},
-              {:ok, false}} =
+              {:ok, false}, {:ok, false}} =
                in_task(fn ->
                  doc = Doc.new()
                  text = Doc.get_text(doc, "text")
