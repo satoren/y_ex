@@ -255,8 +255,11 @@ defmodule Yex.Pure.Weak do
 
     from =
       case start_id do
-        {^c, sk} when sk >= k and sk < k + it.len -> sk - k + if(start_assoc == :after, do: 1, else: 0)
-        _ -> 0
+        {^c, sk} when sk >= k and sk < k + it.len ->
+          sk - k + if(start_assoc == :after, do: 1, else: 0)
+
+        _ ->
+          0
       end
 
     {to, done} =

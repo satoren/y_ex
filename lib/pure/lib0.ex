@@ -7,13 +7,17 @@ defmodule Yex.Pure.Lib0 do
 
   def var_uint(n) when n >= 0 and n < 128, do: <<n>>
   def var_uint(n) when n < 0x4000, do: <<1::1, n &&& 0x7F::7, n >>> 7>>
-  def var_uint(n) when n < 0x200000, do: <<1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, n >>> 14>>
+
+  def var_uint(n) when n < 0x200000,
+    do: <<1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, n >>> 14>>
 
   def var_uint(n) when n < 0x10000000,
     do: <<1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7, n >>> 21>>
 
   def var_uint(n) when n < 0x800000000,
-    do: <<1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7, 1::1, n >>> 21 &&& 0x7F::7, n >>> 28>>
+    do:
+      <<1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7, 1::1,
+        n >>> 21 &&& 0x7F::7, n >>> 28>>
 
   def var_uint(n) when n >= 128, do: <<1::1, n &&& 0x7F::7, var_uint(n >>> 7)::binary>>
 
@@ -60,7 +64,11 @@ defmodule Yex.Pure.Lib0 do
   def any(l) when is_list(l), do: [<<117>>, var_uint(length(l)), Enum.map(l, &any/1)]
 
   def any(m) when is_map(m) do
-    [<<118>>, var_uint(map_size(m)), Enum.map(m, fn {k, v} -> [var_string(to_string(k)), any(v)] end)]
+    [
+      <<118>>,
+      var_uint(map_size(m)),
+      Enum.map(m, fn {k, v} -> [var_string(to_string(k)), any(v)] end)
+    ]
   end
 
   defp float_exact?(n) when abs(n) < 9_007_199_254_740_992, do: true
@@ -82,9 +90,15 @@ defmodule Yex.Pure.Lib0 do
 
   def read_var_uint(<<0::1, v::7, rest::binary>>), do: {v, rest}
   def read_var_uint(<<1::1, a::7, 0::1, b::7, rest::binary>>), do: {a ||| b <<< 7, rest}
-  def read_var_uint(<<1::1, a::7, 1::1, b::7, 0::1, c::7, rest::binary>>), do: {a ||| b <<< 7 ||| c <<< 14, rest}
+
+  def read_var_uint(<<1::1, a::7, 1::1, b::7, 0::1, c::7, rest::binary>>),
+    do: {a ||| b <<< 7 ||| c <<< 14, rest}
+
   def read_var_uint(bin), do: read_var_uint(bin, 0, 0)
-  defp read_var_uint(<<1::1, v::7, rest::binary>>, acc, shift), do: read_var_uint(rest, acc ||| v <<< shift, shift + 7)
+
+  defp read_var_uint(<<1::1, v::7, rest::binary>>, acc, shift),
+    do: read_var_uint(rest, acc ||| v <<< shift, shift + 7)
+
   defp read_var_uint(<<0::1, v::7, rest::binary>>, acc, shift), do: {acc ||| v <<< shift, rest}
   defp read_var_uint(<<>>, _, _), do: throw(:invalid_var_int)
 

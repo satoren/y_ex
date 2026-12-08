@@ -17,7 +17,8 @@ defmodule Yex.Pure.Awareness do
   end
 
   @impl true
-  def init({client_id, doc}), do: {:ok, %{client_id: client_id, doc: doc, states: %{}, subs: %{}, next: 1}}
+  def init({client_id, doc}),
+    do: {:ok, %{client_id: client_id, doc: doc, states: %{}, subs: %{}, next: 1}}
 
   @impl true
   def handle_call({:run, fun}, {pid, _}, st) do
@@ -47,6 +48,7 @@ defmodule Yex.Pure.Awareness do
       end
 
     st = %{st | states: states}
+
     {added, updated, changed} =
       case prev do
         nil -> {[id], [], []}
@@ -67,7 +69,9 @@ defmodule Yex.Pure.Awareness do
 
     if removed? or has_subs?(st, :awareness_change) do
       deliver_all(st, :awareness_change, %{added: [], updated: [], removed: [id]}, nil)
-      if removed? or has_subs?(st, :awareness_update), do: deliver_all(st, :awareness_update, %{added: [], updated: [], removed: [id]}, nil)
+
+      if removed? or has_subs?(st, :awareness_update),
+        do: deliver_all(st, :awareness_update, %{added: [], updated: [], removed: [id]}, nil)
     end
 
     st
@@ -77,11 +81,21 @@ defmodule Yex.Pure.Awareness do
 
   defp notify(st, added, changed, updated, removed, origin, _mode) do
     if added != [] or changed != [] or removed != [] do
-      deliver_all(st, :awareness_change, %{added: added, updated: changed, removed: removed}, origin)
+      deliver_all(
+        st,
+        :awareness_change,
+        %{added: added, updated: changed, removed: removed},
+        origin
+      )
     end
 
     if added != [] or updated != [] or removed != [] do
-      deliver_all(st, :awareness_update, %{added: added, updated: updated, removed: removed}, origin)
+      deliver_all(
+        st,
+        :awareness_update,
+        %{added: added, updated: updated, removed: removed},
+        origin
+      )
     end
 
     st
@@ -107,7 +121,9 @@ defmodule Yex.Pure.Awareness do
 
     IO.iodata_to_binary([
       Lib0.var_uint(length(entries)),
-      Enum.map(entries, fn {id, clock, json} -> [Lib0.var_uint(id), Lib0.var_uint(clock), Lib0.var_string(json)] end)
+      Enum.map(entries, fn {id, clock, json} ->
+        [Lib0.var_uint(id), Lib0.var_uint(clock), Lib0.var_string(json)]
+      end)
     ])
   end
 
@@ -163,10 +179,20 @@ defmodule Yex.Pure.Awareness do
 
     if added != [] or updated != [] or removed != [] do
       if added != [] or changed != [] or removed != [] do
-        deliver_all(st, :awareness_change, %{added: added, updated: changed, removed: removed}, origin)
+        deliver_all(
+          st,
+          :awareness_change,
+          %{added: added, updated: changed, removed: removed},
+          origin
+        )
       end
 
-      deliver_all(st, :awareness_update, %{added: added, updated: updated, removed: removed}, origin)
+      deliver_all(
+        st,
+        :awareness_update,
+        %{added: added, updated: updated, removed: removed},
+        origin
+      )
     end
 
     st

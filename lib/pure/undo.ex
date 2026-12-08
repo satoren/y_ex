@@ -22,12 +22,13 @@ defmodule Yex.Pure.Undo do
   again from any process adopts it back.
   """
   def orphan(s, refs) do
-    ums = Enum.reduce(refs, managers(s), fn ref, acc ->
-      case acc do
-        %{^ref => um} -> Map.put(acc, ref, Map.put(um, :orphan, true))
-        _ -> acc
-      end
-    end)
+    ums =
+      Enum.reduce(refs, managers(s), fn ref, acc ->
+        case acc do
+          %{^ref => um} -> Map.put(acc, ref, Map.put(um, :orphan, true))
+          _ -> acc
+        end
+      end)
 
     %{s | extra: Map.put(s.extra, :undo, ums)}
   end
@@ -61,7 +62,8 @@ defmodule Yex.Pure.Undo do
     put(s, struct.reference, um)
   end
 
-  def expand_scope(s, ref, bid), do: put(s, ref, %{get(s, ref) | scope: MapSet.put(get(s, ref).scope, bid)})
+  def expand_scope(s, ref, bid),
+    do: put(s, ref, %{get(s, ref) | scope: MapSet.put(get(s, ref).scope, bid)})
 
   def include_origin(s, ref, origin),
     do: put(s, ref, %{get(s, ref) | tracked: MapSet.put(get(s, ref).tracked, origin)})
@@ -240,7 +242,11 @@ defmodule Yex.Pure.Undo do
             {s, %{um | last_change: 0}}
 
           not um.redoing ->
-            s = Enum.reduce(um.redo, s, fn item, s -> keep_in_scope(s, um, item.deletions, false) end)
+            s =
+              Enum.reduce(um.redo, s, fn item, s ->
+                keep_in_scope(s, um, item.deletions, false)
+              end)
+
             {s, %{um | redo: []}}
 
           true ->
@@ -266,7 +272,11 @@ defmodule Yex.Pure.Undo do
           [top | rest] = stack
 
           [
-            %{top | deletions: merge_ids(top.deletions, ds), insertions: merge_ids(top.insertions, insertions)}
+            %{
+              top
+              | deletions: merge_ids(top.deletions, ds),
+                insertions: merge_ids(top.insertions, insertions)
+            }
             | rest
           ]
         else
@@ -287,21 +297,34 @@ defmodule Yex.Pure.Undo do
   end
 
   defp item_event(type, kind, item, origin) do
-    %Yex.UndoManager.StackItemEvent{type: type, kind: kind, item: item.id, origin: origin, meta: item.meta}
+    %Yex.UndoManager.StackItemEvent{
+      type: type,
+      kind: kind,
+      item: item.id,
+      origin: origin,
+      meta: item.meta
+    }
   end
 
   defp notify(s, ref, event) do
     s.subs
     |> Enum.filter(fn {_, sub} -> sub.kind == :undo_manager and sub.um == ref end)
     |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.each(fn {_, sub} -> send(sub.pid, {:undo_manager_event, sub.ref, event, sub.metadata}) end)
+    |> Enum.each(fn {_, sub} ->
+      send(sub.pid, {:undo_manager_event, sub.ref, event, sub.metadata})
+    end)
   end
 
   # ------------------------------------------------------------------ clear
 
   def clear(s, ref) do
     um = get(s, ref)
-    s = Enum.reduce(um.undo ++ um.redo, s, fn item, s -> keep_in_scope(s, um, item.deletions, false) end)
+
+    s =
+      Enum.reduce(um.undo ++ um.redo, s, fn item, s ->
+        keep_in_scope(s, um, item.deletions, false)
+      end)
+
     undo_cleared = um.undo != []
     redo_cleared = um.redo != []
     s = put(s, ref, %{um | undo: [], redo: []})
@@ -325,7 +348,11 @@ defmodule Yex.Pure.Undo do
 
   def put_meta(s, ref, id, value) do
     um = get(s, ref)
-    upd = fn stack -> Enum.map(stack, fn i -> if i.id == id, do: %{i | meta: value}, else: i end) end
+
+    upd = fn stack ->
+      Enum.map(stack, fn i -> if i.id == id, do: %{i | meta: value}, else: i end)
+    end
+
     put(s, ref, %{um | undo: upd.(um.undo), redo: upd.(um.redo)})
   end
 
@@ -658,12 +685,21 @@ defmodule Yex.Pure.Undo do
     origin = if left, do: Store.last_id(Store.item(s, left)), else: nil
 
     new =
-      Store.new_item(next_id, left, origin, right, right, parent_bid, it.parent_sub, it.content, it.len)
+      Store.new_item(
+        next_id,
+        left,
+        origin,
+        right,
+        right,
+        parent_bid,
+        it.parent_sub,
+        it.content,
+        it.len
+      )
 
     new = %{new | keep: true}
     s = Store.put_item(s, %{Store.item(s, it.id) | redone: next_id})
     {s, nid} = Store.integrate(s, new)
     {s, nid}
   end
-
 end

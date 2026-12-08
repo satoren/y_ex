@@ -104,13 +104,26 @@ defmodule Yex.Pure.UpdateV2 do
   # ================================================================== encoder
 
   defp new_enc do
-    %{key_clock: [], client: [], left: [], right: [], info: [], str: [], parent: [], type_ref: [], len: [], rest: [], keys: 0}
+    %{
+      key_clock: [],
+      client: [],
+      left: [],
+      right: [],
+      info: [],
+      str: [],
+      parent: [],
+      type_ref: [],
+      len: [],
+      rest: [],
+      keys: 0
+    }
   end
 
   # one clause per column: a literal-key map update is much cheaper than Map.update!/3
   for col <- [:key_clock, :client, :left, :right, :info, :str, :parent, :type_ref, :len] do
     defp push(%{unquote(col) => l} = e, unquote(col), v), do: %{e | unquote(col) => [v | l]}
   end
+
   defp rest(e, io), do: %{e | rest: [io | e.rest]}
 
   defp finish(e) do
@@ -165,7 +178,8 @@ defmodule Yex.Pure.UpdateV2 do
   defp stored(%{content: {:gc}, id: id, len: len}), do: %{kind: :gc, id: id, len: len}
   defp stored(it), do: it
 
-  defp item_struct(%{content: {:gc}, id: {c, k}, len: len}, off), do: %{kind: :gc, id: {c, k + off}, len: len - off}
+  defp item_struct(%{content: {:gc}, id: {c, k}, len: len}, off),
+    do: %{kind: :gc, id: {c, k + off}, len: len - off}
 
   defp item_struct(it, 0) do
     %{
@@ -187,7 +201,13 @@ defmodule Yex.Pure.UpdateV2 do
         other -> elem(Content.split(other, off), 1)
       end
 
-    %{item_struct(it, 0) | id: {c, k + off}, len: it.len - off, origin: {c, k + off - 1}, content: content}
+    %{
+      item_struct(it, 0)
+      | id: {c, k + off},
+        len: it.len - off,
+        origin: {c, k + off - 1},
+        content: content
+    }
   end
 
   def encode_decoded(clients, ds, sorted \\ false) do
@@ -216,7 +236,9 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   defp write_struct(e, %{kind: :gc, len: len}), do: e |> push(:info, 0) |> push(:len, len)
-  defp write_struct(e, %{kind: :skip, len: len}), do: e |> push(:info, 10) |> rest(Lib0.var_uint(len))
+
+  defp write_struct(e, %{kind: :skip, len: len}),
+    do: e |> push(:info, 10) |> rest(Lib0.var_uint(len))
 
   defp write_struct(e, st) do
     content = st.content
@@ -272,7 +294,17 @@ defmodule Yex.Pure.UpdateV2 do
   defp write_content(e, {:doc, guid, opts}, _), do: e |> push(:str, guid) |> rest(Lib0.any(opts))
   defp write_content(_e, {:move, _}, _), do: throw(:move_not_supported_in_v2)
 
-  @type_refs %{array: 0, map: 1, text: 2, xml_element: 3, xml_fragment: 4, xml_hook: 5, xml_text: 6, weak_link: 7, undefined: 15}
+  @type_refs %{
+    array: 0,
+    map: 1,
+    text: 2,
+    xml_element: 3,
+    xml_fragment: 4,
+    xml_hook: 5,
+    xml_text: 6,
+    weak_link: 7,
+    undefined: 15
+  }
   @type_refs_rev Map.new(@type_refs, fn {k, v} -> {v, k} end)
   defp type_ref(k), do: Map.get(@type_refs, k, 15)
 
@@ -300,7 +332,8 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   @doc "v2 delete set bytes"
-  def encode_ds(ds), do: new_enc() |> write_ds(ds) |> Map.fetch!(:rest) |> Enum.reverse() |> IO.iodata_to_binary()
+  def encode_ds(ds),
+    do: new_enc() |> write_ds(ds) |> Map.fetch!(:rest) |> Enum.reverse() |> IO.iodata_to_binary()
 
   # ================================================================== column decoders
 
@@ -311,7 +344,11 @@ defmodule Yex.Pure.UpdateV2 do
   defp col_read(%{t: :rle, count: 0, bin: bin} = d) do
     case bin do
       <<v, rest::binary>> ->
-        {count, rest} = if rest == <<>>, do: {-1, rest}, else: (fn {c, r} -> {c + 1, r} end).(Lib0.read_var_uint(rest))
+        {count, rest} =
+          if rest == <<>>,
+            do: {-1, rest},
+            else: (fn {c, r} -> {c + 1, r} end).(Lib0.read_var_uint(rest))
+
         {v, %{d | s: v, count: count - 1, bin: rest}}
 
       <<>> ->
@@ -463,11 +500,17 @@ defmodule Yex.Pure.UpdateV2 do
     case info &&& 0x1F do
       0 ->
         {len, d} = rd(d, :len)
-        read_structs(d, n - 1, client, clock + len, [%{kind: :gc, id: {client, clock}, len: len} | acc])
+
+        read_structs(d, n - 1, client, clock + len, [
+          %{kind: :gc, id: {client, clock}, len: len} | acc
+        ])
 
       10 ->
         {len, d} = rd_rest(d, &Lib0.read_var_uint/1)
-        read_structs(d, n - 1, client, clock + len, [%{kind: :skip, id: {client, clock}, len: len} | acc])
+
+        read_structs(d, n - 1, client, clock + len, [
+          %{kind: :skip, id: {client, clock}, len: len} | acc
+        ])
 
       ref ->
         {origin, d} = if (info &&& 0x80) != 0, do: rd_left(d), else: {nil, d}

@@ -90,7 +90,8 @@ defmodule Yex.Pure.Snapshot do
 
   def from_ref(_), do: raise(ArgumentError, "argument error")
 
-  def visible?({sv, ds}, {c, k} = id), do: Map.get(sv, c, 0) > k and not Store.ds_contains?(ds, id)
+  def visible?({sv, ds}, {c, k} = id),
+    do: Map.get(sv, c, 0) > k and not Store.ds_contains?(ds, id)
 
   @doc "Splits the blocks of a (scratch) store at the snapshot's clocks and delete ranges."
   def split_by(s, nil), do: s
@@ -129,10 +130,12 @@ defmodule Yex.Pure.Snapshot do
     structs =
       Enum.map(clients, fn {c, k} ->
         ids = Store.client_structs(s, c) |> Enum.take_while(fn {_, ck} -> ck < k end)
-        first = case ids do
-          [{_, fk} | _] -> fk
-          [] -> 0
-        end
+
+        first =
+          case ids do
+            [{_, fk} | _] -> fk
+            [] -> 0
+          end
 
         [
           Lib0.var_uint(length(ids)),

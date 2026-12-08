@@ -21,7 +21,14 @@ defmodule Yex.Pure.EventBuffer do
 
   @impl true
   def init(_) do
-    :ets.new(@table, [:named_table, :public, :set, write_concurrency: true, read_concurrency: true])
+    :ets.new(@table, [
+      :named_table,
+      :public,
+      :set,
+      write_concurrency: true,
+      read_concurrency: true
+    ])
+
     :ets.new(:yex_pure_doc_parents, [:named_table, :public, :set, read_concurrency: true])
     {:ok, %{}}
   end
@@ -113,8 +120,11 @@ defmodule Yex.Pure.EventBuffer do
     me = self()
 
     case lookup(ref) do
-      {^me, _, _} -> :ok
-      _ -> raise ArgumentError, "a Yex.EventBuffer can only be used by the process that created it"
+      {^me, _, _} ->
+        :ok
+
+      _ ->
+        raise ArgumentError, "a Yex.EventBuffer can only be used by the process that created it"
     end
   end
 end

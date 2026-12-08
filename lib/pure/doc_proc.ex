@@ -61,6 +61,7 @@ defmodule Yex.Pure.DocProc do
         {:noreply, s, @idle}
     end
   end
+
   def handle_info(:timeout, s), do: {:noreply, s, :hibernate}
 
   def handle_info(_, s), do: {:noreply, s, @idle}
@@ -106,7 +107,12 @@ defmodule Yex.Pure.DocProc do
     case owners do
       %{^pid => {_mon, subs, ums}} ->
         s = Yex.Pure.Undo.orphan(s, ums)
-        %{s | subs: Map.drop(s.subs, subs), extra: Map.put(s.extra, :owners, Map.delete(owners, pid))}
+
+        %{
+          s
+          | subs: Map.drop(s.subs, subs),
+            extra: Map.put(s.extra, :owners, Map.delete(owners, pid))
+        }
 
       _ ->
         s
@@ -120,7 +126,8 @@ defmodule Yex.Pure.DocProc do
           fun.(s)
 
         s.txn != nil ->
-          raise Yex.TransactionAcqError, "Failed to acquire transaction: another transaction is in progress"
+          raise Yex.TransactionAcqError,
+                "Failed to acquire transaction: another transaction is in progress"
 
         true ->
           s = Txn.begin(s, nil, make_ref())
@@ -134,7 +141,8 @@ defmodule Yex.Pure.DocProc do
     guarded(s, fn ->
       cond do
         s.txn != nil and s.txn.ref != ref ->
-          raise Yex.TransactionAcqError, "Failed to acquire transaction: another transaction is in progress"
+          raise Yex.TransactionAcqError,
+                "Failed to acquire transaction: another transaction is in progress"
 
         true ->
           {r, _} = fun.(s)
@@ -148,7 +156,8 @@ defmodule Yex.Pure.DocProc do
   defp handle({:begin, origin}, {caller, _}, s) do
     guarded(s, fn ->
       if s.txn != nil do
-        raise Yex.TransactionAcqError, "Failed to acquire transaction: another transaction is in progress"
+        raise Yex.TransactionAcqError,
+              "Failed to acquire transaction: another transaction is in progress"
       end
 
       ref = make_ref()

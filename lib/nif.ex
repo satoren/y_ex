@@ -107,9 +107,12 @@ defmodule Yex.Nif do
   def decode_message(:invalid_var_int), do: "failed to decode variable length integer"
 
   def decode_message({:end_of_buffer, n}),
-    do: "while trying to read more data (expected: #{n} bytes), an unexpected end of buffer was reached"
+    do:
+      "while trying to read more data (expected: #{n} bytes), an unexpected end of buffer was reached"
 
-  def decode_message(r) when r in [:unexpected_end, :unexpected_end_of_buffer], do: decode_message({:end_of_buffer, 1})
+  def decode_message(r) when r in [:unexpected_end, :unexpected_end_of_buffer],
+    do: decode_message({:end_of_buffer, 1})
+
   def decode_message(:unexpected_value), do: "while reading, an unexpected value was found"
   def decode_message(msg) when is_binary(msg), do: msg
   def decode_message(other), do: inspect(other)
@@ -196,8 +199,12 @@ defmodule Yex.Nif do
 
   def doc_skip_gc(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.skip_gc, s} end)
   def doc_auto_load(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.auto_load, s} end)
-  def doc_should_load(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.should_load, s} end)
-  def doc_offset_kind(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.offset_kind, s} end)
+
+  def doc_should_load(%Yex.Doc{reference: pid}),
+    do: DocProc.raw(pid, fn s -> {s.should_load, s} end)
+
+  def doc_offset_kind(%Yex.Doc{reference: pid}),
+    do: DocProc.raw(pid, fn s -> {s.offset_kind, s} end)
 
   def doc_force_gc(doc, txn) do
     w(doc, txn, fn s ->
@@ -226,6 +233,7 @@ defmodule Yex.Nif do
 
   defp subscribe(doc, txn, kind, pid, metadata, buffer, extra \\ %{}) do
     Yex.Pure.EventBuffer.validate!(buffer, pid)
+
     {:ok, sub_id} =
       w(doc, txn, fn s ->
         id = s.next_sub
@@ -355,7 +363,11 @@ defmodule Yex.Nif do
 
   def shared_type_observe_deep(%{doc: doc} = t, txn, pid, ref, metadata) do
     {:ok, sub} =
-      subscribe_read(doc, txn, t, :observe_deep, pid, metadata, %{target: bid(t), ref: ref, doc: doc})
+      subscribe_read(doc, txn, t, :observe_deep, pid, metadata, %{
+        target: bid(t),
+        ref: ref,
+        doc: doc
+      })
 
     sub
   end
@@ -376,7 +388,8 @@ defmodule Yex.Nif do
     end)
   end
 
-  def text_insert_embed(t, txn, index, embed), do: text_insert_embed_with_attributes(t, txn, index, embed, %{})
+  def text_insert_embed(t, txn, index, embed),
+    do: text_insert_embed_with_attributes(t, txn, index, embed, %{})
 
   def text_insert_embed_with_attributes(t, txn, index, embed, attr) do
     tw(t, txn, fn s ->
@@ -478,6 +491,7 @@ defmodule Yex.Nif do
 
   def array_to_json(a, txn, limit),
     do: tr(a, txn, fn s -> if exceeds?(s, limit), do: :dirty, else: Types.to_json(s, bid(a)) end)
+
   def array_to_json_dirty(a, txn), do: array_to_json(a, txn, nil)
 
   # ------------------------------------------------------------------ map
@@ -521,18 +535,23 @@ defmodule Yex.Nif do
 
   def map_to_map(m, txn) do
     tr(m, txn, fn s ->
-      Types.map_entries(s, bid(m)) |> Map.new(fn {k, it} -> {k, Types.item_value(s, m.doc, it)} end)
+      Types.map_entries(s, bid(m))
+      |> Map.new(fn {k, it} -> {k, Types.item_value(s, m.doc, it)} end)
     end)
   end
 
-  def map_keys(m, txn), do: tr(m, txn, fn s -> Types.map_entries(s, bid(m)) |> Enum.map(&elem(&1, 0)) end)
+  def map_keys(m, txn),
+    do: tr(m, txn, fn s -> Types.map_entries(s, bid(m)) |> Enum.map(&elem(&1, 0)) end)
 
   def map_values(m, txn) do
-    tr(m, txn, fn s -> Types.map_entries(s, bid(m)) |> Enum.map(fn {_, it} -> Types.item_value(s, m.doc, it) end) end)
+    tr(m, txn, fn s ->
+      Types.map_entries(s, bid(m)) |> Enum.map(fn {_, it} -> Types.item_value(s, m.doc, it) end)
+    end)
   end
 
   def map_to_json(m, txn, limit),
     do: tr(m, txn, fn s -> if exceeds?(s, limit), do: :dirty, else: Types.to_json(s, bid(m)) end)
+
   def map_to_json_dirty(m, txn), do: map_to_json(m, txn, nil)
 
   # ------------------------------------------------------------------ shared types
@@ -566,10 +585,13 @@ defmodule Yex.Nif do
       bid =
         case branch_id do
           {:root, name} when is_binary(name) ->
-            if String.valid?(name), do: {:root, name}, else: raise(ArgumentError, "invalid root name")
+            if String.valid?(name),
+              do: {:root, name},
+              else: raise(ArgumentError, "invalid root name")
 
           {:nested, c, k}
-          when is_integer(c) and c >= 0 and c <= 9_007_199_254_740_991 and is_integer(k) and k >= 0 and
+          when is_integer(c) and c >= 0 and c <= 9_007_199_254_740_991 and is_integer(k) and
+                 k >= 0 and
                  k < 4_294_967_296 ->
             {:item, {c, k}}
 
@@ -625,7 +647,8 @@ defmodule Yex.Nif do
       end)
     end
 
-    def unquote(:"xml_#{kind}_length")(x, txn), do: tr(x, txn, fn s -> Types.list_length(s, bid(x)) end)
+    def unquote(:"xml_#{kind}_length")(x, txn),
+      do: tr(x, txn, fn s -> Types.list_length(s, bid(x)) end)
 
     def unquote(:"xml_#{kind}_get")(x, txn, index) do
       tr(x, txn, fn s ->
@@ -647,8 +670,11 @@ defmodule Yex.Nif do
       end)
     end
 
-    def unquote(:"xml_#{kind}_to_string")(x, txn), do: tr(x, txn, fn s -> Xml.to_string(s, bid(x)) end)
-    def unquote(:"xml_#{kind}_parent")(x, txn), do: tr(x, txn, fn s -> Xml.parent(s, x.doc, bid(x)) end)
+    def unquote(:"xml_#{kind}_to_string")(x, txn),
+      do: tr(x, txn, fn s -> Xml.to_string(s, bid(x)) end)
+
+    def unquote(:"xml_#{kind}_parent")(x, txn),
+      do: tr(x, txn, fn s -> Xml.parent(s, x.doc, bid(x)) end)
 
     def unquote(:"xml_#{kind}_children")(x, txn, limit) do
       tr(x, txn, fn s ->
@@ -669,11 +695,12 @@ defmodule Yex.Nif do
       tr(x, txn, fn s ->
         with %{doc: %Yex.Doc{reference: ref}, reference: nref} when is_binary(nref) <- node,
              true <- ref == x.doc.reference,
-             {:item, nid} <- (try do
-                                Yex.Pure.Ref.decode(nref)
-                              rescue
-                                _ -> nil
-                              end) do
+             {:item, nid} <-
+               (try do
+                  Yex.Pure.Ref.decode(nref)
+                rescue
+                  _ -> nil
+                end) do
           Xml.child_items(s, bid(x)) |> Enum.find_index(&(&1.id == nid))
         else
           _ -> nil
@@ -718,21 +745,31 @@ defmodule Yex.Nif do
 
     def unquote(:"xml_#{kind}_get_attributes")(x, txn) do
       tr(x, txn, fn s ->
-        Types.map_entries(s, bid(x)) |> Map.new(fn {k, it} -> {k, Types.item_value(s, x.doc, it)} end)
+        Types.map_entries(s, bid(x))
+        |> Map.new(fn {k, it} -> {k, Types.item_value(s, x.doc, it)} end)
       end)
     end
 
-    def unquote(:"xml_#{kind}_next_sibling")(x, txn), do: tr(x, txn, fn s -> Xml.sibling(s, x.doc, bid(x), :right) end)
-    def unquote(:"xml_#{kind}_prev_sibling")(x, txn), do: tr(x, txn, fn s -> Xml.sibling(s, x.doc, bid(x), :left) end)
+    def unquote(:"xml_#{kind}_next_sibling")(x, txn),
+      do: tr(x, txn, fn s -> Xml.sibling(s, x.doc, bid(x), :right) end)
+
+    def unquote(:"xml_#{kind}_prev_sibling")(x, txn),
+      do: tr(x, txn, fn s -> Xml.sibling(s, x.doc, bid(x), :left) end)
   end
 
   def xml_element_get_tag(x, txn), do: tr(x, txn, fn s -> Store.branch(s, bid(x)).tag end)
   def xml_text_parent(x, txn), do: tr(x, txn, fn s -> Xml.parent(s, x.doc, bid(x)) end)
   def xml_text_to_string(x, txn), do: tr(x, txn, fn s -> Xml.to_string(s, bid(x)) end)
   def xml_text_insert(x, txn, i, c), do: text_insert(x, txn, i, c)
-  def xml_text_insert_with_attributes(x, txn, i, c, a), do: text_insert_with_attributes(x, txn, i, c, a)
+
+  def xml_text_insert_with_attributes(x, txn, i, c, a),
+    do: text_insert_with_attributes(x, txn, i, c, a)
+
   def xml_text_insert_embed(x, txn, i, e), do: text_insert_embed(x, txn, i, e)
-  def xml_text_insert_embed_with_attributes(x, txn, i, e, a), do: text_insert_embed_with_attributes(x, txn, i, e, a)
+
+  def xml_text_insert_embed_with_attributes(x, txn, i, e, a),
+    do: text_insert_embed_with_attributes(x, txn, i, e, a)
+
   def xml_text_delete(x, txn, i, l), do: text_delete(x, txn, i, l)
   def xml_text_format(x, txn, i, l, a), do: text_format(x, txn, i, l, a)
   def xml_text_apply_delta(x, txn, d), do: text_apply_delta(x, txn, d)
@@ -780,10 +817,14 @@ defmodule Yex.Nif do
     aw(a, fn st -> {:ok, Aw.set_local(st, json)} end)
   end
 
-  def awareness_clean_local_state(a), do: aw(a, fn st -> {:ok, Aw.remove_state(st, st.client_id)} end)
+  def awareness_clean_local_state(a),
+    do: aw(a, fn st -> {:ok, Aw.remove_state(st, st.client_id)} end)
 
-  def awareness_monitor_update(a, pid, metadata, buffer), do: aw_subscribe(a, :awareness_update, pid, metadata, buffer)
-  def awareness_monitor_change(a, pid, metadata, buffer), do: aw_subscribe(a, :awareness_change, pid, metadata, buffer)
+  def awareness_monitor_update(a, pid, metadata, buffer),
+    do: aw_subscribe(a, :awareness_update, pid, metadata, buffer)
+
+  def awareness_monitor_change(a, pid, metadata, buffer),
+    do: aw_subscribe(a, :awareness_change, pid, metadata, buffer)
 
   defp aw_subscribe(a, kind, pid, metadata, buffer) do
     EB.validate!(buffer, pid)
@@ -880,12 +921,23 @@ defmodule Yex.Nif do
     ErlangError -> {:error, "Unexpected structure"}
   end
 
-  defp encode_msg!({:sync, {:sync_step1, b}}) when is_binary(b), do: IO.iodata_to_binary([0, 0, Lib0.var_buf(b)])
-  defp encode_msg!({:sync, {:sync_step2, b}}) when is_binary(b), do: IO.iodata_to_binary([0, 1, Lib0.var_buf(b)])
-  defp encode_msg!({:sync, {:sync_update, b}}) when is_binary(b), do: IO.iodata_to_binary([0, 2, Lib0.var_buf(b)])
-  defp encode_msg!({:awareness, b}) when is_binary(b), do: IO.iodata_to_binary([1, Lib0.var_buf(b)])
+  defp encode_msg!({:sync, {:sync_step1, b}}) when is_binary(b),
+    do: IO.iodata_to_binary([0, 0, Lib0.var_buf(b)])
+
+  defp encode_msg!({:sync, {:sync_step2, b}}) when is_binary(b),
+    do: IO.iodata_to_binary([0, 1, Lib0.var_buf(b)])
+
+  defp encode_msg!({:sync, {:sync_update, b}}) when is_binary(b),
+    do: IO.iodata_to_binary([0, 2, Lib0.var_buf(b)])
+
+  defp encode_msg!({:awareness, b}) when is_binary(b),
+    do: IO.iodata_to_binary([1, Lib0.var_buf(b)])
+
   defp encode_msg!({:auth, nil}), do: <<2, 1>>
-  defp encode_msg!({:auth, reason}) when is_binary(reason), do: IO.iodata_to_binary([2, 0, Lib0.var_string(reason)])
+
+  defp encode_msg!({:auth, reason}) when is_binary(reason),
+    do: IO.iodata_to_binary([2, 0, Lib0.var_string(reason)])
+
   defp encode_msg!(:query_awareness), do: <<3>>
 
   defp encode_msg!({:custom, tag, b}) when is_integer(tag) and is_binary(b),
@@ -944,7 +996,8 @@ defmodule Yex.Nif do
     end
   end
 
-  def apply_sync_update_payload_v1_dirty(doc, txn, payload), do: apply_sync_update_payload_v1(doc, txn, payload)
+  def apply_sync_update_payload_v1_dirty(doc, txn, payload),
+    do: apply_sync_update_payload_v1(doc, txn, payload)
 
   # ------------------------------------------------------------------ encoding / updates
 
@@ -962,7 +1015,8 @@ defmodule Yex.Nif do
     end
   end
 
-  def encode_state_as_update_v1_dirty(doc, txn, sv), do: encode_state_as_update_v1(doc, txn, sv, nil)
+  def encode_state_as_update_v1_dirty(doc, txn, sv),
+    do: encode_state_as_update_v1(doc, txn, sv, nil)
 
   defp decode_sv_arg(nil), do: {:ok, %{}}
 
@@ -1025,7 +1079,8 @@ defmodule Yex.Nif do
     end)
   end
 
-  def encode_state_vector_from_update_v1_dirty(update), do: encode_state_vector_from_update_v1(update)
+  def encode_state_vector_from_update_v1_dirty(update),
+    do: encode_state_vector_from_update_v1(update)
 
   def parse_update_meta_v1(update) do
     guard_decode(fn ->
@@ -1104,8 +1159,9 @@ defmodule Yex.Nif do
     end)
   end
 
-  def normalize_number(n) when is_integer(n) and n >= -9_007_199_254_740_991 and n <= 9_007_199_254_740_991,
-    do: n * 1.0
+  def normalize_number(n)
+      when is_integer(n) and n >= -9_007_199_254_740_991 and n <= 9_007_199_254_740_991,
+      do: n * 1.0
 
   def normalize_number(n), do: n
 
@@ -1145,7 +1201,8 @@ defmodule Yex.Nif do
     end
   end
 
-  def encode_state_as_update_v2_dirty(doc, txn, sv), do: encode_state_as_update_v2(doc, txn, sv, nil)
+  def encode_state_as_update_v2_dirty(doc, txn, sv),
+    do: encode_state_as_update_v2(doc, txn, sv, nil)
 
   def apply_update_v2(doc, txn, update) do
     case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(UpdateV2.decode(update))} end) do
@@ -1177,7 +1234,8 @@ defmodule Yex.Nif do
   def encode_state_vector_from_update_v2(update),
     do: with_v1(update, &encode_state_vector_from_update_v1/1)
 
-  def encode_state_vector_from_update_v2_dirty(update), do: encode_state_vector_from_update_v2(update)
+  def encode_state_vector_from_update_v2_dirty(update),
+    do: encode_state_vector_from_update_v2(update)
 
   def convert_update_format_v1_to_v2(update),
     do: guard_decode(fn -> {:ok, UpdateV2.from_v1(update)} end)
@@ -1241,9 +1299,14 @@ defmodule Yex.Nif do
       |> Enum.map(fn {c, l} ->
         items =
           Enum.map(l, fn
-            %{kind: :gc, id: {c, k}, len: len} -> "    gc(#{c}##{k}..#{k + len})"
-            %{kind: :skip, id: {c, k}, len: len} -> "    skip(#{c}##{k}..#{k + len})"
-            %{id: {c, k}, len: len} = st -> "    item(#{c}##{k}, len: #{len}, content: #{inspect(st.content)})"
+            %{kind: :gc, id: {c, k}, len: len} ->
+              "    gc(#{c}##{k}..#{k + len})"
+
+            %{kind: :skip, id: {c, k}, len: len} ->
+              "    skip(#{c}##{k}..#{k + len})"
+
+            %{id: {c, k}, len: len} = st ->
+              "    item(#{c}##{k}, len: #{len}, content: #{inspect(st.content)})"
           end)
 
         "  client #{c}:\n" <> Enum.join(items, "\n")
@@ -1266,7 +1329,8 @@ defmodule Yex.Nif do
 
   def sticky_index_new(%{doc: doc} = t, txn, index, assoc)
       when assoc in [:before, :after] and is_integer(index) do
-    if not match?(%Yex.Text{}, t) and not match?(%Yex.Array{}, t) and not match?(%Yex.XmlText{}, t) and
+    if not match?(%Yex.Text{}, t) and not match?(%Yex.Array{}, t) and
+         not match?(%Yex.XmlText{}, t) and
          not match?(%Yex.XmlFragment{}, t) and not match?(%Yex.XmlElement{}, t),
        do: raise(ArgumentError, "argument error")
 
@@ -1315,8 +1379,11 @@ defmodule Yex.Nif do
 
   def sticky_index_from_json(json, doc) do
     case Sticky.from_json(json) do
-      {:ok, {_, assoc} = st} -> {:ok, %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: assoc}}
-      :error -> {:error, :invalid_json}
+      {:ok, {_, assoc} = st} ->
+        {:ok, %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: assoc}}
+
+      :error ->
+        {:error, :invalid_json}
     end
   end
 
@@ -1351,7 +1418,10 @@ defmodule Yex.Nif do
     r(doc, txn, fn s ->
       if s.skip_gc,
         do: {{:ok, Snap.encode_state_v1(s, snap)}, s},
-        else: {encoding_error("Cannot execute this operation when document garbage collection is set"), s}
+        else:
+          {encoding_error(
+             "Cannot execute this operation when document garbage collection is set"
+           ), s}
     end)
   end
 
@@ -1385,13 +1455,19 @@ defmodule Yex.Nif do
 
   defp no_txn!(s) do
     if s.txn != nil,
-      do: raise(Yex.TransactionAcqError, "Failed to acquire transaction: another transaction is in progress")
+      do:
+        raise(
+          Yex.TransactionAcqError,
+          "Failed to acquire transaction: another transaction is in progress"
+        )
 
     s
   end
 
   defp same_doc!(%Yex.Doc{reference: a}, %{doc: %Yex.Doc{reference: b}}) do
-    if DocProc.proc(a) != DocProc.proc(b), do: raise(ArgumentError, "scope belongs to a different document")
+    if DocProc.proc(a) != DocProc.proc(b),
+      do: raise(ArgumentError, "scope belongs to a different document")
+
     :ok
   end
 
@@ -1431,10 +1507,18 @@ defmodule Yex.Nif do
   end
 
   def undo_manager_undo(um),
-    do: um_raw(um, fn s, ref -> {changed, s} = Undo.pop(no_txn!(s), ref, true); {{:ok, changed}, s} end)
+    do:
+      um_raw(um, fn s, ref ->
+        {changed, s} = Undo.pop(no_txn!(s), ref, true)
+        {{:ok, changed}, s}
+      end)
 
   def undo_manager_redo(um),
-    do: um_raw(um, fn s, ref -> {changed, s} = Undo.pop(no_txn!(s), ref, false); {{:ok, changed}, s} end)
+    do:
+      um_raw(um, fn s, ref ->
+        {changed, s} = Undo.pop(no_txn!(s), ref, false)
+        {{:ok, changed}, s}
+      end)
 
   def undo_manager_can_undo(um), do: um_raw(um, fn s, ref -> {Undo.get(s, ref).undo != [], s} end)
   def undo_manager_can_redo(um), do: um_raw(um, fn s, ref -> {Undo.get(s, ref).redo != [], s} end)
@@ -1454,15 +1538,26 @@ defmodule Yex.Nif do
     end)
   end
 
-  def undo_manager_stop_capturing(um), do: um_raw(um, fn s, ref -> {:ok, Undo.stop_capturing(s, ref)} end)
+  def undo_manager_stop_capturing(um),
+    do: um_raw(um, fn s, ref -> {:ok, Undo.stop_capturing(s, ref)} end)
 
   def undo_manager_clear(um), do: um_raw(um, fn s, ref -> {:ok, Undo.clear(no_txn!(s), ref)} end)
 
   def undo_manager_observe(%Yex.UndoManager{doc: doc} = um, pid, ref_term, metadata) do
     um_raw(um, fn s, ref ->
       id = s.next_sub
-      sub = %{kind: :undo_manager, um: ref, pid: pid, ref: ref_term, metadata: metadata, buffer: nil}
-      {%Yex.Subscription{reference: id, doc: doc}, %{s | subs: Map.put(s.subs, id, sub), next_sub: id + 1}}
+
+      sub = %{
+        kind: :undo_manager,
+        um: ref,
+        pid: pid,
+        ref: ref_term,
+        metadata: metadata,
+        buffer: nil
+      }
+
+      {%Yex.Subscription{reference: id, doc: doc},
+       %{s | subs: Map.put(s.subs, id, sub), next_sub: id + 1}}
     end)
   end
 
@@ -1497,9 +1592,14 @@ defmodule Yex.Nif do
     end)
   end
 
-  def text_quote(t, txn, index, length), do: quote_range(t, txn, &Text.length(&1, bid(t)), index, length)
-  def xml_text_quote(t, txn, index, length), do: quote_range(t, txn, &Text.length(&1, bid(t)), index, length)
-  def array_quote(a, txn, index, length), do: quote_range(a, txn, &Types.list_length(&1, bid(a)), index, length)
+  def text_quote(t, txn, index, length),
+    do: quote_range(t, txn, &Text.length(&1, bid(t)), index, length)
+
+  def xml_text_quote(t, txn, index, length),
+    do: quote_range(t, txn, &Text.length(&1, bid(t)), index, length)
+
+  def array_quote(a, txn, index, length),
+    do: quote_range(a, txn, &Types.list_length(&1, bid(a)), index, length)
 
   def map_link(m, txn, key), do: tr(m, txn, fn s -> Yex.Pure.Weak.link(s, bid(m), key) end)
 
@@ -1542,7 +1642,8 @@ defmodule Yex.Pure.NotImplementedError do
   defexception [:function]
 
   @impl true
-  def message(%{function: f}), do: "Yex.Nif.#{f} is not implemented in the pure Elixir backend yet"
+  def message(%{function: f}),
+    do: "Yex.Nif.#{f} is not implemented in the pure Elixir backend yet"
 
   @spec raise!(String.t()) :: term()
   def raise!(f), do: raise(__MODULE__, function: f)

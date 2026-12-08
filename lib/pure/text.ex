@@ -277,7 +277,7 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, pos.right)
 
     {s, remaining} =
-      if not it.deleted and match?({k, _} when k in [:string, :embed], it.content) or
+      if (not it.deleted and match?({k, _} when k in [:string, :embed], it.content)) or
            (not it.deleted and match?({:type, _, _}, it.content)) do
         clen = index_len(s, it)
 
@@ -481,7 +481,8 @@ defmodule Yex.Pure.Text do
     end)
   end
 
-  def to_attrs(attrs) when is_map(attrs), do: Map.new(attrs, fn {k, v} -> {Kernel.to_string(k), Types.to_any!(v)} end)
+  def to_attrs(attrs) when is_map(attrs),
+    do: Map.new(attrs, fn {k, v} -> {Kernel.to_string(k), Types.to_any!(v)} end)
 
   @doc "Delta of the current content."
   def to_delta(s, doc, bid) do
@@ -531,7 +532,9 @@ defmodule Yex.Pure.Text do
   end
 
   defp with_attrs(op, attrs) when map_size(attrs) == 0, do: op
-  defp with_attrs(op, attrs), do: Map.put(op, :attributes, Map.new(attrs, fn {k, v} -> {k, Types.out_any(v)} end))
+
+  defp with_attrs(op, attrs),
+    do: Map.put(op, :attributes, Map.new(attrs, fn {k, v} -> {k, Types.out_any(v)} end))
 
   @doc "Delta with internal values: [{{:str, utf8} | {:any, v} | {:type, id}, attrs}]"
   def to_delta_raw(s, bid) do
@@ -623,7 +626,11 @@ defmodule Yex.Pure.Text do
 
           {:type, _, _} ->
             acc = diff_pack(acc)
-            %{acc | ops: [with_attrs(%{insert: Types.out_value(s, doc, it)}, acc.attrs) | acc.ops]}
+
+            %{
+              acc
+              | ops: [with_attrs(%{insert: Types.out_value(s, doc, it)}, acc.attrs) | acc.ops]
+            }
 
           {:format, k, v} ->
             if seen(hi, it) do

@@ -69,8 +69,16 @@ defmodule Yex.Pure.JsonPath do
     n = if c == ?[, do: n + 1, else: n
 
     cond do
-      c == ?] and n - 1 == 0 and not q -> {acc, rest}
-      true -> take_bracket(rest, if(c == ?], do: n - 1, else: n), if(c == ?', do: not q, else: q), acc <> <<c::utf8>>)
+      c == ?] and n - 1 == 0 and not q ->
+        {acc, rest}
+
+      true ->
+        take_bracket(
+          rest,
+          if(c == ?], do: n - 1, else: n),
+          if(c == ?', do: not q, else: q),
+          acc <> <<c::utf8>>
+        )
     end
   end
 
@@ -86,12 +94,15 @@ defmodule Yex.Pure.JsonPath do
 
       String.contains?(slice, ":") ->
         parts = String.split(slice, ":")
-        {:slice, slice_part(parts, 0, 0), slice_part(parts, 1, :infinity), slice_part(parts, 2, 1)}
+
+        {:slice, slice_part(parts, 0, 0), slice_part(parts, 1, :infinity),
+         slice_part(parts, 2, 1)}
 
       String.contains?(slice, ",") ->
         union(slice)
 
-      String.length(slice) >= 2 and String.starts_with?(slice, "'") and String.ends_with?(slice, "'") ->
+      String.length(slice) >= 2 and String.starts_with?(slice, "'") and
+          String.ends_with?(slice, "'") ->
         {:member, String.slice(slice, 1..-2//1)}
 
       true ->
@@ -124,11 +135,14 @@ defmodule Yex.Pure.JsonPath do
     else
       if Enum.all?(parts, &int?/1),
         do: {:index_union, Enum.map(parts, &String.to_integer/1)},
-        else: {:error, "substring `#{slice}` doesn't contain valid union of keys or indices: invalid digit found in string"}
+        else:
+          {:error,
+           "substring `#{slice}` doesn't contain valid union of keys or indices: invalid digit found in string"}
     end
   end
 
-  defp quoted?(n), do: String.length(n) >= 2 and String.starts_with?(n, "'") and String.ends_with?(n, "'")
+  defp quoted?(n),
+    do: String.length(n) >= 2 and String.starts_with?(n, "'") and String.ends_with?(n, "'")
 
   defp invalid_char(c, path), do: "Invalid character `#{c}` in path: `#{path}`"
 
@@ -218,7 +232,8 @@ defmodule Yex.Pure.JsonPath do
     end
   end
 
-  defp member(s, doc, %mod{} = t, k) when mod in [Yex.Map, Yex.XmlElement, Yex.XmlText, Yex.UndefinedRef] do
+  defp member(s, doc, %mod{} = t, k)
+       when mod in [Yex.Map, Yex.XmlElement, Yex.XmlText, Yex.UndefinedRef] do
     case bid_of(t) do
       nil ->
         :error
@@ -248,7 +263,10 @@ defmodule Yex.Pure.JsonPath do
   # ordered children for index / slice operators
   defp list(_s, _doc, l) when is_list(l), do: l
   defp list(s, doc, %Yex.Array{} = a), do: Types.list_values(s, doc, bid_of(a))
-  defp list(s, doc, %mod{} = x) when mod in [Yex.XmlElement, Yex.XmlFragment], do: Xml.children(s, doc, bid_of(x))
+
+  defp list(s, doc, %mod{} = x) when mod in [Yex.XmlElement, Yex.XmlFragment],
+    do: Xml.children(s, doc, bid_of(x))
+
   defp list(_s, _doc, _), do: nil
 
   # children for wildcard / recursive descent
@@ -266,8 +284,11 @@ defmodule Yex.Pure.JsonPath do
 
       bid ->
         case Store.branch(s, bid) do
-          %{start: nil} -> for {_k, it} <- Types.map_entries(s, bid), do: Types.item_value(s, doc, it)
-          _ -> Types.list_values(s, doc, bid)
+          %{start: nil} ->
+            for {_k, it} <- Types.map_entries(s, bid), do: Types.item_value(s, doc, it)
+
+          _ ->
+            Types.list_values(s, doc, bid)
         end
     end
   end

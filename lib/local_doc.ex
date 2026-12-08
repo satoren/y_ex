@@ -170,7 +170,10 @@ defmodule Yex.LocalDoc do
     write(doc, fn s ->
       {s, bid} = root(s, name, :array)
       len = Types.list_length(s, bid)
-      if index >= len or length <= 0, do: s, else: Types.list_delete(s, bid, index, min(length, len - index))
+
+      if index >= len or length <= 0,
+        do: s,
+        else: Types.list_delete(s, bid, index, min(length, len - index))
     end)
   end
 

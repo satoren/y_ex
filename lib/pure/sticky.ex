@@ -38,8 +38,11 @@ defmodule Yex.Pure.Sticky do
 
               off =
                 case it.content do
-                  {:string, u} when s.offset_kind != :utf16 -> Content.utf16_offset_for_bytes(u, rel)
-                  _ -> rel
+                  {:string, u} when s.offset_kind != :utf16 ->
+                    Content.utf16_offset_for_bytes(u, rel)
+
+                  _ ->
+                    rel
                 end
 
               {{:relative, {c, k + off}}, assoc}
@@ -168,8 +171,11 @@ defmodule Yex.Pure.Sticky do
         bid = {:root, name}
 
         case Store.branch(s, bid) do
-          nil -> :error
-          _ -> {:ok, %{index: if(assoc == :after, do: Text.length(s, bid), else: 0), assoc: assoc}}
+          nil ->
+            :error
+
+          _ ->
+            {:ok, %{index: if(assoc == :after, do: Text.length(s, bid), else: 0), assoc: assoc}}
         end
     end
   end
@@ -198,9 +204,14 @@ defmodule Yex.Pure.Sticky do
         it = Store.item(s, start)
 
         cond do
-          it.content == {:gc} -> nil
-          it.redone != nil -> follow_redone(s, (fn {rc, rk} -> {rc, rk + (k - sk)} end).(it.redone))
-          true -> {it, k - sk}
+          it.content == {:gc} ->
+            nil
+
+          it.redone != nil ->
+            follow_redone(s, (fn {rc, rk} -> {rc, rk + (k - sk)} end).(it.redone))
+
+          true ->
+            {it, k - sk}
         end
     end
   end
@@ -276,7 +287,8 @@ defmodule Yex.Pure.Sticky do
   def from_json(json) do
     case JSON.decode(json) do
       {:ok, m} when is_map(m) ->
-        if Enum.any?(Map.keys(m), &(&1 not in ["item", "type", "tname", "assoc"])), do: throw(:bad)
+        if Enum.any?(Map.keys(m), &(&1 not in ["item", "type", "tname", "assoc"])),
+          do: throw(:bad)
 
         scope =
           cond do

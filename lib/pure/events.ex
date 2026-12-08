@@ -39,7 +39,9 @@ defmodule Yex.Pure.Events do
       by_target =
         Enum.reduce(changed, %{}, fn {bid, keys}, acc ->
           ancestors(s, bid)
-          |> Enum.reduce(acc, fn anc, acc -> Map.update(acc, anc, [{bid, keys}], &[{bid, keys} | &1]) end)
+          |> Enum.reduce(acc, fn anc, acc ->
+            Map.update(acc, anc, [{bid, keys}], &[{bid, keys} | &1])
+          end)
         end)
 
       Enum.each(deep, fn {_, sub} ->
@@ -51,7 +53,9 @@ defmodule Yex.Pure.Events do
             if alive?(s, sub.target) do
               events =
                 entries
-                |> Enum.map(fn {bid, keys} -> build_event(s, t, sub.doc, bid, keys, sub.target) end)
+                |> Enum.map(fn {bid, keys} ->
+                  build_event(s, t, sub.doc, bid, keys, sub.target)
+                end)
                 |> Enum.sort_by(fn ev -> length(ev.path) end)
 
               send(sub.pid, {:observe_deep_event, sub.ref, events, t.origin, sub.metadata})
@@ -247,11 +251,17 @@ defmodule Yex.Pure.Events do
                   else: nil
               else
                 if prev != nil and deletes?(t, prev),
-                  do: %{action: :update, old_value: last_value(s, doc, prev), new_value: last_value(s, doc, it)},
+                  do: %{
+                    action: :update,
+                    old_value: last_value(s, doc, prev),
+                    new_value: last_value(s, doc, it)
+                  },
                   else: %{action: :add, new_value: last_value(s, doc, it)}
               end
             else
-              if deletes?(t, it), do: %{action: :delete, old_value: last_value(s, doc, it)}, else: nil
+              if deletes?(t, it),
+                do: %{action: :delete, old_value: last_value(s, doc, it)},
+                else: nil
             end
 
           if change, do: Map.put(acc, key, change), else: acc
@@ -277,12 +287,26 @@ defmodule Yex.Pure.Events do
   # Yjs YTextEvent.delta
   def text_delta(s, t, doc, bid) do
     b = Store.branch(s, bid)
-    st = %{action: nil, insert: [], insert_embed: nil, retain: 0, delete: 0, attrs: %{}, cur: %{}, old: %{}, delta: []}
+
+    st = %{
+      action: nil,
+      insert: [],
+      insert_embed: nil,
+      retain: 0,
+      delete: 0,
+      attrs: %{},
+      cur: %{},
+      old: %{},
+      delta: []
+    }
+
     st = text_walk(s, t, doc, b.start, st)
     st = add_op(s, st)
 
     st.delta
-    |> Enum.drop_while(fn op -> Map.has_key?(op, :retain) and not Map.has_key?(op, :attributes) end)
+    |> Enum.drop_while(fn op ->
+      Map.has_key?(op, :retain) and not Map.has_key?(op, :attributes)
+    end)
     |> Enum.reverse()
   end
 
@@ -419,7 +443,11 @@ defmodule Yex.Pure.Events do
             end
 
           if st.insert_embed != nil or ins != "" do
-            attrs = st.cur |> Enum.reject(fn {_, v} -> v == nil end) |> Map.new(fn {k, v} -> {k, Types.out_any(v)} end)
+            attrs =
+              st.cur
+              |> Enum.reject(fn {_, v} -> v == nil end)
+              |> Map.new(fn {k, v} -> {k, Types.out_any(v)} end)
+
             if attrs == %{}, do: %{insert: ins}, else: %{insert: ins, attributes: attrs}
           end
 
@@ -427,7 +455,10 @@ defmodule Yex.Pure.Events do
           if st.retain > 0 do
             if st.attrs == %{},
               do: %{retain: st.retain},
-              else: %{retain: st.retain, attributes: Map.new(st.attrs, fn {k, v} -> {k, Types.out_any(v)} end)}
+              else: %{
+                retain: st.retain,
+                attributes: Map.new(st.attrs, fn {k, v} -> {k, Types.out_any(v)} end)
+              }
           end
       end
 

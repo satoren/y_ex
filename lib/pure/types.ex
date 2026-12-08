@@ -22,8 +22,13 @@ defmodule Yex.Pure.Types do
 
   def to_any!(v) do
     case to_any(v) do
-      {:ok, a} -> a
-      :error -> if has_struct?(v), do: :erlang.error({:invalid_value, v}), else: raise(ArgumentError, "argument error")
+      {:ok, a} ->
+        a
+
+      :error ->
+        if has_struct?(v),
+          do: :erlang.error({:invalid_value, v}),
+          else: raise(ArgumentError, "argument error")
     end
   end
 
@@ -38,7 +43,14 @@ defmodule Yex.Pure.Types do
   def to_any(true), do: {:ok, true}
   def to_any(false), do: {:ok, false}
   def to_any(:undefined), do: {:ok, :undefined}
-  def to_any(n) when is_integer(n), do: if(n >= -9_223_372_036_854_775_808 and n <= 9_223_372_036_854_775_807, do: {:ok, n}, else: :error)
+
+  def to_any(n) when is_integer(n),
+    do:
+      if(n >= -9_223_372_036_854_775_808 and n <= 9_223_372_036_854_775_807,
+        do: {:ok, n},
+        else: :error
+      )
+
   def to_any(f) when is_float(f), do: {:ok, f}
 
   def to_any(b) when is_binary(b) do
@@ -79,7 +91,10 @@ defmodule Yex.Pure.Types do
   # ------------------------------------------------------------------ outputs
 
   @doc "Converts an internal any value to the Elixir representation y_ex exposes."
-  def out_any(n) when is_integer(n) and n >= -9_007_199_254_740_991 and n <= 9_007_199_254_740_991, do: n * 1.0
+  def out_any(n)
+      when is_integer(n) and n >= -9_007_199_254_740_991 and n <= 9_007_199_254_740_991,
+      do: n * 1.0
+
   def out_any({:buffer, b}), do: %Yex.Buffer{data: b}
   def out_any(l) when is_list(l), do: Enum.map(l, &out_any/1)
   def out_any(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, out_any(v)} end)
@@ -345,8 +360,11 @@ defmodule Yex.Pure.Types do
 
       b ->
         case Map.get(b.map, key) do
-          nil -> nil
-          id -> case Store.item(s, id) do
+          nil ->
+            nil
+
+          id ->
+            case Store.item(s, id) do
               %{deleted: true} -> nil
               it -> it
             end

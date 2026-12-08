@@ -9,12 +9,16 @@ defmodule Yex.Pure.Xml do
   def xml_input(_), do: raise(ArgumentError, "argument error")
 
   def fill_text(s, bid, %Yex.XmlTextPrelim{delta: delta, attributes: attrs}) do
-    s = Enum.reduce(attrs || %{}, s, fn {k, v}, s -> Types.map_set(s, bid, k, Types.to_input(v)) end)
+    s =
+      Enum.reduce(attrs || %{}, s, fn {k, v}, s -> Types.map_set(s, bid, k, Types.to_input(v)) end)
+
     Text.apply_delta(s, bid, delta || [])
   end
 
   def fill_element(s, bid, %Yex.XmlElementPrelim{attributes: attrs, children: children}) do
-    s = Enum.reduce(attrs || %{}, s, fn {k, v}, s -> Types.map_set(s, bid, k, Types.to_input(v)) end)
+    s =
+      Enum.reduce(attrs || %{}, s, fn {k, v}, s -> Types.map_set(s, bid, k, Types.to_input(v)) end)
+
     push_children(s, bid, children || [])
   end
 
@@ -40,7 +44,9 @@ defmodule Yex.Pure.Xml do
     Types.list_items(s, bid) |> Enum.take_while(&xml_node?/1)
   end
 
-  def xml_node?(%{content: {:type, k, _}}) when k in [:xml_element, :xml_text, :xml_fragment], do: true
+  def xml_node?(%{content: {:type, k, _}}) when k in [:xml_element, :xml_text, :xml_fragment],
+    do: true
+
   def xml_node?(_), do: false
 
   @doc "Pre-order walk over every descendant node."
@@ -71,7 +77,16 @@ defmodule Yex.Pure.Xml do
           |> Enum.sort_by(&elem(&1, 0))
           |> Enum.map(fn {k, it} -> [" ", k, "=\"", value_string(s, it), "\""] end)
 
-        IO.iodata_to_binary(["<", b.tag || "", attrs, ">", inner_string(s, bid), "</", b.tag || "", ">"])
+        IO.iodata_to_binary([
+          "<",
+          b.tag || "",
+          attrs,
+          ">",
+          inner_string(s, bid),
+          "</",
+          b.tag || "",
+          ">"
+        ])
 
       _ ->
         IO.iodata_to_binary(inner_string(s, bid))
@@ -110,7 +125,9 @@ defmodule Yex.Pure.Xml do
   def any_string(n) when is_integer(n), do: Integer.to_string(n)
 
   def any_string(f) when is_float(f) do
-    if f == Float.round(f) and abs(f) < 1.0e16, do: Integer.to_string(trunc(f)), else: Float.to_string(f)
+    if f == Float.round(f) and abs(f) < 1.0e16,
+      do: Integer.to_string(trunc(f)),
+      else: Float.to_string(f)
   end
 
   def any_string(s) when is_binary(s), do: s
@@ -131,8 +148,11 @@ defmodule Yex.Pure.Xml do
         Enum.map(attrs, fn {node, at} ->
           inner =
             case at do
-              m when is_map(m) -> Enum.map(m, fn {k, v} -> [" ", k, "=\"", any_string(v), "\""] end)
-              _ -> []
+              m when is_map(m) ->
+                Enum.map(m, fn {k, v} -> [" ", k, "=\"", any_string(v), "\""] end)
+
+              _ ->
+                []
             end
 
           ["<", node, inner, ">"]
@@ -160,8 +180,11 @@ defmodule Yex.Pure.Xml do
         it = Store.item(s, id)
 
         case it.parent && Store.branch(s, it.parent) do
-          %{kind: k} when k in [:xml_element, :xml_fragment, :xml_text] -> Types.out_type(s, doc, it.parent)
-          _ -> nil
+          %{kind: k} when k in [:xml_element, :xml_fragment, :xml_text] ->
+            Types.out_type(s, doc, it.parent)
+
+          _ ->
+            nil
         end
     end
   end
@@ -179,8 +202,11 @@ defmodule Yex.Pure.Xml do
     it = Store.item(s, id)
 
     case it do
-      %{deleted: false, content: {:type, _, _}} -> if xml_node?(it), do: Types.out_value(s, doc, it), else: nil
-      _ -> next_sibling(s, doc, Map.get(it, dir), dir)
+      %{deleted: false, content: {:type, _, _}} ->
+        if xml_node?(it), do: Types.out_value(s, doc, it), else: nil
+
+      _ ->
+        next_sibling(s, doc, Map.get(it, dir), dir)
     end
   end
 end

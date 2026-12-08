@@ -84,9 +84,12 @@ defmodule Yex.Pure.Content do
   def values({:json, l}), do: l
   def values({:binary, b}), do: [{:buffer, b}]
   def values({:embed, e}), do: [e]
-  def values({:string, s}), do: s |> String.codepoints() |> Enum.flat_map(&if(byte_size(&1) == 4, do: [&1, ""], else: [&1]))
-  def values(_), do: []
 
+  def values({:string, s}),
+    do:
+      s |> String.codepoints() |> Enum.flat_map(&if(byte_size(&1) == 4, do: [&1, ""], else: [&1]))
+
+  def values(_), do: []
 
   # ---- string helpers ----
   # Strings are kept as UTF-8. Yjs counts clocks and (by default) indexes in UTF-16
@@ -94,7 +97,8 @@ defmodule Yex.Pure.Content do
   # sequences are one unit, 4 byte sequences (astral characters) are two.
 
   @doc "Internal form of a string from outside: valid UTF-8."
-  def internal(s) when is_binary(s), do: if(String.valid?(s), do: s, else: String.replace_invalid(s))
+  def internal(s) when is_binary(s),
+    do: if(String.valid?(s), do: s, else: String.replace_invalid(s))
 
   @doc "UTF-16 length of a UTF-8 string."
   def len16(s), do: len16(s, 0)
@@ -119,8 +123,11 @@ defmodule Yex.Pure.Content do
   @doc "Takes `n` UTF-16 units off the front: {taken, rest}."
   def take16(s, n) do
     case byte_at16(s, n) do
-      {:ok, b} when b <= byte_size(s) -> {binary_part(s, 0, b), binary_part(s, b, byte_size(s) - b)}
-      _ -> throw(:unexpected_end_of_buffer)
+      {:ok, b} when b <= byte_size(s) ->
+        {binary_part(s, 0, b), binary_part(s, b, byte_size(s) - b)}
+
+      _ ->
+        throw(:unexpected_end_of_buffer)
     end
   end
 
@@ -149,8 +156,13 @@ defmodule Yex.Pure.Content do
 
   defp ufb(<<c, rest::binary>>, nb, u) when c < 0x80 and nb >= 1, do: ufb(rest, nb - 1, u + 1)
   defp ufb(<<c, _, rest::binary>>, nb, u) when c < 0xE0 and nb >= 2, do: ufb(rest, nb - 2, u + 1)
-  defp ufb(<<c, _, _, rest::binary>>, nb, u) when c < 0xF0 and nb >= 3, do: ufb(rest, nb - 3, u + 1)
-  defp ufb(<<c, _, _, _, rest::binary>>, nb, u) when c >= 0xF0 and nb >= 4, do: ufb(rest, nb - 4, u + 2)
+
+  defp ufb(<<c, _, _, rest::binary>>, nb, u) when c < 0xF0 and nb >= 3,
+    do: ufb(rest, nb - 3, u + 1)
+
+  defp ufb(<<c, _, _, _, rest::binary>>, nb, u) when c >= 0xF0 and nb >= 4,
+    do: ufb(rest, nb - 4, u + 2)
+
   # an offset inside a character rounds up to the end of that character
   defp ufb(<<c, _::binary>>, nb, u) when nb > 0 and c >= 0xF0, do: u + 2
   defp ufb(<<_, _::binary>>, nb, u) when nb > 0, do: u + 1
@@ -165,11 +177,13 @@ defmodule Yex.Pure.Content do
   def utf8_len_of_utf16(s), do: byte_size(s)
   def utf16_offset_for_bytes(s, byte_off), do: units_for_bytes(s, byte_off)
 
-
   # ---- encoding (v1) ----
   def encode({:gc}), do: []
   def encode({:deleted}), do: raise("deleted content is encoded with its length")
-  def encode({:json, l}), do: [Lib0.var_uint(length(l)), Enum.map(l, &Lib0.var_string(json_encode(&1)))]
+
+  def encode({:json, l}),
+    do: [Lib0.var_uint(length(l)), Enum.map(l, &Lib0.var_string(json_encode(&1)))]
+
   def encode({:binary, b}), do: Lib0.var_buf(b)
   def encode({:string, s}), do: Lib0.var_string(s)
   def encode({:embed, e}), do: Lib0.var_string(json_encode(e))
@@ -179,7 +193,17 @@ defmodule Yex.Pure.Content do
   def encode({:doc, guid, opts}), do: [Lib0.var_string(guid), Lib0.any(opts)]
   def encode({:move, bin}), do: bin
 
-  @type_refs %{array: 0, map: 1, text: 2, xml_element: 3, xml_fragment: 4, xml_hook: 5, xml_text: 6, weak_link: 7, undefined: 15}
+  @type_refs %{
+    array: 0,
+    map: 1,
+    text: 2,
+    xml_element: 3,
+    xml_fragment: 4,
+    xml_hook: 5,
+    xml_text: 6,
+    weak_link: 7,
+    undefined: 15
+  }
   @type_refs_rev Map.new(@type_refs, fn {k, v} -> {v, k} end)
 
   def encode_type_ref(:xml_hook, nil), do: Lib0.var_uint(5)
@@ -280,7 +304,10 @@ defmodule Yex.Pure.Content do
   defp to_json_term({:buffer, b}), do: :binary.bin_to_list(b)
   defp to_json_term(:undefined), do: nil
   defp to_json_term(l) when is_list(l), do: Enum.map(l, &to_json_term/1)
-  defp to_json_term(m) when is_map(m), do: Map.new(m, fn {k, v} -> {to_string(k), to_json_term(v)} end)
+
+  defp to_json_term(m) when is_map(m),
+    do: Map.new(m, fn {k, v} -> {to_string(k), to_json_term(v)} end)
+
   defp to_json_term(v), do: v
 
   def json_decode(s) do

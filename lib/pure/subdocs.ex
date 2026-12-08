@@ -64,7 +64,11 @@ defmodule Yex.Pure.Subdocs do
     info =
       DocProc.raw(pid, fn cs ->
         if cs.txn != nil,
-          do: raise(Yex.TransactionAcqError, "Failed to acquire transaction: another transaction is in progress")
+          do:
+            raise(
+              Yex.TransactionAcqError,
+              "Failed to acquire transaction: another transaction is in progress"
+            )
 
         if Map.get(cs.extra, :parent) != nil,
           do: raise(ArgumentError, "the document is already a subdocument")
@@ -85,7 +89,9 @@ defmodule Yex.Pure.Subdocs do
         "autoLoad" => cs.auto_load,
         "shouldLoad" => cs.should_load
       }
-      |> then(fn m -> if cs.collection_id, do: Map.put(m, "collectionId", cs.collection_id), else: m end)
+      |> then(fn m ->
+        if cs.collection_id, do: Map.put(m, "collectionId", cs.collection_id), else: m
+      end)
 
     %{guid: cs.guid, opts: opts, should_load: cs.should_load}
   end
@@ -99,7 +105,11 @@ defmodule Yex.Pure.Subdocs do
         local -> local
       end
 
-    s = put_subdocs(s, Map.put(subdocs(s), id, %{pid: pid, tag: make_ref(), guid: guid, should_load: should_load}))
+    s =
+      put_subdocs(
+        s,
+        Map.put(subdocs(s), id, %{pid: pid, tag: make_ref(), guid: guid, should_load: should_load})
+      )
 
     case s.txn do
       nil ->
@@ -119,10 +129,11 @@ defmodule Yex.Pure.Subdocs do
     store_opts = %{
       client_id: :rand.uniform(4_294_967_295),
       guid: guid,
-      collection_id: (case Map.get(opts, "collectionId") do
-                        c when is_binary(c) -> c
-                        _ -> nil
-                      end),
+      collection_id:
+        case Map.get(opts, "collectionId") do
+          c when is_binary(c) -> c
+          _ -> nil
+        end,
       offset_kind: if(Map.get(opts, "encoding") in [1, 1.0], do: :bytes, else: :utf16),
       skip_gc: Map.get(opts, "gc") == false,
       auto_load: auto_load,
@@ -168,7 +179,8 @@ defmodule Yex.Pure.Subdocs do
             collection_id = s.collection_id
 
             DocProc.raw(pid, fn cs ->
-              {:ok, %{cs | client_id: client_id, collection_id: collection_id || cs.collection_id}}
+              {:ok,
+               %{cs | client_id: client_id, collection_id: collection_id || cs.collection_id}}
             end)
         end
       end)
@@ -185,11 +197,15 @@ defmodule Yex.Pure.Subdocs do
           id -> List.wrap(subs[id])
         end)
 
-      notify_subdocs(s, %{
-        added: Enum.flat_map(added, &List.wrap(subs[&1])),
-        removed: removed_docs,
-        loaded: Enum.flat_map(loaded, &List.wrap(subs[&1]))
-      }, t.origin)
+      notify_subdocs(
+        s,
+        %{
+          added: Enum.flat_map(added, &List.wrap(subs[&1])),
+          removed: removed_docs,
+          loaded: Enum.flat_map(loaded, &List.wrap(subs[&1]))
+        },
+        t.origin
+      )
 
       # removed subdocuments are destroyed: replaced in the parent by an unloaded copy
       Enum.reduce(removed_entries, s, fn {id, e}, s -> replace_destroyed(s, id, e) end)
@@ -197,7 +213,8 @@ defmodule Yex.Pure.Subdocs do
   end
 
   defp notify_subdocs(s, ev, origin) do
-    subs = Enum.filter(s.subs, fn {_, sub} -> sub.kind == :subdocs end) |> Enum.sort_by(&elem(&1, 0))
+    subs =
+      Enum.filter(s.subs, fn {_, sub} -> sub.kind == :subdocs end) |> Enum.sort_by(&elem(&1, 0))
 
     Enum.each(subs, fn {_, sub} ->
       worker =
@@ -231,10 +248,16 @@ defmodule Yex.Pure.Subdocs do
         s
 
       info ->
-        new_opts = Map.merge(info.store_opts, %{should_load: false, extra: %{parent: {self(), id}}})
+        new_opts =
+          Map.merge(info.store_opts, %{should_load: false, extra: %{parent: {self(), id}}})
+
         new_pid = DocProc.start(new_opts)
         set_parent(new_pid, self())
-        put_subdocs(s, Map.put(subdocs(s), id, %{e | pid: new_pid, tag: make_ref(), should_load: false}))
+
+        put_subdocs(
+          s,
+          Map.put(subdocs(s), id, %{e | pid: new_pid, tag: make_ref(), should_load: false})
+        )
     end
   end
 
@@ -262,7 +285,11 @@ defmodule Yex.Pure.Subdocs do
 
       extra = cs.extra |> Map.delete(:parent) |> Map.put(:undo, undo)
       # document-level subscriptions are dropped; shared type observers stay
-      subs = Map.reject(cs.subs, fn {_, sub} -> sub.kind in [:update_v1, :update_v2, :transaction_cleanup, :destroy, :subdocs] end)
+      subs =
+        Map.reject(cs.subs, fn {_, sub} ->
+          sub.kind in [:update_v1, :update_v2, :transaction_cleanup, :destroy, :subdocs]
+        end)
+
       {%{store_opts: store_opts}, %{cs | subs: subs, extra: extra}}
     end)
   end
