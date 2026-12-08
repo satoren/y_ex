@@ -157,11 +157,10 @@ defmodule Yex.Pure.UpdateV2 do
   @doc "Encodes the structs newer than `remote_sv` plus the delete set, straight from the store."
   def encode_state_as_update(%Store{} = s, remote_sv) do
     specs = Update.client_specs(s, remote_sv)
-    ds = Store.ds_from_store(s)
 
-    case Native.encode_store_v2(s.items, s.index, specs, encode_ds(ds)) do
+    case Native.encode_store_v2(s.items, s.index, specs, Update.store_ds_bin(s, true)) do
       {:ok, bin} -> bin
-      :fallback -> encode_state_as_update_elixir(s, specs, ds)
+      :fallback -> encode_state_as_update_elixir(s, specs, Store.ds_from_store(s))
     end
   end
 
@@ -360,7 +359,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   @doc "v2 delete set bytes"
   def encode_ds(ds) do
-    case Native.encode_ds(ds, true) do
+    case Native.encode_ds(ds, [], true) do
       {:ok, bin} -> bin
       :fallback -> encode_ds_elixir(ds)
     end

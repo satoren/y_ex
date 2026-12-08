@@ -149,9 +149,21 @@ defmodule Yex.Pure.Update do
   end
 
   def encode_ds(ds) do
-    case Native.encode_ds(ds, false) do
+    case Native.encode_ds(ds, [], false) do
       {:ok, bin} -> bin
       :fallback -> encode_ds_elixir(ds)
+    end
+  end
+
+  @doc "Delete set bytes of the whole store (v1, or v2 with `v2: true`)."
+  def store_ds_bin(%Store{dsx: {ds, pend}} = s, v2 \\ false) do
+    case Native.encode_ds(ds, pend, v2) do
+      {:ok, bin} ->
+        bin
+
+      :fallback ->
+        ds = Store.ds_from_store(s)
+        if v2, do: Yex.Pure.UpdateV2.encode_ds(ds), else: IO.iodata_to_binary(encode_ds(ds))
     end
   end
 
@@ -178,8 +190,7 @@ defmodule Yex.Pure.Update do
 
   @doc "Encodes all structs newer than `remote_sv` plus the full delete set."
   def encode_state_as_update(%Store{} = s, remote_sv) do
-    ds = Store.ds_from_store(s)
-    IO.iodata_to_binary([encode_structs(s, remote_sv), encode_ds(ds)])
+    IO.iodata_to_binary([encode_structs(s, remote_sv), store_ds_bin(s)])
   end
 
   def encode_structs(s, remote_sv) do
@@ -654,11 +665,17 @@ defmodule Yex.Pure.Update do
   @doc "Applies a delete set. Returns {s, unapplied_ds}."
   def apply_ds(s, ds) do
     # Updates carry the sender's whole delete set; skip what is already deleted here.
+    # (Folding the pending deletions now keeps the work for the next reader too.)
     known = Store.ds_from_store(s)
+    s = %{s | dsx: {known, []}}
 
     Enum.reduce(ds, {s, %{}}, fn {client, ranges}, {s, un} ->
       state = Store.get_state(s, client)
-      ranges = subtract_ranges(Store.merge_ranges(ranges), Map.get(known, client, []))
+      mine = Map.get(known, client, [])
+
+      # the common case in sync: the sender knows exactly our deletions
+      ranges =
+        if ranges == mine, do: [], else: subtract_ranges(Store.merge_ranges(ranges), mine)
 
       # deletions inside holes wait until the holes are filled
       holes = Map.get(s.skips, client, [])

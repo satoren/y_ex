@@ -101,7 +101,7 @@ defmodule Yex.Pure.Native do
     def load_update_v1_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v2(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v2_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_ds(_ds, _v2), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_ds(_ds, _pend, _v2), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1(_bin), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1_dirty(_bin), do: :erlang.nif_error(:nif_not_loaded)
     def encode_structs_v1(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
@@ -117,7 +117,7 @@ defmodule Yex.Pure.Native do
     def load_update_v1_dirty(_b, _r, _u, _g), do: :fallback
     def load_update_v2(_b, _r, _u, _g), do: :fallback
     def load_update_v2_dirty(_b, _r, _u, _g), do: :fallback
-    def encode_ds(_ds, _v2), do: :fallback
+    def encode_ds(_ds, _pend, _v2), do: :fallback
     def decode_update_v1(_bin), do: :fallback
     def decode_update_v1_dirty(_bin), do: :fallback
     def encode_structs_v1(_items, _index, _clients), do: :fallback

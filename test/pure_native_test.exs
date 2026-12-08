@@ -117,7 +117,13 @@ defmodule Yex.Pure.NativeTest do
     assert_same_v2(update)
     assert_same_encoding(doc)
 
-    ds = Yex.Pure.Store.ds_from_store(store(doc))
+    st = store(doc)
+    ds = Yex.Pure.Store.ds_from_store(st)
+    assert Update.store_ds_bin(st) == IO.iodata_to_binary(Update.encode_ds_elixir(ds))
+    assert Update.store_ds_bin(st, true) == Yex.Pure.UpdateV2.encode_ds_elixir(ds)
+    # with deletions not yet folded into the delete set
+    pend = %{st | dsx: {%{}, for({c, r} <- ds, {k, l} <- r, do: {c, k, l})}}
+    assert Update.store_ds_bin(pend) == IO.iodata_to_binary(Update.encode_ds_elixir(ds))
 
     assert IO.iodata_to_binary(Update.encode_ds(ds)) ==
              IO.iodata_to_binary(Update.encode_ds_elixir(ds))
