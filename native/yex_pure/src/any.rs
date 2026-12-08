@@ -135,7 +135,7 @@ pub fn write(out: &mut Vec<u8>, t: Term) -> R<()> {
         TermType::Map => {
             let env = t.get_env();
             if let Ok(s) = t.map_get(atoms::struct_().encode(env)) {
-                if s == atoms::yex_buffer().encode(env) {
+                if atoms::yex_buffer() == s {
                     let b: Binary = t
                         .map_get(atoms::data().encode(env))
                         .and_then(|d| d.decode())

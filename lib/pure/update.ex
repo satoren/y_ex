@@ -2,6 +2,7 @@ defmodule Yex.Pure.Update do
   @moduledoc false
   # Yjs update format v1: decoding, encoding and integration.
   import Bitwise
+  import Yex.Pure.Item
   alias Yex.Pure.{ClockIndex, Lib0, Content, Native, Store}
 
   # ------------------------------------------------------------------ decoding
@@ -258,23 +259,24 @@ defmodule Yex.Pure.Update do
   end
 
   @doc "Encodes one stored item with offset."
-  def write_item(_s, %{content: {:gc}, len: len}, offset),
+  def write_item(_s, itm(content: {:gc}, len: len), offset),
     do: [<<0>>, Lib0.var_uint(len - offset)]
 
   def write_item(s, it, offset) do
-    {c, k} = it.id
-    origin = if offset > 0, do: {c, k + offset - 1}, else: it.origin
-    content = if offset > 0, do: elem(split_content(it, offset), 1), else: it.content
-    len = it.len - offset
+    {c, k} = itm(it, :id)
+    origin = if offset > 0, do: {c, k + offset - 1}, else: itm(it, :origin)
+    content = if offset > 0, do: elem(split_content(it, offset), 1), else: itm(it, :content)
+    len = itm(it, :len) - offset
 
     info =
       (Content.ref(content) &&& 0x1F) ||| if(origin, do: 0x80, else: 0) |||
-        if(it.right_origin, do: 0x40, else: 0) ||| if(it.parent_sub, do: 0x20, else: 0)
+        if(itm(it, :right_origin), do: 0x40, else: 0) |||
+        if(itm(it, :parent_sub), do: 0x20, else: 0)
 
     parent_info =
-      if origin == nil and it.right_origin == nil do
+      if origin == nil and itm(it, :right_origin) == nil do
         p =
-          case it.parent do
+          case itm(it, :parent) do
             {:root, name} ->
               [Lib0.var_uint(1), Lib0.var_string(name)]
 
@@ -289,7 +291,7 @@ defmodule Yex.Pure.Update do
               [Lib0.var_uint(1), Lib0.var_string("")]
           end
 
-        [p, if(it.parent_sub, do: Lib0.var_string(it.parent_sub), else: [])]
+        [p, if(itm(it, :parent_sub), do: Lib0.var_string(itm(it, :parent_sub)), else: [])]
       else
         []
       end
@@ -299,7 +301,7 @@ defmodule Yex.Pure.Update do
     [
       <<info>>,
       if(origin, do: write_id(origin), else: []),
-      if(it.right_origin, do: write_id(it.right_origin), else: []),
+      if(itm(it, :right_origin), do: write_id(itm(it, :right_origin)), else: []),
       parent_info,
       case content do
         {:deleted} -> Lib0.var_uint(len)
@@ -308,8 +310,8 @@ defmodule Yex.Pure.Update do
     ]
   end
 
-  defp split_content(%{content: {:deleted}} = _it, _offset), do: {{:deleted}, {:deleted}}
-  defp split_content(it, offset), do: Content.split(it.content, offset)
+  defp split_content(itm(content: {:deleted}), _offset), do: {{:deleted}, {:deleted}}
+  defp split_content(it, offset), do: Content.split(itm(it, :content), offset)
 
   def write_id({c, k}), do: [Lib0.var_uint(c), Lib0.var_uint(k)]
 
@@ -403,7 +405,6 @@ defmodule Yex.Pure.Update do
 
       case load.(bin, roots, s.offset_kind == :utf16, s.skip_gc) do
         {:ok, {items, index, sv, branches, dsx}} ->
-          items = :maps.from_list(item_maps(items, []))
           index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
 
           {:ok,
@@ -424,29 +425,6 @@ defmodule Yex.Pure.Update do
     else
       :fallback
     end
-  end
-
-  # the item tuples of the load NIF as the item maps of Store.new_item/9
-  defp item_maps([], acc), do: acc
-
-  defp item_maps([{id, len, l, r, o, ro, p, ps, c, ulen, del} | rest], acc) do
-    it = %{
-      id: id,
-      len: len,
-      left: l,
-      right: r,
-      origin: o,
-      right_origin: ro,
-      parent: p,
-      parent_sub: ps,
-      content: c,
-      ulen: ulen,
-      deleted: del,
-      keep: false,
-      redone: nil
-    }
-
-    item_maps(rest, [{id, it} | acc])
   end
 
   defp loadable?(s) do
@@ -601,7 +579,7 @@ defmodule Yex.Pure.Update do
 
   defp integrate_struct(s, %{kind: :gc, id: {c, k}, len: len}, offset) do
     it = Store.new_item({c, k + offset}, nil, nil, nil, nil, nil, nil, {:gc}, len - offset)
-    Store.add_struct(s, %{it | deleted: true})
+    Store.add_struct(s, itm(it, deleted: true))
   end
 
   defp integrate_struct(s, st, offset) do
@@ -627,8 +605,8 @@ defmodule Yex.Pure.Update do
 
         st.parent == nil ->
           cond do
-            left_it != nil -> {s, left_it.parent, left_it.parent_sub}
-            right_it != nil -> {s, right_it.parent, right_it.parent_sub}
+            left_it != nil -> {s, itm(left_it, :parent), itm(left_it, :parent_sub)}
+            right_it != nil -> {s, itm(right_it, :parent), itm(right_it, :parent_sub)}
             true -> {s, nil, nil}
           end
 
@@ -636,7 +614,7 @@ defmodule Yex.Pure.Update do
           {:id, pid} = st.parent
 
           case Store.get_item(s, pid) do
-            %{content: {:type, _, _}, id: start} ->
+            itm(content: {:type, _, _}, id: start) ->
               if Map.has_key?(s.branches, {:item, start}),
                 do: {s, {:item, start}, st.parent_sub},
                 else: {s, nil, nil}
@@ -665,12 +643,12 @@ defmodule Yex.Pure.Update do
         st.len
       )
 
-    it = %{it | right_origin: right}
+    it = itm(it, right_origin: right)
     {s, _} = Store.integrate(s, it, offset)
     s
   end
 
-  defp gc_item?(%{content: {:gc}}), do: true
+  defp gc_item?(itm(content: {:gc})), do: true
   defp gc_item?(_), do: false
 
   @doc "Applies a delete set. Returns {s, unapplied_ds}."
@@ -706,9 +684,9 @@ defmodule Yex.Pure.Update do
 
           s =
             Store.iterate_range(s, client, clock, min(end_clock, state) - clock, fn s, it ->
-              if it.deleted or it.content == {:gc} or it.parent == nil,
+              if itm(it, :deleted) or itm(it, :content) == {:gc} or itm(it, :parent) == nil,
                 do: s,
-                else: Store.delete(s, it.id)
+                else: Store.delete(s, itm(it, :id))
             end)
 
           {s, un}

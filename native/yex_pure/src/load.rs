@@ -1490,6 +1490,7 @@ fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
     let del_t = make_tuple(env, &[atoms::deleted().encode(env)]);
     let string_a = atoms::string().encode(env);
 
+    let mut keys = Vec::with_capacity(s.items.len());
     let mut vals = Vec::with_capacity(s.items.len());
     let mut buckets: FastMap<u64, BTreeMap<u64, Vec<u64>>> = FastMap::default();
     for it in s.items.iter().filter(|it| it.alive) {
@@ -1508,11 +1509,11 @@ fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
             C::Type(k, tg) => make_tuple(env, &[atoms::type_().encode(env), *k, *tg]),
             C::Format(x) | C::Other(x) => *x,
         };
-        // {id, len, left, right, origin, right_origin, parent, parent_sub, content, ulen, deleted}:
-        // Elixir turns these into item maps with a literal map, cheaper than building
-        // maps here (the runtime sorts the keys of every map made through the NIF API)
+        // the item record of Yex.Pure.Item (field order shared with item.rs)
+        let id = id_term(env, it.id);
         let v = [
-            id_term(env, it.id),
+            item_a,
+            id,
             it.len.encode(env),
             idx_id(it.left),
             idx_id(it.right),
@@ -1523,7 +1524,10 @@ fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
             content,
             it.ulen.map(|u| u.encode(env)).unwrap_or(nil),
             if it.deleted { t } else { f },
+            f,
+            nil,
         ];
+        keys.push(id);
         vals.push(make_tuple(env, &v));
         buckets
             .entry(it.id.0)
@@ -1532,7 +1536,7 @@ fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
             .or_default()
             .push(it.id.1);
     }
-    let items = vals.encode(env);
+    let items = Term::map_from_term_arrays(env, &keys, &vals).map_err(|_| Fallback)?;
 
     let index: Vec<Term<'a>> = buckets
         .into_iter()

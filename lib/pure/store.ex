@@ -7,6 +7,7 @@ defmodule Yex.Pure.Store do
   # clocks so that the struct containing any clock can be found in O(log n).
 
   alias Yex.Pure.{ClockIndex, Content}
+  import Yex.Pure.Item
 
   defstruct client_id: 0,
             guid: nil,
@@ -294,7 +295,7 @@ defmodule Yex.Pure.Store do
 
     {entries, _} =
       Enum.flat_map_reduce(ids, clock, fn {_, k} = id, pos ->
-        len = Map.fetch!(s.items, id).len
+        len = itm(Map.fetch!(s.items, id), :len)
 
         cond do
           k + len <= pos -> {[], pos}
@@ -323,7 +324,7 @@ defmodule Yex.Pure.Store do
           k ->
             start = {client, k}
             it = Map.fetch!(s.items, start)
-            if k + it.len > clock, do: start, else: nil
+            if k + itm(it, :len) > clock, do: start, else: nil
         end
 
       _ ->
@@ -338,9 +339,9 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  def put_item(s, %{id: id} = it), do: %{s | items: Map.put(s.items, id, it)}
+  def put_item(s, itm(id: id) = it), do: %{s | items: Map.put(s.items, id, it)}
 
-  def add_struct(%{items: items} = s, %{id: {client, clock} = id, len: len} = it) do
+  def add_struct(%{items: items} = s, itm(id: {client, clock} = id, len: len) = it) do
     stop = clock + len
 
     sv =
@@ -359,7 +360,7 @@ defmodule Yex.Pure.Store do
           _ -> ClockIndex.new()
         end
 
-      s = if it.deleted, do: note_deleted(s, client, clock, len), else: s
+      s = if itm(it, :deleted), do: note_deleted(s, client, clock, len), else: s
 
       %{
         s
@@ -380,7 +381,7 @@ defmodule Yex.Pure.Store do
     }
   end
 
-  def last_id(%{id: {c, k}, len: len}), do: {c, k + len - 1}
+  def last_id(itm(id: {c, k}, len: len)), do: {c, k + len - 1}
 
   @doc "Ordered list of the structs of a client (start ids)."
   def client_structs(s, client) do
@@ -423,31 +424,32 @@ defmodule Yex.Pure.Store do
 
   @doc "Splits item at `diff`; returns {s, left_id, right_id}."
   # a byte offset inside the last character can round up to the item's end: nothing to split
-  def split_item(s, %{len: len} = left, diff) when diff >= len, do: {s, left.id, left.right}
+  def split_item(s, itm(len: len) = left, diff) when diff >= len,
+    do: {s, itm(left, :id), itm(left, :right)}
 
-  def split_item(s, %{id: {c, k}} = left, diff) do
+  def split_item(s, itm(id: {c, k}) = left, diff) do
     # splitting a surrogate pair changes how the text reads: drop its cached string
-    s = if map_size(s.strs) > 0, do: %{s | strs: Map.delete(s.strs, left.parent)}, else: s
-    {lc, rc} = Content.split(left.content, diff)
+    s = if map_size(s.strs) > 0, do: %{s | strs: Map.delete(s.strs, itm(left, :parent))}, else: s
+    {lc, rc} = Content.split(itm(left, :content), diff)
     lu = Content.ulen(lc)
     ru = Content.ulen(rc)
 
-    right = %{
-      left
-      | id: {c, k + diff},
-        len: left.len - diff,
+    right =
+      itm(left,
+        id: {c, k + diff},
+        len: itm(left, :len) - diff,
         ulen: ru,
-        left: left.id,
+        left: itm(left, :id),
         origin: {c, k + diff - 1},
         content: rc,
         redone:
-          case left.redone do
+          case itm(left, :redone) do
             nil -> nil
             {rc2, rk2} -> {rc2, rk2 + diff}
           end
-    }
+      )
 
-    left = %{left | len: diff, right: right.id, content: lc, ulen: lu}
+    left = itm(left, len: diff, right: itm(right, :id), content: lc, ulen: lu)
 
     s =
       s
@@ -455,25 +457,26 @@ defmodule Yex.Pure.Store do
       |> add_struct_raw(right)
 
     s =
-      case right.right do
+      case itm(right, :right) do
         nil -> s
-        rid -> put_item(s, %{item(s, rid) | left: right.id})
+        rid -> put_item(s, itm(item(s, rid), left: itm(right, :id)))
       end
 
     s =
-      if right.parent_sub != nil and right.right == nil and right.parent != nil do
-        update_branch(s, right.parent, fn b ->
-          %{b | map: Map.put(b.map, right.parent_sub, right.id)}
+      if itm(right, :parent_sub) != nil and itm(right, :right) == nil and
+           itm(right, :parent) != nil do
+        update_branch(s, itm(right, :parent), fn b ->
+          %{b | map: Map.put(b.map, itm(right, :parent_sub), itm(right, :id))}
         end)
       else
         s
       end
 
-    s = add_merge(s, right.id)
-    {s, left.id, right.id}
+    s = add_merge(s, itm(right, :id))
+    {s, itm(left, :id), itm(right, :id)}
   end
 
-  defp add_struct_raw(s, %{id: {client, clock} = id} = it) do
+  defp add_struct_raw(s, itm(id: {client, clock} = id) = it) do
     idx = Map.get_lazy(s.index, client, &ClockIndex.new/0)
 
     %{
@@ -506,7 +509,7 @@ defmodule Yex.Pure.Store do
     it = item(s, start)
     {_, sk} = start
 
-    if k != sk + it.len - 1 do
+    if k != sk + itm(it, :len) - 1 do
       {s, l, _r} = split_item(s, it, k - sk + 1)
       {s, l}
     else
@@ -517,7 +520,7 @@ defmodule Yex.Pure.Store do
   # ---------------------------------------------------------------- integrate
 
   def new_item(id, left, origin, right, right_origin, parent, parent_sub, content, len \\ nil) do
-    %{
+    itm(
       id: id,
       len: len || Content.len(content),
       left: left,
@@ -527,15 +530,11 @@ defmodule Yex.Pure.Store do
       parent: parent,
       parent_sub: parent_sub,
       content: content,
-      # UTF-8 byte length of string content, so text walks need not recount it
-      ulen: Content.ulen(content),
-      deleted: false,
-      keep: false,
-      redone: nil
-    }
+      ulen: Content.ulen(content)
+    )
   end
 
-  def countable?(it), do: Content.countable?(it.content)
+  def countable?(it), do: Content.countable?(itm(it, :content))
 
   @doc """
   Typing fast path: appends string `u` to `lid`, the client's own last struct, instead
@@ -555,7 +554,7 @@ defmodule Yex.Pure.Store do
     case s.items do
       %{
         ^lid =>
-          %{
+          itm(
             id: {^c, k},
             len: len,
             deleted: false,
@@ -565,26 +564,23 @@ defmodule Yex.Pure.Store do
             parent_sub: nil,
             right: ^right,
             right_origin: ^right
-          } = l
+          ) = l
       } ->
         stop = k + len
 
         if Map.get(s.sv, c, 0) == stop and parent_alive?(s, bid) do
-          part = %{
-            content: {:string, u},
-            len: Content.len({:string, u}),
-            ulen: Content.ulen({:string, u})
-          }
-
-          ulen = if is_integer(l.ulen) and is_integer(part.ulen), do: l.ulen + part.ulen
-          merged = %{l | len: len + part.len, content: {:string, lu <> u}, ulen: ulen}
+          plen = Content.len({:string, u})
+          pulen = Content.ulen({:string, u})
+          part = itm(content: {:string, u}, len: plen, ulen: pulen)
+          ulen = if is_integer(itm(l, :ulen)) and is_integer(pulen), do: itm(l, :ulen) + pulen
+          merged = itm(l, len: len + plen, content: {:string, lu <> u}, ulen: ulen)
           b = branch(s, bid)
-          b = %{b | len: b.len + part.len, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
+          b = %{b | len: b.len + plen, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
 
           %{
             s
             | items: Map.put(s.items, lid, merged),
-              sv: Map.put(s.sv, c, stop + part.len),
+              sv: Map.put(s.sv, c, stop + plen),
               branches: Map.put(s.branches, bid, b),
               strs: Map.delete(s.strs, bid)
           }
@@ -600,7 +596,7 @@ defmodule Yex.Pure.Store do
   defp parent_alive?(s, bid) do
     case branch(s, bid) do
       %{item: nil} -> true
-      %{item: pid} -> not item(s, pid).deleted
+      %{item: pid} -> not itm(item(s, pid), :deleted)
       _ -> false
     end
   end
@@ -611,80 +607,81 @@ defmodule Yex.Pure.Store do
   def integrate(s, it, offset \\ 0)
 
   def integrate(s, it, offset) when offset > 0 do
-    {c, k} = it.id
+    {c, k} = itm(it, :id)
     nk = k + offset
     {s, left} = clean_end(s, {c, nk - 1})
     left_it = item(s, left)
-    {_, rc} = Content.split(it.content, offset)
+    {_, rc} = Content.split(itm(it, :content), offset)
 
-    it = %{
-      it
-      | id: {c, nk},
+    it =
+      itm(it,
+        id: {c, nk},
         left: left,
         origin: last_id(left_it),
         content: rc,
-        len: it.len - offset,
+        len: itm(it, :len) - offset,
         ulen: Content.ulen(rc)
-    }
+      )
 
     integrate(s, it, 0)
   end
 
-  def integrate(s, %{parent: nil} = it, 0) do
-    gc = %{
-      it
-      | content: {:gc},
+  def integrate(s, itm(parent: nil) = it, 0) do
+    gc =
+      itm(it,
+        content: {:gc},
         left: nil,
         right: nil,
         origin: nil,
         right_origin: nil,
         parent_sub: nil,
         deleted: true
-    }
+      )
 
-    {add_struct(s, gc), it.id}
+    {add_struct(s, gc), itm(it, :id)}
   end
 
   def integrate(%{items: items} = s, it, 0) do
-    parent = it.parent
-    s = if it.parent_sub == nil, do: clear_marks(s, parent), else: s
+    parent = itm(it, :parent)
+    s = if itm(it, :parent_sub) == nil, do: clear_marks(s, parent), else: s
     b = branch(s, parent)
 
-    left_it = if it.left, do: Map.fetch!(items, it.left)
-    right_it = if it.right, do: Map.fetch!(items, it.right)
+    left_it = if itm(it, :left), do: Map.fetch!(items, itm(it, :left))
+    right_it = if itm(it, :right), do: Map.fetch!(items, itm(it, :right))
 
     needs_conflict =
       if left_it == nil,
-        do: right_it == nil or right_it.left != nil,
-        else: left_it.right != it.right
+        do: right_it == nil or itm(right_it, :left) != nil,
+        else: itm(left_it, :right) != itm(it, :right)
 
     {it, left_it} =
       if needs_conflict do
         o =
           cond do
-            left_it != nil -> left_it.right
-            it.parent_sub != nil -> leftmost(s, Map.get(b.map, it.parent_sub))
+            left_it != nil -> itm(left_it, :right)
+            itm(it, :parent_sub) != nil -> leftmost(s, Map.get(b.map, itm(it, :parent_sub)))
             true -> b.start
           end
 
-        {c, _} = it.id
+        {c, _} = itm(it, :id)
 
         left =
           resolve_conflicts(
             s.items,
             s,
             o,
-            it.left,
+            itm(it, :left),
             0,
             0,
             [],
             c,
-            it.origin,
-            it.right_origin,
-            it.right
+            itm(it, :origin),
+            itm(it, :right_origin),
+            itm(it, :right)
           )
 
-        {%{it | left: left}, if(left == it.left, do: left_it, else: left && item(s, left))}
+        {itm(it, left: left),
+         if(left == itm(it, :left), do: left_it, else: left && item(s, left))}
       else
         {it, left_it}
       end
@@ -692,64 +689,65 @@ defmodule Yex.Pure.Store do
     # reconnect
     {s, it, b} =
       if left_it != nil do
-        s = put_item(s, %{left_it | right: it.id})
-        {s, %{it | right: left_it.right}, b}
+        s = put_item(s, itm(left_it, right: itm(it, :id)))
+        {s, itm(it, right: itm(left_it, :right)), b}
       else
-        if it.parent_sub != nil do
-          r = leftmost(s, Map.get(b.map, it.parent_sub))
-          {s, %{it | right: r}, b}
+        if itm(it, :parent_sub) != nil do
+          r = leftmost(s, Map.get(b.map, itm(it, :parent_sub)))
+          {s, itm(it, right: r), b}
         else
           r = b.start
-          {s, %{it | right: r}, %{b | start: it.id}}
+          {s, itm(it, right: r), %{b | start: itm(it, :id)}}
         end
       end
 
     {s, b, delete_left} =
       cond do
-        it.right != nil ->
-          r = item(s, it.right)
-          {put_item(s, %{r | left: it.id}), b, false}
+        itm(it, :right) != nil ->
+          r = item(s, itm(it, :right))
+          {put_item(s, itm(r, left: itm(it, :id))), b, false}
 
-        it.parent_sub != nil ->
-          {s, %{b | map: Map.put(b.map, it.parent_sub, it.id)}, it.left != nil}
+        itm(it, :parent_sub) != nil ->
+          {s, %{b | map: Map.put(b.map, itm(it, :parent_sub), itm(it, :id))},
+           itm(it, :left) != nil}
 
         true ->
           {s, b, false}
       end
 
     b =
-      if it.parent_sub == nil and countable?(it) and not it.deleted,
-        do: %{b | len: b.len + it.len, ilen: b.ilen + Yex.Pure.Text.index_len(s, it)},
+      if itm(it, :parent_sub) == nil and countable?(it) and not itm(it, :deleted),
+        do: %{b | len: b.len + itm(it, :len), ilen: b.ilen + Yex.Pure.Text.index_len(s, it)},
         else: b
 
     s = put_branch(s, parent, b)
     s = add_struct(s, it)
-    s = if delete_left, do: delete(s, it.left), else: s
+    s = if delete_left, do: delete(s, itm(it, :left)), else: s
     s = integrate_content(s, it)
-    s = add_changed(s, parent, it.parent_sub)
+    s = add_changed(s, parent, itm(it, :parent_sub))
 
     parent_deleted =
       case b.item do
         nil -> false
-        pid -> item(s, pid).deleted
+        pid -> itm(item(s, pid), :deleted)
       end
 
     s =
-      if parent_deleted or (it.parent_sub != nil and it.right != nil) do
-        delete(s, it.id)
+      if parent_deleted or (itm(it, :parent_sub) != nil and itm(it, :right) != nil) do
+        delete(s, itm(it, :id))
       else
         s
       end
 
-    {s, it.id}
+    {s, itm(it, :id)}
   end
 
   defp leftmost(_s, nil), do: nil
 
   defp leftmost(s, id) do
     case item(s, id) do
-      %{left: nil} -> id
-      %{left: l} -> leftmost(s, l)
+      itm(left: nil) -> id
+      itm(left: l) -> leftmost(s, l)
     end
   end
 
@@ -763,7 +761,7 @@ defmodule Yex.Pure.Store do
   defp resolve_conflicts(_items, _s, r, left, _step, _reset, _seen, _c, _org, _ro, r), do: left
 
   defp resolve_conflicts(items, s, o, left, step, reset, seen, c, org, ro, r) do
-    %{^o => %{id: {oc, _}, origin: oorg, right_origin: oro, right: next}} = items
+    %{^o => itm(id: {oc, _}, origin: oorg, right_origin: oro, right: next)} = items
     step1 = step + 1
 
     cond do
@@ -791,7 +789,7 @@ defmodule Yex.Pure.Store do
   defp resolve_conflicts_m(_items, _s, r, left, _step, _reset, _seen, _c, _org, _ro, r), do: left
 
   defp resolve_conflicts_m(items, s, o, left, step, reset, seen, c, org, ro, r) do
-    %{^o => %{id: {oc, _}, origin: oorg, right_origin: oro, right: next}} = items
+    %{^o => itm(id: {oc, _}, origin: oorg, right_origin: oro, right: next)} = items
     seen = Map.put(seen, o, step)
 
     cond do
@@ -827,7 +825,7 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  defp integrate_content(s, %{content: {:type, kind, tag}, id: id}) do
+  defp integrate_content(s, itm(content: {:type, kind, tag}, id: id)) do
     bid = {:item, id}
 
     case branch(s, bid) do
@@ -836,17 +834,17 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  defp integrate_content(s, %{content: {:doc, guid, opts}, id: id}) do
+  defp integrate_content(s, itm(content: {:doc, guid, opts}, id: id)) do
     Yex.Pure.Subdocs.integrate(s, id, guid, opts)
   end
 
-  defp integrate_content(s, %{content: {:deleted}, id: {c, k}, len: len}) do
+  defp integrate_content(s, itm(content: {:deleted}, id: {c, k}, len: len)) do
     # ContentDeleted integrates as a deletion
     s = add_to_ds(s, c, k, len) |> note_deleted(c, k, len)
-    update_item(s, {c, k}, &%{&1 | deleted: true})
+    update_item(s, {c, k}, &itm(&1, deleted: true))
   end
 
-  defp integrate_content(s, %{content: {:format, _, _}, parent: p}) do
+  defp integrate_content(s, itm(content: {:format, _, _}, parent: p)) do
     case s.txn do
       nil -> s
       t -> %{s | txn: %{t | format_cleanup: MapSet.put(t.format_cleanup, p)}}
@@ -862,30 +860,30 @@ defmodule Yex.Pure.Store do
   def delete(s, id) do
     it = item(s, id)
 
-    if it.deleted do
+    if itm(it, :deleted) do
       s
     else
-      s = if it.parent_sub == nil, do: clear_marks(s, it.parent), else: s
+      s = if itm(it, :parent_sub) == nil, do: clear_marks(s, itm(it, :parent)), else: s
 
       s =
-        if countable?(it) and it.parent_sub == nil do
-          update_branch(s, it.parent, fn b ->
-            %{b | len: b.len - it.len, ilen: b.ilen - Yex.Pure.Text.index_len(s, it)}
+        if countable?(it) and itm(it, :parent_sub) == nil do
+          update_branch(s, itm(it, :parent), fn b ->
+            %{b | len: b.len - itm(it, :len), ilen: b.ilen - Yex.Pure.Text.index_len(s, it)}
           end)
         else
           s
         end
 
-      {c, k} = it.id
-      s = put_item(note_deleted(s, c, k, it.len), %{it | deleted: true})
-      {c, k} = it.id
-      s = add_to_ds(s, c, k, it.len)
-      s = add_changed(s, it.parent, it.parent_sub)
+      {c, k} = itm(it, :id)
+      s = put_item(note_deleted(s, c, k, itm(it, :len)), itm(it, deleted: true))
+      {c, k} = itm(it, :id)
+      s = add_to_ds(s, c, k, itm(it, :len))
+      s = add_changed(s, itm(it, :parent), itm(it, :parent_sub))
       delete_content(s, it)
     end
   end
 
-  defp delete_content(s, %{content: {:type, _, _}, id: id}) do
+  defp delete_content(s, itm(content: {:type, _, _}, id: id)) do
     bid = {:item, id}
 
     case branch(s, bid) do
@@ -898,7 +896,7 @@ defmodule Yex.Pure.Store do
 
         s =
           Enum.reduce(b.map, s, fn {_k, iid}, s ->
-            if item(s, iid).deleted, do: s, else: delete(s, iid)
+            if itm(item(s, iid), :deleted), do: s, else: delete(s, iid)
           end)
 
         case s.txn do
@@ -908,15 +906,15 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  defp delete_content(s, %{content: {:doc, _, _}, id: id}), do: Yex.Pure.Subdocs.delete(s, id)
+  defp delete_content(s, itm(content: {:doc, _, _}, id: id)), do: Yex.Pure.Subdocs.delete(s, id)
   defp delete_content(s, _), do: s
 
   defp walk_delete(s, nil), do: s
 
   defp walk_delete(s, id) do
     it = item(s, id)
-    s = if it.deleted, do: s, else: delete(s, id)
-    walk_delete(s, item(s, id).right)
+    s = if itm(it, :deleted), do: s, else: delete(s, id)
+    walk_delete(s, itm(item(s, id), :right))
   end
 
   # ---------------------------------------------------------------- transaction bookkeeping
@@ -945,7 +943,7 @@ defmodule Yex.Pure.Store do
 
         {c, k} = pid ->
           k >= Map.get(t.before_state, c, 0) or
-            (find_start(s, pid) && item(s, find_start(s, pid)).deleted)
+            (find_start(s, pid) && itm(item(s, find_start(s, pid)), :deleted))
       end
 
     if created_here do
@@ -1036,7 +1034,7 @@ defmodule Yex.Pure.Store do
       ranges =
         ClockIndex.fold_desc(idx, nil, [], fn k, acc ->
           case items do
-            %{{^client, ^k} => %{deleted: true, len: len}} ->
+            %{{^client, ^k} => itm(deleted: true, len: len)} ->
               case acc do
                 [{pk, pl} | rest] when k + len == pk -> {:cont, [{k, pl + len} | rest]}
                 _ -> {:cont, [{k, len} | acc]}
@@ -1074,7 +1072,7 @@ defmodule Yex.Pure.Store do
       it = item(s, sid)
 
       s =
-        if k + it.len > end_clock do
+        if k + itm(it, :len) > end_clock do
           {s, _l, _r} = split_item(s, it, end_clock - k)
           s
         else
@@ -1084,7 +1082,7 @@ defmodule Yex.Pure.Store do
       it = item(s, sid)
       s = fun.(s, it)
       # the struct may have been replaced (gc) but its start stays
-      len = (Map.get(s.items, sid) || it).len
+      len = itm(Map.get(s.items, sid) || it, :len)
       next = {c, k + len}
       if find_start(s, next) == next, do: iter_from(s, next, end_clock, fun), else: s
     end
@@ -1112,13 +1110,13 @@ defmodule Yex.Pure.Store do
           it = item(s, sid)
 
           s =
-            if it.deleted and it.content != {:gc} and not it.keep do
+            if itm(it, :deleted) and itm(it, :content) != {:gc} and not itm(it, :keep) do
               gc_item(s, it, false)
             else
               s
             end
 
-          next = k + it.len
+          next = k + itm(it, :len)
           if next < end_clock, do: gc_range(s, client, next, end_clock), else: s
         end
     end
@@ -1126,22 +1124,24 @@ defmodule Yex.Pure.Store do
 
   def gc_item(s, it, parent_gcd) do
     s = gc_content(s, it)
-    it = item(s, it.id)
+    it = item(s, itm(it, :id))
 
     if parent_gcd do
-      put_item(s, %{
-        it
-        | content: {:gc},
+      put_item(
+        s,
+        itm(it,
+          content: {:gc},
           parent: nil,
           parent_sub: nil,
           left: nil,
           right: nil,
           origin: nil,
           right_origin: nil
-      })
+        )
+      )
       |> detach_gc(it)
     else
-      put_item(s, %{it | content: {:deleted}})
+      put_item(s, itm(it, content: {:deleted}))
     end
   end
 
@@ -1149,7 +1149,7 @@ defmodule Yex.Pure.Store do
   # (replaceStruct keeps positions), so we leave pointers untouched except the content.
   defp detach_gc(s, _it), do: s
 
-  defp gc_content(s, %{content: {:type, _, _}, id: id}) do
+  defp gc_content(s, itm(content: {:type, _, _}, id: id)) do
     bid = {:item, id}
 
     case branch(s, bid) do
@@ -1179,20 +1179,20 @@ defmodule Yex.Pure.Store do
         s
 
       it ->
-        next = Map.get(it, dir)
+        next = if dir == :left, do: itm(it, :left), else: itm(it, :right)
 
         s =
           cond do
-            it.content == {:gc} ->
+            itm(it, :content) == {:gc} ->
               s
 
-            it.deleted ->
+            itm(it, :deleted) ->
               gc_item(s, it, true)
 
             true ->
               gc_item(
-                note_deleted(s, elem(it.id, 0), elem(it.id, 1), it.len),
-                %{it | deleted: true},
+                note_deleted(s, elem(itm(it, :id), 0), elem(itm(it, :id), 1), itm(it, :len)),
+                itm(it, deleted: true),
                 true
               )
           end
@@ -1207,7 +1207,7 @@ defmodule Yex.Pure.Store do
 
     case s.items do
       # an item can only merge into its left neighbour if that is its origin (see mergeable?/2)
-      %{^id => %{content: c, origin: o}} when c != {:gc} and o != prev -> s
+      %{^id => itm(content: c, origin: o)} when c != {:gc} and o != prev -> s
       %{^id => _} when clock > 0 -> do_try_merge_left(s, id)
       _ -> s
     end
@@ -1217,9 +1217,9 @@ defmodule Yex.Pure.Store do
     # the list neighbour is almost always the clock neighbour: skip the index lookup
     lid =
       case s.items do
-        %{^id => %{left: {^client, lk} = l}} ->
+        %{^id => itm(left: {^client, lk} = l)} ->
           case s.items do
-            %{^l => %{len: ll}} when lk + ll == clock -> l
+            %{^l => itm(len: ll)} when lk + ll == clock -> l
             _ -> find_start(s, {client, clock - 1})
           end
 
@@ -1236,29 +1236,33 @@ defmodule Yex.Pure.Store do
         right = item(s, id)
 
         if mergeable?(left, right) do
-          merged = %{
-            left
-            | len: left.len + right.len,
-              content: Content.merge(left.content, right.content),
-              ulen: if(left[:ulen] && right[:ulen], do: left.ulen + right.ulen, else: nil),
-              right: right.right,
-              keep: left.keep or right.keep
-          }
+          merged =
+            itm(left,
+              len: itm(left, :len) + itm(right, :len),
+              content: Content.merge(itm(left, :content), itm(right, :content)),
+              ulen:
+                if(itm(left, :ulen) && itm(right, :ulen),
+                  do: itm(left, :ulen) + itm(right, :ulen),
+                  else: nil
+                ),
+              right: itm(right, :right),
+              keep: itm(left, :keep) or itm(right, :keep)
+            )
 
           s = s |> remove_struct(id) |> put_item(merged)
 
           s =
-            case right.right do
+            case itm(right, :right) do
               nil -> s
-              rr when merged.content != {:gc} -> put_item(s, %{item(s, rr) | left: lid})
+              rr when itm(merged, :content) != {:gc} -> put_item(s, itm(item(s, rr), left: lid))
               _ -> s
             end
 
           s =
-            if right.parent_sub != nil and right.parent != nil do
-              update_branch(s, right.parent, fn b ->
-                if Map.get(b.map, right.parent_sub) == id,
-                  do: %{b | map: Map.put(b.map, right.parent_sub, lid)},
+            if itm(right, :parent_sub) != nil and itm(right, :parent) != nil do
+              update_branch(s, itm(right, :parent), fn b ->
+                if Map.get(b.map, itm(right, :parent_sub)) == id,
+                  do: %{b | map: Map.put(b.map, itm(right, :parent_sub), lid)},
                   else: b
               end)
             else
@@ -1272,14 +1276,15 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  defp mergeable?(%{content: {:gc}}, %{content: {:gc}}), do: true
-  defp mergeable?(%{content: {:gc}}, _), do: false
-  defp mergeable?(_, %{content: {:gc}}), do: false
+  defp mergeable?(itm(content: {:gc}), itm(content: {:gc})), do: true
+  defp mergeable?(itm(content: {:gc}), _), do: false
+  defp mergeable?(_, itm(content: {:gc})), do: false
 
   defp mergeable?(l, r) do
-    r.origin == last_id(l) and l.right == r.id and l.right_origin == r.right_origin and
-      l.deleted == r.deleted and l.redone == nil and r.redone == nil and
-      l.parent == r.parent and l.parent_sub == r.parent_sub and
-      Content.mergeable?(l.content, r.content)
+    itm(r, :origin) == last_id(l) and itm(l, :right) == itm(r, :id) and
+      itm(l, :right_origin) == itm(r, :right_origin) and
+      itm(l, :deleted) == itm(r, :deleted) and itm(l, :redone) == nil and itm(r, :redone) == nil and
+      itm(l, :parent) == itm(r, :parent) and itm(l, :parent_sub) == itm(r, :parent_sub) and
+      Content.mergeable?(itm(l, :content), itm(r, :content))
   end
 end

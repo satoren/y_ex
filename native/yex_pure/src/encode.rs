@@ -4,6 +4,7 @@
 use crate::any;
 use crate::atoms;
 use crate::decode::wrap;
+use crate::item;
 use crate::json;
 use crate::writer;
 use crate::{Fallback, R};
@@ -35,13 +36,6 @@ fn encode_structs_v1_dirty<'a>(
 
 struct Ctx<'a> {
     env: Env<'a>,
-    nil: Term<'a>,
-    k_len: Term<'a>,
-    k_origin: Term<'a>,
-    k_right_origin: Term<'a>,
-    k_parent: Term<'a>,
-    k_parent_sub: Term<'a>,
-    k_content: Term<'a>,
 }
 
 fn encode<'a>(
@@ -50,16 +44,7 @@ fn encode<'a>(
     index: Term<'a>,
     clients: &[(u64, u64, u64)],
 ) -> R<Term<'a>> {
-    let cx = Ctx {
-        env,
-        nil: atoms::nil().encode(env),
-        k_len: atoms::len().encode(env),
-        k_origin: atoms::origin().encode(env),
-        k_right_origin: atoms::right_origin().encode(env),
-        k_parent: atoms::parent().encode(env),
-        k_parent_sub: atoms::parent_sub().encode(env),
-        k_content: atoms::content().encode(env),
-    };
+    let cx = Ctx { env };
     let mut out: Vec<u8> = Vec::with_capacity(1024);
     writer::var_uint(&mut out, clients.len() as u64);
     let mut body: Vec<u8> = Vec::with_capacity(1024);
@@ -69,10 +54,8 @@ fn encode<'a>(
         let mut count: u64 = 0;
         let mut pos = clock;
         for (k, it) in list {
-            let len: u64 = it
-                .map_get(cx.k_len)
-                .and_then(|l| l.decode())
-                .map_err(|_| Fallback)?;
+            let it = item::rec(it)?;
+            let len = it.len()?;
             if k + len <= pos {
                 continue;
             }
@@ -143,9 +126,38 @@ pub fn client_structs<'a>(
         if v.len() != n {
             return Err(Fallback);
         }
-        v.sort_unstable_by_key(|e| e.0);
+        sort_by_clock(v);
     }
     Ok(out)
+}
+
+/// Sorts `(clock, item)` pairs by clock. Starts are dense (each struct covers its
+/// clocks), so a direct-address pass over the clock span usually replaces the sort.
+fn sort_by_clock(v: &mut Vec<(u64, Term<'_>)>) {
+    if v.len() < 64 {
+        v.sort_unstable_by_key(|e| e.0);
+        return;
+    }
+    let (mut lo, mut hi) = (u64::MAX, 0);
+    for e in v.iter() {
+        lo = lo.min(e.0);
+        hi = hi.max(e.0);
+    }
+    let span = (hi - lo + 1) as usize;
+    if span > 8 * v.len() {
+        v.sort_unstable_by_key(|e| e.0);
+        return;
+    }
+    let mut slots: Vec<Option<Term<'_>>> = vec![None; span];
+    for e in v.iter() {
+        slots[(e.0 - lo) as usize] = Some(e.1);
+    }
+    v.clear();
+    for (i, t) in slots.into_iter().enumerate() {
+        if let Some(t) = t {
+            v.push((lo + i as u64, t));
+        }
+    }
 }
 
 /// Number of struct starts >= `lo` of `client` in its ClockIndex.
@@ -219,33 +231,33 @@ fn write_id(out: &mut Vec<u8>, t: Term) -> R<()> {
 fn write_item<'a>(
     cx: &Ctx<'a>,
     out: &mut Vec<u8>,
-    it: Term<'a>,
+    it: item::Rec<'a>,
     client: u64,
     clock: u64,
     len: u64,
     offset: u64,
 ) -> R<()> {
     let env = cx.env;
-    let get = |k: Term<'a>| it.map_get(k).map_err(|_| Fallback);
-    let content = get(cx.k_content)?;
-    let c = get_tuple(content).map_err(|_| Fallback)?;
+    let content = it.get(item::CONTENT);
+    let (ca, cn) = item::small_tuple(content).ok_or(Fallback)?;
+    let c = &ca[..cn];
     if c.is_empty() {
         return Err(Fallback);
     }
     let ctag = c[0];
 
-    if ctag == atoms::gc().encode(env) {
+    if atoms::gc() == ctag {
         out.push(0);
         writer::var_uint(out, len - offset);
         return Ok(());
     }
 
-    let origin = get(cx.k_origin)?;
-    let right_origin = get(cx.k_right_origin)?;
-    let parent_sub = get(cx.k_parent_sub)?;
-    let has_origin = offset > 0 || origin != cx.nil;
-    let has_ro = right_origin != cx.nil;
-    let has_ps = parent_sub != cx.nil;
+    let origin = it.get(item::ORIGIN);
+    let right_origin = it.get(item::RIGHT_ORIGIN);
+    let parent_sub = it.get(item::PARENT_SUB);
+    let has_origin = offset > 0 || atoms::nil() != origin;
+    let has_ro = atoms::nil() != right_origin;
+    let has_ps = atoms::nil() != parent_sub;
 
     let cref = content_ref(env, ctag)?;
     let info = cref
@@ -265,8 +277,8 @@ fn write_item<'a>(
     }
 
     if !has_origin && !has_ro {
-        let parent = get(cx.k_parent)?;
-        if parent == cx.nil {
+        let parent = it.get(item::PARENT);
+        if atoms::nil() == parent {
             // parent lost (e.g. through gc), but the item is still referenced
             writer::var_uint(out, 1);
             writer::var_bytes(out, b"");
@@ -275,11 +287,11 @@ fn write_item<'a>(
             if p.len() != 2 {
                 return Err(Fallback);
             }
-            if p[0] == atoms::root().encode(env) {
+            if atoms::root() == p[0] {
                 let name: Binary = p[1].decode().map_err(|_| Fallback)?;
                 writer::var_uint(out, 1);
                 writer::var_bytes(out, name.as_slice());
-            } else if p[0] == atoms::item().encode(env) || p[0] == atoms::id().encode(env) {
+            } else if atoms::item() == p[0] || atoms::id() == p[0] {
                 writer::var_uint(out, 0);
                 write_id(out, p[1])?;
             } else {
@@ -292,29 +304,29 @@ fn write_item<'a>(
         }
     }
 
-    write_content(env, out, ctag, &c, len, offset)
+    write_content(env, out, ctag, c, len, offset)
 }
 
-pub fn content_ref<'a>(env: Env<'a>, t: Term<'a>) -> R<u8> {
-    Ok(if t == atoms::string().encode(env) {
+pub fn content_ref<'a>(_env: Env<'a>, t: Term<'a>) -> R<u8> {
+    Ok(if atoms::string() == t {
         4
-    } else if t == atoms::any().encode(env) {
+    } else if atoms::any() == t {
         8
-    } else if t == atoms::deleted().encode(env) {
+    } else if atoms::deleted() == t {
         1
-    } else if t == atoms::type_().encode(env) {
+    } else if atoms::type_() == t {
         7
-    } else if t == atoms::format().encode(env) {
+    } else if atoms::format() == t {
         6
-    } else if t == atoms::json().encode(env) {
+    } else if atoms::json() == t {
         2
-    } else if t == atoms::binary().encode(env) {
+    } else if atoms::binary() == t {
         3
-    } else if t == atoms::embed().encode(env) {
+    } else if atoms::embed() == t {
         5
-    } else if t == atoms::doc().encode(env) {
+    } else if atoms::doc() == t {
         9
-    } else if t == atoms::move_().encode(env) {
+    } else if atoms::move_() == t {
         11
     } else {
         return Err(Fallback);
@@ -330,9 +342,9 @@ fn write_content<'a>(
     offset: u64,
 ) -> R<()> {
     let arity = c.len();
-    if ctag == atoms::deleted().encode(env) {
+    if atoms::deleted() == ctag {
         writer::var_uint(out, len - offset);
-    } else if ctag == atoms::string().encode(env) && arity == 2 {
+    } else if atoms::string() == ctag && arity == 2 {
         let s: Binary = c[1].decode().map_err(|_| Fallback)?;
         let s = s.as_slice();
         if offset == 0 {
@@ -349,12 +361,11 @@ fn write_content<'a>(
                 }
             }
         }
-    } else if (ctag == atoms::any().encode(env) || ctag == atoms::json().encode(env)) && arity == 2
-    {
+    } else if (atoms::any() == ctag || atoms::json() == ctag) && arity == 2 {
         let n = c[1].list_length().map_err(|_| Fallback)? as u64;
         let skip = offset.min(n);
         writer::var_uint(out, n - skip);
-        let is_any = ctag == atoms::any().encode(env);
+        let is_any = atoms::any() == ctag;
         for el in c[1]
             .into_list_iterator()
             .map_err(|_| Fallback)?
@@ -370,26 +381,26 @@ fn write_content<'a>(
         }
     } else if offset > 0 {
         return Err(Fallback);
-    } else if ctag == atoms::type_().encode(env) && arity == 3 {
+    } else if atoms::type_() == ctag && arity == 3 {
         write_type(env, out, c[1], c[2])?;
-    } else if ctag == atoms::format().encode(env) && arity == 3 {
+    } else if atoms::format() == ctag && arity == 3 {
         let k: Binary = c[1].decode().map_err(|_| Fallback)?;
         writer::var_bytes(out, k.as_slice());
         let mut j = Vec::new();
         json::encode_top(&mut j, c[2])?;
         writer::var_bytes(out, &j);
-    } else if ctag == atoms::binary().encode(env) && arity == 2 {
+    } else if atoms::binary() == ctag && arity == 2 {
         let b: Binary = c[1].decode().map_err(|_| Fallback)?;
         writer::var_bytes(out, b.as_slice());
-    } else if ctag == atoms::embed().encode(env) && arity == 2 {
+    } else if atoms::embed() == ctag && arity == 2 {
         let mut j = Vec::new();
         json::encode_top(&mut j, c[1])?;
         writer::var_bytes(out, &j);
-    } else if ctag == atoms::doc().encode(env) && arity == 3 {
+    } else if atoms::doc() == ctag && arity == 3 {
         let g: Binary = c[1].decode().map_err(|_| Fallback)?;
         writer::var_bytes(out, g.as_slice());
         any::write(out, c[2])?;
-    } else if ctag == atoms::move_().encode(env) && arity == 2 {
+    } else if atoms::move_() == ctag && arity == 2 {
         let b: Binary = c[1].decode().map_err(|_| Fallback)?;
         out.extend_from_slice(b.as_slice());
     } else {
@@ -398,35 +409,27 @@ fn write_content<'a>(
     Ok(())
 }
 
-fn write_type<'a>(env: Env<'a>, out: &mut Vec<u8>, kind: Term<'a>, tag: Term<'a>) -> R<()> {
-    let nil = atoms::nil().encode(env);
-    if kind == atoms::xml_hook().encode(env) && tag == nil {
+fn write_type<'a>(_env: Env<'a>, out: &mut Vec<u8>, kind: Term<'a>, tag: Term<'a>) -> R<()> {
+    if atoms::xml_hook() == kind && atoms::nil() == tag {
         writer::var_uint(out, 5);
-    } else if kind == atoms::xml_element().encode(env) || kind == atoms::xml_hook().encode(env) {
+    } else if atoms::xml_element() == kind || atoms::xml_hook() == kind {
         let t: Binary = tag.decode().map_err(|_| Fallback)?;
-        writer::var_uint(
-            out,
-            if kind == atoms::xml_element().encode(env) {
-                3
-            } else {
-                5
-            },
-        );
+        writer::var_uint(out, if atoms::xml_element() == kind { 3 } else { 5 });
         writer::var_bytes(out, t.as_slice());
-    } else if kind == atoms::weak_link().encode(env) {
+    } else if atoms::weak_link() == kind {
         let t: Binary = tag.decode().map_err(|_| Fallback)?;
         writer::var_uint(out, 7);
         out.extend_from_slice(t.as_slice());
     } else {
-        let r = if kind == atoms::array().encode(env) {
+        let r = if atoms::array() == kind {
             0
-        } else if kind == atoms::map().encode(env) {
+        } else if atoms::map() == kind {
             1
-        } else if kind == atoms::text().encode(env) {
+        } else if atoms::text() == kind {
             2
-        } else if kind == atoms::xml_fragment().encode(env) {
+        } else if atoms::xml_fragment() == kind {
             4
-        } else if kind == atoms::xml_text().encode(env) {
+        } else if atoms::xml_text() == kind {
             6
         } else {
             15

@@ -11,6 +11,7 @@ mod atoms;
 mod decode;
 mod ds;
 mod encode;
+mod item;
 mod json;
 mod load;
 mod reader;

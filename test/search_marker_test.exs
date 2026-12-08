@@ -188,7 +188,7 @@ defmodule Yex.Pure.SearchMarkerTest do
           for i <- [0, div(len, 3), len - 1], i >= 0 and i < len do
             {ia, oa} = Yex.Pure.Types.list_get(a, @abid, i)
             {ib, ob} = Yex.Pure.Types.list_get(%{b | marks: %{}}, @abid, i)
-            assert {ia.id, oa} == {ib.id, ob}, "seed #{seed} step #{step}"
+            assert {elem(ia, 1), oa} == {elem(ib, 1), ob}, "seed #{seed} step #{step}"
           end
 
           {a, b, other}

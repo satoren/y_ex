@@ -2,18 +2,19 @@ defmodule Yex.Pure.Text do
   @moduledoc false
   # Port of yrs `types/text.rs` (rich text over the item list).
   alias Yex.Pure.{Store, Content, Types}
+  import Yex.Pure.Item
 
   # pos: %{left, right, index, attrs}
 
   # ------------------------------------------------------------------ measuring
 
-  def index_len(%{offset_kind: :utf16}, it), do: it.len
+  def index_len(%{offset_kind: :utf16}, it), do: itm(it, :len)
 
   def index_len(s, it) do
     case it do
-      %{content: {:string, _}, ulen: n} when is_integer(n) -> n
-      %{content: {:string, u}} -> str_len(s, u)
-      _ -> it.len
+      itm(content: {:string, _}, ulen: n) when is_integer(n) -> n
+      itm(content: {:string, u}) -> str_len(s, u)
+      _ -> itm(it, :len)
     end
   end
 
@@ -56,11 +57,11 @@ defmodule Yex.Pure.Text do
 
     acc =
       case it do
-        %{deleted: false, content: {:string, u}} -> [u | acc]
+        itm(deleted: false, content: {:string, u}) -> [u | acc]
         _ -> acc
       end
 
-    collect_str(s, it.right, acc)
+    collect_str(s, itm(it, :right), acc)
   end
 
   # ------------------------------------------------------------------ positions
@@ -88,7 +89,7 @@ defmodule Yex.Pure.Text do
       case {lo, hi} do
         {_, nil} -> nil
         {{lvi, _, _}, {hvi, _, _}} when index - lvi <= hvi - index -> nil
-        {_, {hvi, id, attrs}} -> walk_back(s, Store.item(s, id).left, hvi, index, attrs)
+        {_, {hvi, id, attrs}} -> walk_back(s, itm(Store.item(s, id), :left), hvi, index, attrs)
       end
 
     cond do
@@ -97,7 +98,7 @@ defmodule Yex.Pure.Text do
 
       lo != nil ->
         {vi, id, attrs} = lo
-        {%{left: Store.item(s, id).left, right: id, index: vi, attrs: attrs}, index - vi}
+        {%{left: itm(Store.item(s, id), :left), right: id, index: vi, attrs: attrs}, index - vi}
 
       true ->
         {%{left: nil, right: Store.branch(s, bid).start, index: 0, attrs: %{}}, index}
@@ -112,18 +113,18 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, id)
 
     cond do
-      it.deleted ->
-        walk_back(s, it.left, vi, index, attrs)
+      itm(it, :deleted) ->
+        walk_back(s, itm(it, :left), vi, index, attrs)
 
-      match?({:format, _, _}, it.content) ->
+      match?({:format, _, _}, itm(it, :content)) ->
         nil
 
       true ->
         start = vi - index_len(s, it)
 
         if start < index,
-          do: {%{left: it.left, right: id, index: start, attrs: attrs}, index - start},
-          else: walk_back(s, it.left, start, index, attrs)
+          do: {%{left: itm(it, :left), right: id, index: start, attrs: attrs}, index - start},
+          else: walk_back(s, itm(it, :left), start, index, attrs)
     end
   end
 
@@ -138,11 +139,11 @@ defmodule Yex.Pure.Text do
 
     {s, pos, remaining} =
       cond do
-        it.deleted ->
+        itm(it, :deleted) ->
           {s, pos, remaining}
 
-        match?({:format, _, _}, it.content) ->
-          {:format, k, v} = it.content
+        match?({:format, _, _}, itm(it, :content)) ->
+          {:format, k, v} = itm(it, :content)
           {s, %{pos | attrs: update_attrs(pos.attrs, k, v)}, remaining}
 
         true ->
@@ -150,21 +151,21 @@ defmodule Yex.Pure.Text do
 
           if remaining < clen do
             off =
-              case it.content do
+              case itm(it, :content) do
                 {:string, u} -> block_offset(s, u, remaining)
                 _ -> remaining
               end
 
             {s, _l, _r} = Store.split_item(s, it, off)
             # visible units actually passed (less than asked inside a multi-byte char)
-            {s, %{pos | index: pos.index + index_len(s, Store.item(s, it.id))}, 0}
+            {s, %{pos | index: pos.index + index_len(s, Store.item(s, itm(it, :id)))}, 0}
           else
             {s, %{pos | index: pos.index + clen}, remaining - clen}
           end
       end
 
     it = Store.item(s, pos.right)
-    find_next(s, %{pos | left: pos.right, right: it.right}, remaining)
+    find_next(s, %{pos | left: pos.right, right: itm(it, :right)}, remaining)
   end
 
   defp update_attrs(attrs, k, nil), do: Map.delete(attrs, k)
@@ -176,10 +177,10 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, pos.right)
 
     pos =
-      if not it.deleted do
-        case it.content do
-          {:string, _} -> %{pos | index: pos.index + it.len}
-          {:embed, _} -> %{pos | index: pos.index + it.len}
+      if not itm(it, :deleted) do
+        case itm(it, :content) do
+          {:string, _} -> %{pos | index: pos.index + itm(it, :len)}
+          {:embed, _} -> %{pos | index: pos.index + itm(it, :len)}
           {:format, k, v} -> %{pos | attrs: update_attrs(pos.attrs, k, v)}
           _ -> pos
         end
@@ -187,7 +188,7 @@ defmodule Yex.Pure.Text do
         pos
       end
 
-    %{pos | left: pos.right, right: it.right}
+    %{pos | left: pos.right, right: itm(it, :right)}
   end
 
   # ------------------------------------------------------------------ operations
@@ -246,7 +247,7 @@ defmodule Yex.Pure.Text do
   defp skip_deleted(_s, %{right: nil} = pos), do: pos
 
   defp skip_deleted(s, pos) do
-    if Store.item(s, pos.right).deleted, do: skip_deleted(s, forward(s, pos)), else: pos
+    if itm(Store.item(s, pos.right), :deleted), do: skip_deleted(s, forward(s, pos)), else: pos
   end
 
   defp insert_at(s, bid, pos, input, attrs) do
@@ -265,11 +266,11 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, pos.right)
 
     cond do
-      it.deleted ->
+      itm(it, :deleted) ->
         minimize_attr_changes(s, forward(s, pos), attrs)
 
-      match?({:format, _, _}, it.content) ->
-        {:format, k, v} = it.content
+      match?({:format, _, _}, itm(it, :content)) ->
+        {:format, k, v} = itm(it, :content)
 
         if Map.has_key?(attrs, k) and Map.get(attrs, k) == v,
           do: minimize_attr_changes(s, forward(s, pos), attrs),
@@ -310,11 +311,11 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, pos.right)
 
     cond do
-      it.deleted ->
+      itm(it, :deleted) ->
         skip_negated(s, forward(s, pos), neg)
 
-      match?({:format, _, _}, it.content) ->
-        {:format, k, v} = it.content
+      match?({:format, _, _}, itm(it, :content)) ->
+        {:format, k, v} = itm(it, :content)
 
         if Map.has_key?(neg, k) and Map.get(neg, k) == v,
           do: skip_negated(s, forward(s, pos), Map.delete(neg, k)),
@@ -375,14 +376,14 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, pos.right)
 
     {s, remaining} =
-      if (not it.deleted and match?({k, _} when k in [:string, :embed], it.content)) or
-           (not it.deleted and match?({:type, _, _}, it.content)) do
+      if (not itm(it, :deleted) and match?({k, _} when k in [:string, :embed], itm(it, :content))) or
+           (not itm(it, :deleted) and match?({:type, _, _}, itm(it, :content))) do
         clen = index_len(s, it)
 
         {s, remaining} =
           if remaining < clen do
             off =
-              case it.content do
+              case itm(it, :content) do
                 {:string, u} -> block_offset(s, u, remaining)
                 _ -> remaining
               end
@@ -393,7 +394,7 @@ defmodule Yex.Pure.Text do
             {s, remaining - clen}
           end
 
-        {Store.delete(s, it.id), remaining}
+        {Store.delete(s, itm(it, :id)), remaining}
       else
         {s, remaining}
       end
@@ -411,18 +412,18 @@ defmodule Yex.Pure.Text do
   defp advance_end(s, id, attrs) do
     it = Store.item(s, id)
 
-    case it.content do
+    case itm(it, :content) do
       {:string, _} ->
         {id, attrs}
 
       {:embed, _} ->
         {id, attrs}
 
-      {:format, k, v} when not it.deleted ->
-        advance_end(s, it.right, update_attrs(attrs, k, v))
+      {:format, k, v} when not itm(it, :deleted) ->
+        advance_end(s, itm(it, :right), update_attrs(attrs, k, v))
 
       _ ->
-        advance_end(s, it.right, attrs)
+        advance_end(s, itm(it, :right), attrs)
     end
   end
 
@@ -434,14 +435,14 @@ defmodule Yex.Pure.Text do
 
     s =
       case it do
-        %{deleted: false, content: {:format, k, v}} ->
+        itm(deleted: false, content: {:format, k, v}) ->
           if Map.get(ea, k) != v or Map.get(sa, k) == v, do: Store.delete(s, start), else: s
 
         _ ->
           s
       end
 
-    clean_between(s, it.right, end_id, sa, ea)
+    clean_between(s, itm(it, :right), end_id, sa, ea)
   end
 
   def format(s, bid, index, len, attrs) do
@@ -461,22 +462,22 @@ defmodule Yex.Pure.Text do
 
   defp format_loop(s, pos, len, attrs, neg) do
     it = Store.item(s, pos.right)
-    valid_target = it.deleted or match?({:format, _, _}, it.content)
+    valid_target = itm(it, :deleted) or match?({:format, _, _}, itm(it, :content))
 
     if not (len > 0 or (neg != %{} and valid_target)) do
       {s, pos, neg}
     else
       cond do
-        it.deleted ->
+        itm(it, :deleted) ->
           format_loop(s, forward(s, pos), len, attrs, neg)
 
-        match?({:format, _, _}, it.content) ->
-          {:format, k, v} = it.content
+        match?({:format, _, _}, itm(it, :content)) ->
+          {:format, k, v} = itm(it, :content)
 
           {s, neg} =
             if Map.has_key?(attrs, k) do
               neg = if Map.get(attrs, k) == v, do: Map.delete(neg, k), else: Map.put(neg, k, v)
-              {Store.delete(s, it.id), neg}
+              {Store.delete(s, itm(it, :id)), neg}
             else
               {s, neg}
             end
@@ -488,7 +489,7 @@ defmodule Yex.Pure.Text do
 
           if len < clen do
             off =
-              case it.content do
+              case itm(it, :content) do
                 {:string, u} -> block_offset(s, u, len)
                 _ -> len
               end
@@ -595,29 +596,29 @@ defmodule Yex.Pure.Text do
   defp delta_loop(s, doc, id, attrs, buf, ops) do
     it = Store.item(s, id)
 
-    if it.deleted do
-      delta_loop(s, doc, it.right, attrs, buf, ops)
+    if itm(it, :deleted) do
+      delta_loop(s, doc, itm(it, :right), attrs, buf, ops)
     else
-      case it.content do
+      case itm(it, :content) do
         {:string, u} ->
-          delta_loop(s, doc, it.right, attrs, [u | buf], ops)
+          delta_loop(s, doc, itm(it, :right), attrs, [u | buf], ops)
 
         {:format, k, v} ->
           ops = pack(ops, buf, attrs)
-          delta_loop(s, doc, it.right, update_attrs(attrs, k, v), [], ops)
+          delta_loop(s, doc, itm(it, :right), update_attrs(attrs, k, v), [], ops)
 
         {:embed, v} ->
           ops = pack(ops, buf, attrs)
           op = with_attrs(%{insert: Types.out_any(v)}, attrs)
-          delta_loop(s, doc, it.right, attrs, [], [op | ops])
+          delta_loop(s, doc, itm(it, :right), attrs, [], [op | ops])
 
         {:type, _, _} ->
           ops = pack(ops, buf, attrs)
           op = with_attrs(%{insert: Types.out_value(s, doc, it)}, attrs)
-          delta_loop(s, doc, it.right, attrs, [], [op | ops])
+          delta_loop(s, doc, itm(it, :right), attrs, [], [op | ops])
 
         _ ->
-          delta_loop(s, doc, it.right, attrs, buf, ops)
+          delta_loop(s, doc, itm(it, :right), attrs, buf, ops)
       end
     end
   end
@@ -645,24 +646,26 @@ defmodule Yex.Pure.Text do
   defp raw_loop(s, id, attrs, buf, ops) do
     it = Store.item(s, id)
 
-    if it.deleted do
-      raw_loop(s, it.right, attrs, buf, ops)
+    if itm(it, :deleted) do
+      raw_loop(s, itm(it, :right), attrs, buf, ops)
     else
-      case it.content do
+      case itm(it, :content) do
         {:string, u} ->
-          raw_loop(s, it.right, attrs, [u | buf], ops)
+          raw_loop(s, itm(it, :right), attrs, [u | buf], ops)
 
         {:format, k, v} ->
-          raw_loop(s, it.right, update_attrs(attrs, k, v), [], raw_pack(ops, buf, attrs))
+          raw_loop(s, itm(it, :right), update_attrs(attrs, k, v), [], raw_pack(ops, buf, attrs))
 
         {:embed, v} ->
-          raw_loop(s, it.right, attrs, [], [{{:any, v}, attrs} | raw_pack(ops, buf, attrs)])
+          raw_loop(s, itm(it, :right), attrs, [], [{{:any, v}, attrs} | raw_pack(ops, buf, attrs)])
 
         {:type, _, _} ->
-          raw_loop(s, it.right, attrs, [], [{{:type, it.id}, attrs} | raw_pack(ops, buf, attrs)])
+          raw_loop(s, itm(it, :right), attrs, [], [
+            {{:type, itm(it, :id)}, attrs} | raw_pack(ops, buf, attrs)
+          ])
 
         _ ->
-          raw_loop(s, it.right, attrs, buf, ops)
+          raw_loop(s, itm(it, :right), attrs, buf, ops)
       end
     end
   end
@@ -686,8 +689,8 @@ defmodule Yex.Pure.Text do
     Enum.reverse(acc.ops)
   end
 
-  defp seen(nil, it), do: not it.deleted
-  defp seen(snap, it), do: Yex.Pure.Snapshot.visible?(snap, it.id)
+  defp seen(nil, it), do: not itm(it, :deleted)
+  defp seen(snap, it), do: Yex.Pure.Snapshot.visible?(snap, itm(it, :id))
 
   defp diff_loop(_s, _doc, nil, _hi, _lo, acc), do: acc
 
@@ -696,7 +699,7 @@ defmodule Yex.Pure.Text do
 
     acc =
       if seen(hi, it) or (lo != nil and seen(lo, it)) do
-        case it.content do
+        case itm(it, :content) do
           {:string, u} ->
             acc =
               cond do
@@ -704,10 +707,10 @@ defmodule Yex.Pure.Text do
                   acc
 
                 not seen(hi, it) ->
-                  %{diff_pack(acc) | ychange: {"removed", it.id}}
+                  %{diff_pack(acc) | ychange: {"removed", itm(it, :id)}}
 
                 lo != nil and not seen(lo, it) ->
-                  %{diff_pack(acc) | ychange: {"added", it.id}}
+                  %{diff_pack(acc) | ychange: {"added", itm(it, :id)}}
 
                 lo != nil and acc.ychange != nil ->
                   diff_pack(acc)
@@ -745,7 +748,7 @@ defmodule Yex.Pure.Text do
         acc
       end
 
-    diff_loop(s, doc, it.right, hi, lo, acc)
+    diff_loop(s, doc, itm(it, :right), hi, lo, acc)
   end
 
   defp diff_pack(%{buf: []} = acc), do: acc

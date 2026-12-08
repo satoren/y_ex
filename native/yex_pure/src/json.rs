@@ -288,11 +288,11 @@ fn encode(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
     let env = t.get_env();
     match t.get_type() {
         TermType::Atom => {
-            if t == atoms::nil().encode(env) || t == atoms::undefined().encode(env) {
+            if atoms::nil() == t || atoms::undefined() == t {
                 out.extend_from_slice(b"null")
-            } else if t == atoms::true_().encode(env) {
+            } else if atoms::true_() == t {
                 out.extend_from_slice(b"true")
-            } else if t == atoms::false_().encode(env) {
+            } else if atoms::false_() == t {
                 out.extend_from_slice(b"false")
             } else {
                 return Err(Fallback);
@@ -318,7 +318,7 @@ fn encode(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
         }
         TermType::Tuple => {
             let els = rustler::types::tuple::get_tuple(t).map_err(|_| Fallback)?;
-            if els.len() == 2 && els[0] == atoms::buffer().encode(env) {
+            if els.len() == 2 && atoms::buffer() == els[0] {
                 let b: Binary = els[1].decode().map_err(|_| Fallback)?;
                 out.push(b'[');
                 for (i, byte) in b.as_slice().iter().enumerate() {

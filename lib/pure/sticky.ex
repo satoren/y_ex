@@ -3,6 +3,7 @@ defmodule Yex.Pure.Sticky do
   # Port of yrs StickyIndex (Yjs RelativePosition). A sticky index is
   # {scope, assoc} with scope {:relative, id} | {:nested, id} | {:root, name}.
 
+  import Yex.Pure.Item
   alias Yex.Pure.{Content, Lib0, Store, Text, UpdateV2}
 
   # ------------------------------------------------------------------ creation
@@ -37,7 +38,7 @@ defmodule Yex.Pure.Sticky do
               {c, k} = id
 
               off =
-                case it.content do
+                case itm(it, :content) do
                   {:string, u} when s.offset_kind != :utf16 ->
                     Content.utf16_offset_for_bytes(u, rel)
 
@@ -61,7 +62,7 @@ defmodule Yex.Pure.Sticky do
       {c, k} = id
 
       off =
-        case it.content do
+        case itm(it, :content) do
           {:string, u} when s.offset_kind != :utf16 -> Content.utf16_offset_for_bytes(u, rel)
           _ -> rel
         end
@@ -77,7 +78,7 @@ defmodule Yex.Pure.Sticky do
 
   defp forward(s, id, rem) do
     it = Store.item(s, id)
-    visible = not it.deleted and Store.countable?(it)
+    visible = not itm(it, :deleted) and Store.countable?(it)
 
     cond do
       visible and rem > 0 ->
@@ -93,8 +94,8 @@ defmodule Yex.Pure.Sticky do
   end
 
   defp advance(s, it, rem) do
-    case it.right do
-      nil -> if rem > 0, do: :error, else: {:end, it.id}
+    case itm(it, :right) do
+      nil -> if rem > 0, do: :error, else: {:end, itm(it, :id)}
       r -> forward(s, r, rem)
     end
   end
@@ -113,14 +114,14 @@ defmodule Yex.Pure.Sticky do
               :error
 
             {it, start} ->
-              case it.parent do
+              case itm(it, :parent) do
                 {_, _} = pbid ->
                   if Store.branch(s, pbid) == nil do
                     :error
                   else
                     parent_deleted =
                       case pbid do
-                        {:item, pid} -> Store.item(s, pid).deleted
+                        {:item, pid} -> itm(Store.item(s, pid), :deleted)
                         _ -> false
                       end
 
@@ -129,18 +130,18 @@ defmodule Yex.Pure.Sticky do
                         0
                       else
                         base =
-                          if it.deleted or not Store.countable?(it) do
+                          if itm(it, :deleted) or not Store.countable?(it) do
                             0
                           else
                             st = if assoc == :after, do: start, else: start + 1
 
-                            case it.content do
+                            case itm(it, :content) do
                               {:string, u} -> units_to_index(s, u, st)
                               _ -> st
                             end
                           end
 
-                        base + left_len(s, it.left, 0)
+                        base + left_len(s, itm(it, :left), 0)
                       end
 
                     {:ok, %{index: index, assoc: assoc}}
@@ -157,7 +158,7 @@ defmodule Yex.Pure.Sticky do
           :error
         else
           case follow_redone(s, id) do
-            {%{content: {:type, _, _}, id: tid}, _} ->
+            {itm(content: {:type, _, _}, id: tid), _} ->
               bid = {:item, tid}
               index = if assoc == :after, do: Text.length(s, bid), else: 0
               {:ok, %{index: index, assoc: assoc}}
@@ -190,8 +191,13 @@ defmodule Yex.Pure.Sticky do
 
   defp left_len(s, id, acc) do
     it = Store.item(s, id)
-    acc = if not it.deleted and Store.countable?(it), do: acc + Text.index_len(s, it), else: acc
-    left_len(s, it.left, acc)
+
+    acc =
+      if not itm(it, :deleted) and Store.countable?(it),
+        do: acc + Text.index_len(s, it),
+        else: acc
+
+    left_len(s, itm(it, :left), acc)
   end
 
   # {item, offset within the item} following redone links, or nil for gc'd structs
@@ -204,11 +210,11 @@ defmodule Yex.Pure.Sticky do
         it = Store.item(s, start)
 
         cond do
-          it.content == {:gc} ->
+          itm(it, :content) == {:gc} ->
             nil
 
-          it.redone != nil ->
-            follow_redone(s, (fn {rc, rk} -> {rc, rk + (k - sk)} end).(it.redone))
+          itm(it, :redone) != nil ->
+            follow_redone(s, (fn {rc, rk} -> {rc, rk + (k - sk)} end).(itm(it, :redone)))
 
           true ->
             {it, k - sk}

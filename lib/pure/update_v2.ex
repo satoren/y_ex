@@ -7,6 +7,7 @@ defmodule Yex.Pure.UpdateV2 do
   # does the opposite. Everything else (integration, merging, diffing) runs on v1.
 
   import Bitwise
+  import Yex.Pure.Item
   alias Yex.Pure.{Lib0, Content, Native, Update, Store}
 
   # ================================================================== lib0 signed varint
@@ -184,29 +185,28 @@ defmodule Yex.Pure.UpdateV2 do
     encode_decoded_elixir(clients, ds, true)
   end
 
-  # store items carry the fields write_struct reads, so they are written as they are
-  defp stored(%{content: {:gc}, id: id, len: len}), do: %{kind: :gc, id: id, len: len}
-  defp stored(it), do: it
+  defp stored(itm(content: {:gc}, id: id, len: len)), do: %{kind: :gc, id: id, len: len}
+  defp stored(it), do: item_struct(it, 0)
 
-  defp item_struct(%{content: {:gc}, id: {c, k}, len: len}, off),
+  defp item_struct(itm(content: {:gc}, id: {c, k}, len: len), off),
     do: %{kind: :gc, id: {c, k + off}, len: len - off}
 
   defp item_struct(it, 0) do
     %{
       kind: :item,
-      id: it.id,
-      len: it.len,
-      origin: it.origin,
-      right_origin: it.right_origin,
-      parent: it.parent,
-      parent_sub: it.parent_sub,
-      content: it.content
+      id: itm(it, :id),
+      len: itm(it, :len),
+      origin: itm(it, :origin),
+      right_origin: itm(it, :right_origin),
+      parent: itm(it, :parent),
+      parent_sub: itm(it, :parent_sub),
+      content: itm(it, :content)
     }
   end
 
-  defp item_struct(%{id: {c, k}} = it, off) do
+  defp item_struct(itm(id: {c, k}) = it, off) do
     content =
-      case it.content do
+      case itm(it, :content) do
         {:deleted} -> {:deleted}
         other -> elem(Content.split(other, off), 1)
       end
@@ -214,7 +214,7 @@ defmodule Yex.Pure.UpdateV2 do
     %{
       item_struct(it, 0)
       | id: {c, k + off},
-        len: it.len - off,
+        len: itm(it, :len) - off,
         origin: {c, k + off - 1},
         content: content
     }

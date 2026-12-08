@@ -62,9 +62,7 @@ defmodule Yex.Pure.TypingExtendTest do
       diff =
         for {k, v} <- a.items,
             b.items[k] != v,
-            do:
-              {k, Map.take(v, [:content, :len, :ulen]),
-               Map.take(b.items[k] || %{}, [:content, :len, :ulen])}
+            do: {k, v, b.items[k]}
 
       IO.inspect({msg, diff, Map.keys(b.items) -- Map.keys(a.items)}, limit: :infinity)
     end

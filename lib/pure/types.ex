@@ -1,6 +1,7 @@
 defmodule Yex.Pure.Types do
   @moduledoc false
   # Operations on shared types (list / map semantics) over the pure store.
+  import Yex.Pure.Item
   alias Yex.Pure.{Store, Content}
 
   # ------------------------------------------------------------------ inputs
@@ -102,10 +103,10 @@ defmodule Yex.Pure.Types do
 
   @doc "Elixir value for item content at unit `i` (doc = Yex.Doc struct)."
   def out_value(s, doc, it, i \\ 0) do
-    case it.content do
-      {:type, _, _} -> out_type(s, doc, {:item, it.id})
+    case itm(it, :content) do
+      {:type, _, _} -> out_type(s, doc, {:item, itm(it, :id)})
       {:doc, _, _} -> Yex.Pure.Subdocs.out(s, doc, it)
-      {:string, _} -> Enum.at(Content.values(it.content), i)
+      {:string, _} -> Enum.at(Content.values(itm(it, :content)), i)
       c -> c |> Content.values() |> Enum.at(i) |> out_any()
     end
   end
@@ -178,14 +179,14 @@ defmodule Yex.Pure.Types do
 
   defp collect(s, id, acc) do
     it = Store.item(s, id)
-    acc = if not it.deleted and Store.countable?(it), do: [it | acc], else: acc
-    collect(s, it.right, acc)
+    acc = if not itm(it, :deleted) and Store.countable?(it), do: [it | acc], else: acc
+    collect(s, itm(it, :right), acc)
   end
 
   def list_values(s, doc, bid) do
     list_items(s, bid)
     |> Enum.flat_map(fn it ->
-      case it.content do
+      case itm(it, :content) do
         {:type, _, _} -> [out_value(s, doc, it)]
         {:doc, _, _} -> [out_value(s, doc, it)]
         c -> c |> Content.values() |> Enum.map(&out_any/1)
@@ -226,7 +227,7 @@ defmodule Yex.Pure.Types do
         {id, index - lvi}
 
       {_, {hvi, id, _}} ->
-        list_back(s, Store.item(s, id).left, hvi, index) || {b.start, index}
+        list_back(s, itm(Store.item(s, id), :left), hvi, index) || {b.start, index}
     end
   end
 
@@ -235,11 +236,11 @@ defmodule Yex.Pure.Types do
   defp list_back(s, id, vi, index) do
     it = Store.item(s, id)
 
-    if not it.deleted and Store.countable?(it) do
-      start = vi - it.len
-      if start < index, do: {id, index - start}, else: list_back(s, it.left, start, index)
+    if not itm(it, :deleted) and Store.countable?(it) do
+      start = vi - itm(it, :len)
+      if start < index, do: {id, index - start}, else: list_back(s, itm(it, :left), start, index)
     else
-      list_back(s, it.left, vi, index)
+      list_back(s, itm(it, :left), vi, index)
     end
   end
 
@@ -248,20 +249,20 @@ defmodule Yex.Pure.Types do
   defp walk_pos(s, id, index) do
     it = Store.item(s, id)
 
-    if not it.deleted and Store.countable?(it) do
+    if not itm(it, :deleted) and Store.countable?(it) do
       cond do
-        index < it.len ->
+        index < itm(it, :len) ->
           {s, _l, r} = Store.split_item(s, it, index)
           {s, id, r}
 
-        index == it.len ->
-          {s, id, Store.item(s, id).right}
+        index == itm(it, :len) ->
+          {s, id, itm(Store.item(s, id), :right)}
 
         true ->
-          walk_pos(s, it.right, index - it.len)
+          walk_pos(s, itm(it, :right), index - itm(it, :len))
       end
     else
-      walk_pos(s, it.right, index)
+      walk_pos(s, itm(it, :right), index)
     end
   end
 
@@ -338,15 +339,15 @@ defmodule Yex.Pure.Types do
   defp skip_to(s, id, index) do
     it = Store.item(s, id)
 
-    if not it.deleted and Store.countable?(it) do
-      if index < it.len do
+    if not itm(it, :deleted) and Store.countable?(it) do
+      if index < itm(it, :len) do
         {s, _l, r} = Store.split_item(s, it, index)
         {s, r}
       else
-        skip_to(s, it.right, index - it.len)
+        skip_to(s, itm(it, :right), index - itm(it, :len))
       end
     else
-      skip_to(s, it.right, index)
+      skip_to(s, itm(it, :right), index)
     end
   end
 
@@ -356,9 +357,9 @@ defmodule Yex.Pure.Types do
   defp delete_n(s, id, n) do
     it = Store.item(s, id)
 
-    if not it.deleted and Store.countable?(it) do
+    if not itm(it, :deleted) and Store.countable?(it) do
       s =
-        if n < it.len do
+        if n < itm(it, :len) do
           {s, _, _} = Store.split_item(s, it, n)
           s
         else
@@ -367,9 +368,9 @@ defmodule Yex.Pure.Types do
 
       it = Store.item(s, id)
       s = Store.delete(s, id)
-      delete_n(s, it.right, n - it.len)
+      delete_n(s, itm(it, :right), n - itm(it, :len))
     else
-      delete_n(s, it.right, n)
+      delete_n(s, itm(it, :right), n)
     end
   end
 
@@ -389,10 +390,12 @@ defmodule Yex.Pure.Types do
   defp get_at(s, id, index) do
     it = Store.item(s, id)
 
-    if not it.deleted and Store.countable?(it) do
-      if index < it.len, do: {it, index}, else: get_at(s, it.right, index - it.len)
+    if not itm(it, :deleted) and Store.countable?(it) do
+      if index < itm(it, :len),
+        do: {it, index},
+        else: get_at(s, itm(it, :right), index - itm(it, :len))
     else
-      get_at(s, it.right, index)
+      get_at(s, itm(it, :right), index)
     end
   end
 
@@ -417,7 +420,7 @@ defmodule Yex.Pure.Types do
 
           id ->
             case Store.item(s, id) do
-              %{deleted: true} -> nil
+              itm(deleted: true) -> nil
               it -> it
             end
         end
@@ -427,7 +430,7 @@ defmodule Yex.Pure.Types do
   def map_delete(s, bid, key) do
     case map_get_item(s, bid, key) do
       nil -> s
-      it -> Store.delete(s, it.id)
+      it -> Store.delete(s, itm(it, :id))
     end
   end
 
@@ -440,16 +443,16 @@ defmodule Yex.Pure.Types do
         b.map
         |> Enum.flat_map(fn {k, id} ->
           it = Store.item(s, id)
-          if it.deleted, do: [], else: [{k, it}]
+          if itm(it, :deleted), do: [], else: [{k, it}]
         end)
     end
   end
 
   def item_value(s, doc, it) do
-    case it.content do
+    case itm(it, :content) do
       {:any, l} -> out_any(List.last(l))
       {:json, l} -> out_any(List.last(l))
-      _ -> out_value(s, doc, it, it.len - 1)
+      _ -> out_value(s, doc, it, itm(it, :len) - 1)
     end
   end
 
@@ -460,12 +463,12 @@ defmodule Yex.Pure.Types do
 
     case b.kind do
       :map ->
-        map_entries(s, bid) |> Map.new(fn {k, it} -> {k, item_json(s, it, it.len - 1)} end)
+        map_entries(s, bid) |> Map.new(fn {k, it} -> {k, item_json(s, it, itm(it, :len) - 1)} end)
 
       :array ->
         list_items(s, bid)
         |> Enum.flat_map(fn it ->
-          case it.content do
+          case itm(it, :content) do
             {:type, _, _} -> [item_json(s, it, 0)]
             {:doc, _, _} -> [item_json(s, it, 0)]
             c -> c |> Content.values() |> Enum.map(&json_any/1)
@@ -484,8 +487,8 @@ defmodule Yex.Pure.Types do
   end
 
   defp item_json(s, it, i) do
-    case it.content do
-      {:type, _, _} -> to_json(s, {:item, it.id})
+    case itm(it, :content) do
+      {:type, _, _} -> to_json(s, {:item, itm(it, :id)})
       {:doc, guid, _} -> %{"guid" => guid}
       c -> c |> Content.values() |> Enum.at(i) |> json_any()
     end

@@ -1,5 +1,6 @@
 defmodule Yex.Pure.Txn do
   @moduledoc false
+  import Yex.Pure.Item
   alias Yex.Pure.{Store, Update, Events}
 
   def begin(%Store{} = s, origin, ref) do
@@ -80,7 +81,7 @@ defmodule Yex.Pure.Txn do
 
   defp only_extended?(s, client, before, clock) do
     case Store.find_start(s, {client, before - 1}) do
-      {_, k} = id -> k + Store.item(s, id).len == clock
+      {_, k} = id -> k + itm(Store.item(s, id), :len) == clock
       nil -> false
     end
   end
@@ -130,7 +131,7 @@ defmodule Yex.Pure.Txn do
         start ->
           it = Store.item(s, start)
           {_, sk} = start
-          next = {c, sk + it.len}
+          next = {c, sk + itm(it, :len)}
           s = if Map.has_key?(s.items, next), do: Store.try_merge_left(s, next), else: s
 
           case Store.find_start(s, {c, k}) do
