@@ -885,7 +885,10 @@ defmodule Yex.Nif do
       case tag do
         0 ->
           {sub, rest} = Lib0.read_var_uint(rest)
-          if sub not in [0, 1, 2], do: throw({:plain, "Unexpected tag value: #{sub}"})
+
+          if not Enum.member?([0, 1, 2], sub),
+            do: throw({:plain, "Unexpected tag value: #{sub}"})
+
           {data, _} = Lib0.read_var_buf(rest)
 
           case sub do

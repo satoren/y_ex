@@ -287,7 +287,11 @@ defmodule Yex.Pure.Subdocs do
       # document-level subscriptions are dropped; shared type observers stay
       subs =
         Map.reject(cs.subs, fn {_, sub} ->
-          sub.kind in [:update_v1, :update_v2, :transaction_cleanup, :destroy, :subdocs]
+          # Enum.member?/2 rather than `in`: `in` outside a guard trips cover on OTP 27
+          Enum.member?(
+            [:update_v1, :update_v2, :transaction_cleanup, :destroy, :subdocs],
+            sub.kind
+          )
         end)
 
       {%{store_opts: store_opts}, %{cs | subs: subs, extra: extra}}

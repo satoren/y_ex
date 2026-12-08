@@ -287,7 +287,7 @@ defmodule Yex.Pure.Sticky do
   def from_json(json) do
     case Yex.Pure.Json.decode(json) do
       {:ok, m} when is_map(m) ->
-        if Enum.any?(Map.keys(m), &(&1 not in ["item", "type", "tname", "assoc"])),
+        if Enum.any?(Map.keys(m), &(not Enum.member?(["item", "type", "tname", "assoc"], &1))),
           do: throw(:bad)
 
         scope =
