@@ -76,6 +76,15 @@ defmodule Yex.Pure.Txn do
   def ds_to_public(ds),
     do: Map.new(ds, fn {c, r} -> {c, Enum.map(r, fn {k, l} -> {k, l} end)} end)
 
+  defp only_extended?(_s, _client, 0, _clock), do: false
+
+  defp only_extended?(s, client, before, clock) do
+    case Store.find_start(s, {client, before - 1}) do
+      {_, k} = id -> k + Store.item(s, id).len == clock
+      nil -> false
+    end
+  end
+
   defp merge_all(s, t, ds, after_state) do
     s =
       Enum.reduce(ds, s, fn {client, ranges}, s ->
@@ -98,11 +107,18 @@ defmodule Yex.Pure.Txn do
       Enum.reduce(after_state, s, fn {client, clock}, s ->
         before = Map.get(t.before_state, client, 0)
 
-        if before != clock do
-          ids = Store.client_structs_from(s, client, max(before - 1, 0))
-          Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
-        else
-          s
+        cond do
+          before == clock ->
+            s
+
+          ds == %{} and only_extended?(s, client, before, clock) ->
+            # typing extended one struct in place (Store.extend_own_string): nothing new
+            # to merge, and that struct's own merge chances did not change
+            s
+
+          true ->
+            ids = Store.client_structs_from(s, client, max(before - 1, 0))
+            Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
         end
       end)
 

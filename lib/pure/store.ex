@@ -423,7 +423,7 @@ defmodule Yex.Pure.Store do
   def split_item(s, %{id: {c, k}} = left, diff) do
     {lc, rc} = Content.split(left.content, diff)
     lu = Content.ulen(lc)
-    ru = if lu && left[:ulen], do: left.ulen - lu, else: Content.ulen(rc)
+    ru = Content.ulen(rc)
 
     right = %{
       left
@@ -529,6 +529,73 @@ defmodule Yex.Pure.Store do
   end
 
   def countable?(it), do: Content.countable?(it.content)
+
+  @doc """
+  Typing fast path: appends string `u` to `lid`, the client's own last struct, instead
+  of integrating a new struct right after it. The result is exactly what the commit
+  merge would make of the new struct, minus the work. Returns nil when that does not
+  hold (or when observers / undo managers want to see the new struct).
+  """
+  def extend_own_string(
+        %{subs: subs, extra: extra, txn: %{local: true}, client_id: c} = s,
+        bid,
+        lid,
+        right,
+        u
+      )
+      when map_size(subs) == 0 and not is_map_key(extra, :undo) and
+             not is_map_key(extra, :no_extend) and lid != nil do
+    case s.items do
+      %{
+        ^lid =>
+          %{
+            id: {^c, k},
+            len: len,
+            deleted: false,
+            content: {:string, lu},
+            redone: nil,
+            parent: ^bid,
+            parent_sub: nil,
+            right: ^right,
+            right_origin: ^right
+          } = l
+      } ->
+        stop = k + len
+
+        if Map.get(s.sv, c, 0) == stop and parent_alive?(s, bid) do
+          part = %{
+            content: {:string, u},
+            len: Content.len({:string, u}),
+            ulen: Content.ulen({:string, u})
+          }
+
+          ulen = if is_integer(l.ulen) and is_integer(part.ulen), do: l.ulen + part.ulen
+          merged = %{l | len: len + part.len, content: {:string, lu <> u}, ulen: ulen}
+          b = branch(s, bid)
+          b = %{b | len: b.len + part.len, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
+
+          %{
+            s
+            | items: Map.put(s.items, lid, merged),
+              sv: Map.put(s.sv, c, stop + part.len),
+              branches: Map.put(s.branches, bid, b)
+          }
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  def extend_own_string(_s, _bid, _lid, _right, _u), do: nil
+
+  defp parent_alive?(s, bid) do
+    case branch(s, bid) do
+      %{item: nil} -> true
+      %{item: pid} -> not item(s, pid).deleted
+      _ -> false
+    end
+  end
 
   @doc """
   Integrates `it` (with left/right resolved to start ids or nil). Returns {s, id}.

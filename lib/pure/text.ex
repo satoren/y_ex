@@ -193,9 +193,16 @@ defmodule Yex.Pure.Text do
           pos = skip_deleted(s, pos)
           marks = Store.marks(s, bid)
           before = length(s, bid)
-          {s, id} = Types.create_item(s, bid, pos.left, pos.right, {:string, u})
           at = pos.index
-          shift_marks(s, bid, marks, at, length(s, bid) - before, {at, id, pos.attrs})
+
+          case Store.extend_own_string(s, bid, pos.left, pos.right, u) do
+            nil ->
+              {s, id} = Types.create_item(s, bid, pos.left, pos.right, {:string, u})
+              shift_marks(s, bid, marks, at, length(s, bid) - before, {at, id, pos.attrs})
+
+            s ->
+              shift_marks(s, bid, marks, at, length(s, bid) - before, nil)
+          end
 
         attrs ->
           {s, _pos, _id} = insert_at(s, bid, pos, {:string, u}, attrs)
