@@ -1,0 +1,318 @@
+defmodule Yex.Pure.Content do
+  @moduledoc false
+  # Item contents. Strings are kept as UTF-16BE binaries so that clocks (UTF-16 code units,
+  # as in Yjs) map directly to byte offsets.
+  #
+  #   {:gc}                      GC struct (no parent)
+  #   {:deleted}                 ContentDeleted (length in the item)
+  #   {:json, [term]}            ContentJSON
+  #   {:binary, bin}             ContentBinary
+  #   {:string, utf8}            ContentString (valid UTF-8; clock length = UTF-16 units)
+  #   {:embed, term}             ContentEmbed
+  #   {:format, key, term}       ContentFormat
+  #   {:type, kind, tag}         ContentType (branch lives in state.branches)
+  #   {:any, [term]}             ContentAny
+  #   {:doc, guid, opts}         ContentDoc
+  #   {:move, bin}               ContentMove (opaque)
+
+  alias Yex.Pure.Lib0
+
+  def ref({:gc}), do: 0
+  def ref({:deleted}), do: 1
+  def ref({:json, _}), do: 2
+  def ref({:binary, _}), do: 3
+  def ref({:string, _}), do: 4
+  def ref({:embed, _}), do: 5
+  def ref({:format, _, _}), do: 6
+  def ref({:type, _, _}), do: 7
+  def ref({:any, _}), do: 8
+  def ref({:doc, _, _}), do: 9
+  def ref({:move, _}), do: 11
+
+  def countable?({:deleted}), do: false
+  def countable?({:format, _, _}), do: false
+  def countable?({:gc}), do: false
+  def countable?(_), do: true
+
+  def len({:string, s}), do: len16(s)
+  def len({:any, l}), do: length(l)
+  def len({:json, l}), do: length(l)
+  def len(_), do: 1
+
+  # Splits at `offset` (offset in clock units). Deleted/gc length lives in the item.
+  def split({:string, s}, offset) do
+    case byte_at16(s, offset) do
+      {:ok, b} ->
+        <<a::binary-size(b), rest::binary>> = s
+        {{:string, a}, {:string, rest}}
+
+      {:mid, b} ->
+        # the offset falls inside a surrogate pair: both halves become U+FFFD (as yrs does)
+        <<a::binary-size(b), _::binary-size(4), rest::binary>> = s
+        {{:string, a <> "\uFFFD"}, {:string, "\uFFFD" <> rest}}
+    end
+  end
+
+  def split({:any, l}, offset) do
+    {a, b} = Enum.split(l, offset)
+    {{:any, a}, {:any, b}}
+  end
+
+  def split({:json, l}, offset) do
+    {a, b} = Enum.split(l, offset)
+    {{:json, a}, {:json, b}}
+  end
+
+  def split({:deleted} = c, _), do: {c, c}
+  def split({:gc} = c, _), do: {c, c}
+
+  def mergeable?({:string, _}, {:string, _}), do: true
+  def mergeable?({:any, _}, {:any, _}), do: true
+  def mergeable?({:json, _}, {:json, _}), do: true
+  def mergeable?({:deleted}, {:deleted}), do: true
+  def mergeable?({:gc}, {:gc}), do: true
+  def mergeable?(_, _), do: false
+
+  def merge({:string, a}, {:string, b}), do: {:string, a <> b}
+  def merge({:any, a}, {:any, b}), do: {:any, a ++ b}
+  def merge({:json, a}, {:json, b}), do: {:json, a ++ b}
+  def merge({:deleted}, {:deleted}), do: {:deleted}
+  def merge({:gc}, {:gc}), do: {:gc}
+
+  # values exposed to list readers (one per clock unit)
+  def values({:any, l}), do: l
+  def values({:json, l}), do: l
+  def values({:binary, b}), do: [{:buffer, b}]
+  def values({:embed, e}), do: [e]
+
+  def values({:string, s}),
+    do:
+      s |> String.codepoints() |> Enum.flat_map(&if(byte_size(&1) == 4, do: [&1, ""], else: [&1]))
+
+  def values(_), do: []
+
+  # ---- string helpers ----
+  # Strings are kept as UTF-8. Yjs counts clocks and (by default) indexes in UTF-16
+  # code units, so these walk the UTF-8 bytes by their lead byte: 1-3 byte
+  # sequences are one unit, 4 byte sequences (astral characters) are two.
+
+  @doc "Internal form of a string from outside: valid UTF-8."
+  def internal(s) when is_binary(s),
+    do: if(String.valid?(s), do: s, else: String.replace_invalid(s))
+
+  @doc "UTF-16 length of a UTF-8 string."
+  def len16(s), do: len16(s, 0)
+
+  defp len16(<<c, rest::binary>>, n) when c < 0x80, do: len16(rest, n + 1)
+  defp len16(<<c, _, rest::binary>>, n) when c < 0xE0, do: len16(rest, n + 1)
+  defp len16(<<c, _, _, rest::binary>>, n) when c < 0xF0, do: len16(rest, n + 1)
+  defp len16(<<_, _, _, _, rest::binary>>, n), do: len16(rest, n + 2)
+  defp len16(_, n), do: n
+
+  @doc "Byte offset of UTF-16 offset `n`: {:ok, byte} or {:mid, byte of the astral char it splits}."
+  def byte_at16(s, n), do: byte_at16(s, n, 0)
+
+  defp byte_at16(_s, 0, b), do: {:ok, b}
+  defp byte_at16(<<c, rest::binary>>, n, b) when c < 0x80, do: byte_at16(rest, n - 1, b + 1)
+  defp byte_at16(<<c, _, rest::binary>>, n, b) when c < 0xE0, do: byte_at16(rest, n - 1, b + 2)
+  defp byte_at16(<<c, _, _, rest::binary>>, n, b) when c < 0xF0, do: byte_at16(rest, n - 1, b + 3)
+  defp byte_at16(<<_, _, _, _, _::binary>>, 1, b), do: {:mid, b}
+  defp byte_at16(<<_, _, _, _, rest::binary>>, n, b), do: byte_at16(rest, n - 2, b + 4)
+  defp byte_at16(<<>>, _n, b), do: {:ok, b}
+
+  @doc "Takes `n` UTF-16 units off the front: {taken, rest}."
+  def take16(s, n) do
+    case byte_at16(s, n) do
+      {:ok, b} when b <= byte_size(s) ->
+        {binary_part(s, 0, b), binary_part(s, b, byte_size(s) - b)}
+
+      _ ->
+        throw(:unexpected_end_of_buffer)
+    end
+  end
+
+  @doc "Substring by UTF-16 units (from, count)."
+  def slice16(s, from, n) do
+    {_, rest} = split16(s, from)
+    {taken, _} = split16(rest, n)
+    taken
+  end
+
+  defp split16(s, n) do
+    {{:string, a}, {:string, b}} = split({:string, s}, n)
+    {a, b}
+  end
+
+  @doc "UTF-8 bytes of the first `n` UTF-16 units (a split pair counts as U+FFFD)."
+  def bytes_for_units(s, n) do
+    case byte_at16(s, n) do
+      {:ok, b} -> min(b, byte_size(s))
+      {:mid, b} -> b + 3
+    end
+  end
+
+  @doc "UTF-16 units in the first `nbytes` bytes (a partly covered character counts whole)."
+  def units_for_bytes(s, nbytes), do: ufb(s, nbytes, 0)
+
+  defp ufb(<<c, rest::binary>>, nb, u) when c < 0x80 and nb >= 1, do: ufb(rest, nb - 1, u + 1)
+  defp ufb(<<c, _, rest::binary>>, nb, u) when c < 0xE0 and nb >= 2, do: ufb(rest, nb - 2, u + 1)
+
+  defp ufb(<<c, _, _, rest::binary>>, nb, u) when c < 0xF0 and nb >= 3,
+    do: ufb(rest, nb - 3, u + 1)
+
+  defp ufb(<<c, _, _, _, rest::binary>>, nb, u) when c >= 0xF0 and nb >= 4,
+    do: ufb(rest, nb - 4, u + 2)
+
+  # an offset inside a character rounds up to the end of that character
+  defp ufb(<<c, _::binary>>, nb, u) when nb > 0 and c >= 0xF0, do: u + 2
+  defp ufb(<<_, _::binary>>, nb, u) when nb > 0, do: u + 1
+  defp ufb(_, _, u), do: u
+
+  @doc "UTF-8 byte length of string content (nil for other content)."
+  def ulen({:string, s}), do: byte_size(s)
+  def ulen(_), do: nil
+
+  # kept for callers that still speak in conversions: strings are already UTF-8
+  def to_utf8(s), do: s
+  def utf8_len_of_utf16(s), do: byte_size(s)
+  def utf16_offset_for_bytes(s, byte_off), do: units_for_bytes(s, byte_off)
+
+  # ---- encoding (v1) ----
+  def encode({:gc}), do: []
+  def encode({:deleted}), do: raise("deleted content is encoded with its length")
+
+  def encode({:json, l}),
+    do: [Lib0.var_uint(length(l)), Enum.map(l, &Lib0.var_string(json_encode(&1)))]
+
+  def encode({:binary, b}), do: Lib0.var_buf(b)
+  def encode({:string, s}), do: Lib0.var_string(s)
+  def encode({:embed, e}), do: Lib0.var_string(json_encode(e))
+  def encode({:format, k, v}), do: [Lib0.var_string(k), Lib0.var_string(json_encode(v))]
+  def encode({:type, kind, tag}), do: encode_type_ref(kind, tag)
+  def encode({:any, l}), do: [Lib0.var_uint(length(l)), Enum.map(l, &Lib0.any/1)]
+  def encode({:doc, guid, opts}), do: [Lib0.var_string(guid), Lib0.any(opts)]
+  def encode({:move, bin}), do: bin
+
+  @type_refs %{
+    array: 0,
+    map: 1,
+    text: 2,
+    xml_element: 3,
+    xml_fragment: 4,
+    xml_hook: 5,
+    xml_text: 6,
+    weak_link: 7,
+    undefined: 15
+  }
+  @type_refs_rev Map.new(@type_refs, fn {k, v} -> {v, k} end)
+
+  def encode_type_ref(:xml_hook, nil), do: Lib0.var_uint(5)
+
+  def encode_type_ref(kind, tag) when kind in [:xml_element, :xml_hook],
+    do: [Lib0.var_uint(@type_refs[kind]), Lib0.var_string(tag)]
+
+  def encode_type_ref(:weak_link, tag), do: [Lib0.var_uint(7), tag]
+  def encode_type_ref(kind, _), do: Lib0.var_uint(Map.get(@type_refs, kind, 15))
+
+  def decode(1, bin, _len) do
+    {l, rest} = Lib0.read_var_uint(bin)
+    {{:deleted}, l, rest}
+  end
+
+  def decode(2, bin, _) do
+    {n, rest} = Lib0.read_var_uint(bin)
+
+    {l, rest} =
+      Lib0.read_n(rest, n, fn b ->
+        {s, r} = Lib0.read_var_string(b)
+        {if(s == "undefined", do: :undefined, else: json_decode(s)), r}
+      end)
+
+    {{:json, l}, n, rest}
+  end
+
+  def decode(3, bin, _) do
+    {b, rest} = Lib0.read_var_buf(bin)
+    {{:binary, b}, 1, rest}
+  end
+
+  def decode(4, bin, _) do
+    {s, rest} = Lib0.read_var_string(bin)
+    s = internal(s)
+    {{:string, s}, len16(s), rest}
+  end
+
+  def decode(5, bin, _) do
+    {s, rest} = Lib0.read_var_string(bin)
+    {{:embed, json_decode(s)}, 1, rest}
+  end
+
+  def decode(6, bin, _) do
+    {k, rest} = Lib0.read_var_string(bin)
+    {v, rest} = Lib0.read_var_string(rest)
+    {{:format, k, json_decode(v)}, 1, rest}
+  end
+
+  def decode(7, bin, _) do
+    {r, rest} = Lib0.read_var_uint(bin)
+    kind = Map.get(@type_refs_rev, r, :undefined)
+
+    case kind do
+      :xml_element ->
+        {tag, rest} = Lib0.read_var_string(rest)
+        {{:type, :xml_element, tag}, 1, rest}
+
+      :xml_hook ->
+        # yrs writes an XmlHook without its hook name (a yjs one does not decode)
+        {{:type, :xml_hook, nil}, 1, rest}
+
+      :weak_link ->
+        {weak, rest} = read_weak_source(rest)
+        {{:type, :weak_link, weak}, 1, rest}
+
+      k ->
+        {{:type, k, nil}, 1, rest}
+    end
+  end
+
+  def decode(8, bin, _) do
+    {n, rest} = Lib0.read_var_uint(bin)
+    {l, rest} = Lib0.read_n(rest, n, &Lib0.read_any/1)
+    {{:any, l}, n, rest}
+  end
+
+  def decode(9, bin, _) do
+    {guid, rest} = Lib0.read_var_string(bin)
+    {opts, rest} = Lib0.read_any(rest)
+    {{:doc, guid, opts}, 1, rest}
+  end
+
+  def decode(ref, _bin, _), do: throw({:unsupported_content, ref})
+
+  # yrs weak link source: flags byte, start id, optional end id. Kept as raw bytes.
+  def read_weak_source_raw(bin), do: read_weak_source(bin)
+
+  defp read_weak_source(bin) do
+    {_src, rest} = Yex.Pure.Weak.decode(bin)
+    {binary_part(bin, 0, byte_size(bin) - byte_size(rest)), rest}
+  end
+
+  # ---- JSON for ContentJSON/Embed/Format ----
+  def json_encode(:undefined), do: "undefined"
+  def json_encode(v), do: Yex.Pure.Json.encode!(to_json_term(v))
+
+  defp to_json_term({:buffer, b}), do: :binary.bin_to_list(b)
+  defp to_json_term(:undefined), do: nil
+  defp to_json_term(l) when is_list(l), do: Enum.map(l, &to_json_term/1)
+
+  defp to_json_term(m) when is_map(m),
+    do: Map.new(m, fn {k, v} -> {to_string(k), to_json_term(v)} end)
+
+  defp to_json_term(v), do: v
+
+  def json_decode(s) do
+    Yex.Pure.Json.decode!(s)
+  rescue
+    _ -> nil
+  end
+end

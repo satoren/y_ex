@@ -1,0 +1,218 @@
+defmodule Yex.Pure.Awareness do
+  @moduledoc false
+  # Port of yrs sync::Awareness. One process per awareness instance.
+  use GenServer
+  alias Yex.Pure.{Lib0, Types, Txn}
+
+  def start(client_id) do
+    {:ok, pid} = GenServer.start(__MODULE__, client_id)
+    pid
+  end
+
+  def call(pid, fun) do
+    case GenServer.call(pid, {:run, fun}, :infinity) do
+      {:ok, r} -> r
+      {:raise, kind, reason, st} -> :erlang.raise(kind, reason, st)
+    end
+  end
+
+  @impl true
+  def init({client_id, doc}),
+    do: {:ok, %{client_id: client_id, doc: doc, states: %{}, subs: %{}, next: 1}}
+
+  @impl true
+  def handle_call({:run, fun}, {pid, _}, st) do
+    Process.put(:yex_pure_caller, pid)
+
+    try do
+      {r, st2} = fun.(st)
+      {:reply, {:ok, r}, st2}
+    rescue
+      e -> {:reply, {:raise, :error, e, __STACKTRACE__}, st}
+    catch
+      k, r -> {:reply, {:raise, k, r, __STACKTRACE__}, st}
+    end
+  end
+
+  defp now, do: System.system_time(:millisecond)
+
+  # ---- operations on the state map
+
+  def set_local(st, json) do
+    id = st.client_id
+
+    {prev, states} =
+      case st.states do
+        %{^id => {clock, _ts, data}} -> {data, Map.put(st.states, id, {clock + 1, now(), json})}
+        _ -> {nil, Map.put(st.states, id, {1, now(), json})}
+      end
+
+    st = %{st | states: states}
+
+    {added, updated, changed} =
+      case prev do
+        nil -> {[id], [], []}
+        p -> {[], [id], if(p != json, do: [id], else: [])}
+      end
+
+    notify(st, added, changed, updated, [], nil, :local)
+  end
+
+  def remove_state(st, id) do
+    {removed?, states} =
+      case st.states do
+        %{^id => {clock, ts, _}} -> {true, Map.put(st.states, id, {clock + 1, ts, nil})}
+        _ -> {false, Map.put(st.states, id, {1, now(), nil})}
+      end
+
+    st = %{st | states: states}
+
+    if removed? or has_subs?(st, :awareness_change) do
+      deliver_all(st, :awareness_change, %{added: [], updated: [], removed: [id]}, nil)
+
+      if removed? or has_subs?(st, :awareness_update),
+        do: deliver_all(st, :awareness_update, %{added: [], updated: [], removed: [id]}, nil)
+    end
+
+    st
+  end
+
+  defp has_subs?(st, kind), do: Enum.any?(st.subs, fn {_, s} -> s.kind == kind end)
+
+  defp notify(st, added, changed, updated, removed, origin, _mode) do
+    if added != [] or changed != [] or removed != [] do
+      deliver_all(
+        st,
+        :awareness_change,
+        %{added: added, updated: changed, removed: removed},
+        origin
+      )
+    end
+
+    if added != [] or updated != [] or removed != [] do
+      deliver_all(
+        st,
+        :awareness_update,
+        %{added: added, updated: updated, removed: removed},
+        origin
+      )
+    end
+
+    st
+  end
+
+  defp deliver_all(st, kind, summary, origin) do
+    st.subs
+    |> Enum.filter(fn {_, s} -> s.kind == kind end)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.each(fn {_, s} -> Txn.deliver(s, {kind, summary, origin, s.metadata}) end)
+  end
+
+  def encode_update(st, clients) do
+    clients = clients || for {id, {_, _, d}} <- st.states, d != nil, do: id
+
+    entries =
+      Enum.map(clients, fn id ->
+        case Map.get(st.states, id) do
+          nil -> throw({:client_not_found, id})
+          {clock, _, data} -> {id, clock, data || "null"}
+        end
+      end)
+
+    IO.iodata_to_binary([
+      Lib0.var_uint(length(entries)),
+      Enum.map(entries, fn {id, clock, json} ->
+        [Lib0.var_uint(id), Lib0.var_uint(clock), Lib0.var_string(json)]
+      end)
+    ])
+  end
+
+  def decode_update(bin) do
+    {n, rest} = Lib0.read_var_uint(bin)
+
+    {entries, rest} =
+      Lib0.read_n(rest, n, fn b ->
+        {id, b} = Lib0.read_var_uint(b)
+        if id > 9_007_199_254_740_991, do: throw(:invalid_client_id)
+        {clock, b} = Lib0.read_var_uint(b)
+        {json, b} = Lib0.read_var_string(b)
+        {{id, clock, json}, b}
+      end)
+
+    if rest != <<>>, do: throw(:trailing_bytes)
+    entries
+  end
+
+  def apply_update(st, entries, origin) do
+    t = now()
+
+    {st, added, updated, changed, removed} =
+      Enum.reduce(entries, {st, [], [], [], []}, fn {id, clock, json}, {st, a, u, c, r} ->
+        new = if json == "null", do: nil, else: json
+
+        case Map.get(st.states, id) do
+          {sclock, _ts, sdata} ->
+            is_removed = sclock == clock and new == nil and sdata != nil
+
+            if sclock < clock or is_removed do
+              case new do
+                nil ->
+                  if id == st.client_id and sdata != nil do
+                    {%{st | states: Map.put(st.states, id, {clock + 1, t, sdata})}, a, u, c, r}
+                  else
+                    {%{st | states: Map.put(st.states, id, {clock, t, nil})}, a, u, c, r ++ [id]}
+                  end
+
+                _ ->
+                  c = if sdata != nil and sdata != new, do: c ++ [id], else: c
+                  {%{st | states: Map.put(st.states, id, {clock, t, new})}, a, u ++ [id], c, r}
+              end
+            else
+              {st, a, u, c, r}
+            end
+
+          nil ->
+            st = %{st | states: Map.put(st.states, id, {clock, t, new})}
+            if new != nil, do: {st, a ++ [id], u, c, r}, else: {st, a, u, c, r}
+        end
+      end)
+
+    if added != [] or updated != [] or removed != [] do
+      if added != [] or changed != [] or removed != [] do
+        deliver_all(
+          st,
+          :awareness_change,
+          %{added: added, updated: changed, removed: removed},
+          origin
+        )
+      end
+
+      deliver_all(
+        st,
+        :awareness_update,
+        %{added: added, updated: updated, removed: removed},
+        origin
+      )
+    end
+
+    st
+  end
+
+  def states(st) do
+    for {id, {_, _, d}} <- st.states, d != nil, into: %{} do
+      {id, d |> decode_json() |> Types.out_any()}
+    end
+  end
+
+  def decode_json(s), do: Yex.Pure.Json.decode!(s) |> from_json()
+  defp from_json(l) when is_list(l), do: Enum.map(l, &from_json/1)
+  defp from_json(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, from_json(v)} end)
+  defp from_json(v), do: v
+
+  def encode_json(v), do: Yex.Pure.Json.encode!(to_json(v))
+  defp to_json({:buffer, b}), do: :binary.bin_to_list(b)
+  defp to_json(:undefined), do: nil
+  defp to_json(l) when is_list(l), do: Enum.map(l, &to_json/1)
+  defp to_json(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, to_json(v)} end)
+  defp to_json(v), do: v
+end
