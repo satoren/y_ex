@@ -157,15 +157,16 @@ defmodule Yex.Pure.UpdateV2 do
   @doc "Encodes the structs newer than `remote_sv` plus the delete set, straight from the store."
   def encode_state_as_update(%Store{} = s, remote_sv) do
     clients =
-      for {c, k} <- s.sv, k > Map.get(remote_sv, c, 0), into: %{} do
+      for {c, k} <- Store.public_sv(s), Update.newer?(remote_sv, c, k), into: %{} do
         clock = max(Map.get(remote_sv, c, 0), Store.first_clock(s, c) || 0)
 
         structs =
           s
-          |> Store.client_structs_from(c, clock)
+          |> Store.client_entries_from(c, clock)
           |> Enum.map(fn
-            {_, sk} = id when sk >= clock -> stored(Store.item(s, id))
-            {_, sk} = id -> item_struct(Store.item(s, id), clock - sk)
+            {:item, id, 0} -> stored(Store.item(s, id))
+            {:item, id, off} -> item_struct(Store.item(s, id), off)
+            {:skip, k, len} -> %{kind: :skip, id: {c, k}, len: len}
           end)
 
         {c, structs}

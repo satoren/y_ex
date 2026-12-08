@@ -602,7 +602,10 @@ defmodule Yex.Nif do
       res =
         case {Store.branch(s, bid), bid} do
           {nil, {:item, {c, k}}} ->
-            if Store.get_state(s, c) > k, do: {:error, :deleted}, else: {:error, :not_found}
+            # a clock inside a hole counts as unknown, as in yrs' state vector
+            if Map.get(Store.public_sv(s), c, 0) > k,
+              do: {:error, :deleted},
+              else: {:error, :not_found}
 
           {nil, _} ->
             {:error, :not_found}
@@ -967,7 +970,9 @@ defmodule Yex.Nif do
         r(doc, txn, fn s ->
           if exceeds?(s, limit),
             do: {:dirty, s},
-            else: {{Update.encode_state_as_update(s, remote), Update.encode_sv(s.sv)}, s}
+            else:
+              {{Update.encode_state_as_update(s, remote), Update.encode_sv(Store.public_sv(s))},
+               s}
         end)
 
       case res do
@@ -1002,7 +1007,7 @@ defmodule Yex.Nif do
   # ------------------------------------------------------------------ encoding / updates
 
   def encode_state_vector_v1(doc, txn) do
-    r(doc, txn, fn s -> {{:ok, Update.encode_sv(s.sv)}, s} end)
+    r(doc, txn, fn s -> {{:ok, Update.encode_sv(Store.public_sv(s))}, s} end)
   end
 
   def encode_state_as_update_v1(doc, txn, sv, limit) do
@@ -1032,7 +1037,9 @@ defmodule Yex.Nif do
       r(doc, txn, fn s ->
         if exceeds?(s, limit),
           do: {:dirty, s},
-          else: {{:ok, Update.encode_state_as_update(s, remote), Update.encode_sv(s.sv)}, s}
+          else:
+            {{:ok, Update.encode_state_as_update(s, remote),
+              Update.encode_sv(Store.public_sv(s))}, s}
       end)
     end
   end
@@ -1182,7 +1189,7 @@ defmodule Yex.Nif do
   defp to_v2_result(other), do: other
 
   def encode_state_vector_v2(doc, txn) do
-    r(doc, txn, fn s -> {{:ok, UpdateV2.encode_sv_framed(s.sv)}, s} end)
+    r(doc, txn, fn s -> {{:ok, UpdateV2.encode_sv_framed(Store.public_sv(s))}, s} end)
   end
 
   defp decode_sv_v2_arg(nil), do: {:ok, %{}}

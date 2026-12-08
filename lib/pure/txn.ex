@@ -8,7 +8,8 @@ defmodule Yex.Pure.Txn do
       | txn: %{
           ref: ref,
           origin: origin,
-          before_state: s.sv,
+          before_state: Store.public_sv(s),
+          before_sv: s.sv,
           ds: %{},
           changed: %{},
           merge: [],
@@ -26,14 +27,14 @@ defmodule Yex.Pure.Txn do
   def commit(%Store{txn: t} = s) do
     ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
     s = %{s | txn: %{t | ds: ds}}
-    after_state = s.sv
+    after_state = Store.public_sv(s)
 
     s = if MapSet.size(t.format_cleanup) > 0, do: Yex.Pure.Text.cleanup_formatting(s), else: s
     t = s.txn
     ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
     s = %{s | txn: %{t | ds: ds}}
 
-    changed? = after_state != t.before_state or ds != %{}
+    changed? = after_state != t.before_state or s.sv != t.before_sv or ds != %{}
 
     # observer events (computed before gc)
     s = Events.emit(s)

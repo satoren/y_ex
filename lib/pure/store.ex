@@ -26,7 +26,9 @@ defmodule Yex.Pure.Store do
             next_sub: 1,
             extra: %{},
             # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
-            dsx: {%{}, []}
+            dsx: {%{}, []},
+            # client => sorted [{clock, len}] holes left by structs integrated past a gap
+            skips: %{}
 
   # ---------------------------------------------------------------- branches
 
@@ -67,6 +69,106 @@ defmodule Yex.Pure.Store do
   # ---------------------------------------------------------------- struct store
 
   def get_state(s, client), do: Map.get(s.sv, client, 0)
+
+  # ---------------------------------------------------------------- skips (gaps)
+
+  @doc "State vector as peers see it: a client with a hole counts only up to the first hole."
+  def public_sv(%{skips: skips, sv: sv}) when skips == %{}, do: sv
+
+  def public_sv(%{skips: skips, sv: sv}) do
+    Enum.reduce(skips, sv, fn {c, [{k, _} | _]}, sv -> Map.put(sv, c, k) end)
+  end
+
+  @doc "True when `{client, clock}` is not integrated (past the state or inside a hole)."
+  def missing?(s, {c, k}) do
+    k >= get_state(s, c) or
+      case s.skips do
+        %{^c => ranges} -> Enum.any?(ranges, fn {a, l} -> k >= a and k < a + l end)
+        _ -> false
+      end
+  end
+
+  def add_skip(s, _c, _k, 0), do: s
+
+  def add_skip(s, c, k, l) do
+    ranges = merge_ranges([{k, l} | Map.get(s.skips, c, [])])
+    %{s | skips: Map.put(s.skips, c, ranges)}
+  end
+
+  @doc "Removes `[k, k + l)` from the client's holes."
+  def fill_skip(s, c, k, l) do
+    case s.skips do
+      %{^c => ranges} ->
+        e = k + l
+
+        rest =
+          Enum.flat_map(ranges, fn {a, al} ->
+            ae = a + al
+
+            if ae <= k or a >= e do
+              [{a, al}]
+            else
+              if(a < k, do: [{a, k - a}], else: []) ++ if ae > e, do: [{e, ae - e}], else: []
+            end
+          end)
+
+        skips = if rest == [], do: Map.delete(s.skips, c), else: Map.put(s.skips, c, rest)
+        %{s | skips: skips}
+
+      _ ->
+        s
+    end
+  end
+
+  @doc "First hole of `client` overlapping `[k, k + l)`, as `{start, end}`, or nil."
+  def skip_overlap(s, c, k, l) do
+    case s.skips do
+      %{^c => ranges} ->
+        Enum.find_value(ranges, fn {a, al} ->
+          if a < k + l and a + al > k, do: {max(a, k), min(a + al, k + l)}
+        end)
+
+      _ ->
+        nil
+    end
+  end
+
+  @doc """
+  The client's structs from `clock` on, with holes: `{:item, id, offset}` or `{:skip, clock, len}`.
+  """
+  def client_entries_from(s, c, clock) do
+    ids =
+      case client_structs_from(s, c, clock) do
+        [] ->
+          # `clock` may sit in a hole
+          case s.index do
+            %{^c => idx} ->
+              ClockIndex.fold_desc(idx, nil, [], fn
+                k, acc when k > clock -> {:cont, [{c, k} | acc]}
+                _, acc -> {:halt, acc}
+              end)
+
+            _ ->
+              []
+          end
+
+        ids ->
+          ids
+      end
+
+    {entries, _} =
+      Enum.flat_map_reduce(ids, clock, fn {_, k} = id, pos ->
+        len = Map.fetch!(s.items, id).len
+
+        cond do
+          k + len <= pos -> {[], pos}
+          k > pos -> {[{:skip, pos, k - pos}, {:item, id, 0}], k + len}
+          true -> {[{:item, id, pos - k}], k + len}
+        end
+      end)
+
+    entries
+  end
 
   def item(s, id), do: Map.fetch!(s.items, id)
 

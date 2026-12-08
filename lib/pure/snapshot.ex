@@ -114,9 +114,12 @@ defmodule Yex.Pure.Snapshot do
   def encode_state_v1(%Store{} = s, {sv, ds}) do
     s = %{s | txn: nil}
 
+    # a client whose first structs sit behind a hole reports clock 0 (yrs), so it is left out
+    known = Store.public_sv(s)
+
     clients =
       sv
-      |> Enum.filter(fn {c, k} -> k > 0 and Store.get_state(s, c) > 0 end)
+      |> Enum.filter(fn {c, k} -> k > 0 and Map.get(known, c, 0) > 0 end)
       |> Enum.sort_by(fn {c, _} -> -c end)
 
     s =

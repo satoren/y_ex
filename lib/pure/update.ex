@@ -166,9 +166,11 @@ defmodule Yex.Pure.Update do
   end
 
   def encode_structs(s, remote_sv) do
+    # clients are compared by the state peers see (holes count as the end), as yrs does
     clients =
-      s.sv
-      |> Enum.filter(fn {c, k} -> k > Map.get(remote_sv, c, 0) end)
+      s
+      |> Store.public_sv()
+      |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
       |> Enum.sort_by(fn {c, _} -> -c end)
 
     [
@@ -176,14 +178,15 @@ defmodule Yex.Pure.Update do
       Enum.map(clients, fn {c, _} ->
         clock = Map.get(remote_sv, c, 0)
         clock = max(clock, first_clock(s, c))
-        ids = Store.client_structs_from(s, c, clock)
+        entries = Store.client_entries_from(s, c, clock)
 
         [
-          Lib0.var_uint(length(ids)),
+          Lib0.var_uint(length(entries)),
           Lib0.var_uint(c),
           Lib0.var_uint(clock),
-          Enum.map(ids, fn {_, k} = id ->
-            write_item(s, Store.item(s, id), max(0, clock - k))
+          Enum.map(entries, fn
+            {:item, id, offset} -> write_item(s, Store.item(s, id), offset)
+            {:skip, _k, len} -> [<<10>>, Lib0.var_uint(len)]
           end)
         ]
       end)
@@ -191,6 +194,15 @@ defmodule Yex.Pure.Update do
   end
 
   defp first_clock(s, c), do: Store.first_clock(s, c) || 0
+
+  @doc false
+  # yrs: a client the remote does not know is sent whole, even when it starts behind a hole
+  def newer?(remote_sv, c, k) do
+    case remote_sv do
+      %{^c => rk} -> k > rk
+      _ -> true
+    end
+  end
 
   @doc "Encodes one stored item with offset."
   def write_item(_s, %{content: {:gc}, len: len}, offset),
@@ -386,18 +398,33 @@ defmodule Yex.Pure.Update do
     state = Store.get_state(s, client)
 
     cond do
+      # part of the struct falls into a hole left by an earlier out-of-order struct
+      (gap = Store.skip_overlap(s, client, clock, min(st.len, state - clock))) != nil ->
+        case missing(s, st) do
+          nil ->
+            {a, b} = gap
+            s = integrate_struct(s, trim_struct(st, b), a - clock)
+            s = Store.fill_skip(s, client, a, b - a)
+            process_queue(s, q, true)
+
+          _ ->
+            {s, q, p}
+        end
+
       clock + st.len <= state ->
         process_queue(s, rest, p)
 
-      clock > state ->
-        {s, q, p}
-
       true ->
-        offset = state - clock
-
         case missing(s, st) do
+          nil when clock > state ->
+            # Previous structs of this client are missing but nothing depends on them, so
+            # integrate it now and remember the hole (as yrs does).
+            s = Store.add_skip(s, client, state, clock - state)
+            s = integrate_struct(s, st, 0)
+            process_queue(s, rest, true)
+
           nil ->
-            s = integrate_struct(s, st, offset)
+            s = integrate_struct(s, st, state - clock)
             process_queue(s, rest, true)
 
           _ ->
@@ -406,7 +433,29 @@ defmodule Yex.Pure.Update do
     end
   end
 
+  # keeps the struct's units before clock `stop`
+  defp trim_struct(%{id: {_, k}, len: len} = st, stop) when k + len <= stop, do: st
+  defp trim_struct(%{kind: :gc, id: {_, k}} = st, stop), do: %{st | len: stop - k}
+
+  defp trim_struct(%{id: {_, k}} = st, stop) do
+    {lc, _} = Content.split(st.content, stop - k)
+    %{st | content: lc, len: stop - k}
+  end
+
   defp missing(_s, %{kind: :gc}), do: nil
+
+  defp missing(%{skips: skips} = s, st) when skips != %{} do
+    dep = fn
+      nil -> nil
+      {c, _} = id -> if Store.missing?(s, id), do: c
+    end
+
+    dep.(st.origin) || dep.(st.right_origin) ||
+      case st.parent do
+        {:id, pid} -> dep.(pid)
+        _ -> nil
+      end
+  end
 
   defp missing(s, %{id: {client, _}, origin: o, right_origin: ro, parent: p}) do
     sv = s.sv
@@ -418,7 +467,8 @@ defmodule Yex.Pure.Update do
       end
   end
 
-  defp dep_missing?(sv, client, {c, k}) when c != client do
+  # own-client dependencies matter too: a struct may be integrated ahead of its predecessors
+  defp dep_missing?(sv, _client, {c, k}) do
     case sv do
       %{^c => state} when k < state -> nil
       _ -> c
@@ -510,6 +560,16 @@ defmodule Yex.Pure.Update do
       state = Store.get_state(s, client)
       ranges = subtract_ranges(Store.merge_ranges(ranges), Map.get(known, client, []))
 
+      # deletions inside holes wait until the holes are filled
+      holes = Map.get(s.skips, client, [])
+
+      un =
+        Enum.reduce(intersect_ranges(ranges, holes), un, fn {k, l}, un ->
+          add_range(un, client, k, l)
+        end)
+
+      ranges = subtract_ranges(ranges, holes)
+
       Enum.reduce(ranges, {s, un}, fn {clock, len}, {s, un} ->
         end_clock = clock + len
 
@@ -529,6 +589,14 @@ defmodule Yex.Pure.Update do
         end
       end)
     end)
+  end
+
+  defp intersect_ranges(_rs, []), do: []
+
+  defp intersect_ranges(rs, holes) do
+    for {k, l} <- rs, {a, al} <- holes, max(k, a) < min(k + l, a + al) do
+      {max(k, a), min(k + l, a + al) - max(k, a)}
+    end
   end
 
   # both lists sorted and non-overlapping; returns the parts of `rs` not covered by `known`

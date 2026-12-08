@@ -81,7 +81,8 @@ defmodule Yex.LocalDoc do
   # ------------------------------------------------------------------ sync
 
   @spec encode_state_vector(t()) :: {:ok, binary()}
-  def encode_state_vector(%__MODULE__{store: s}), do: {:ok, Update.encode_sv(s.sv)}
+  def encode_state_vector(%__MODULE__{store: s}),
+    do: {:ok, Update.encode_sv(Yex.Pure.Store.public_sv(s))}
 
   @doc "Encodes everything the holder of `state_vector` lacks (all of it when nil)."
   @spec encode_state_as_update(t(), binary() | nil) :: {:ok, binary()} | {:error, term()}
