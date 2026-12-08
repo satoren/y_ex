@@ -1,0 +1,224 @@
+//! lib0 `Any` values, mirroring `Yex.Pure.Lib0.read_any/1` and `Lib0.any/1`.
+
+use crate::atoms;
+use crate::reader::Reader;
+use crate::writer;
+use crate::{Fallback, R};
+use rustler::types::tuple::make_tuple;
+use rustler::{Binary, Encoder, Env, Term, TermType};
+
+/// Decodes one value. Strings and buffers are sub-binaries of `bin`.
+pub fn read<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader) -> R<Term<'a>> {
+    let tag = r.u8()?;
+    Ok(match tag {
+        127 => atoms::undefined().encode(env),
+        126 => atoms::nil().encode(env),
+        125 => r.var_int()?.encode(env),
+        124 => {
+            let b = r.take(4)?;
+            let f = f32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            if !f.is_finite() {
+                return Err(Fallback);
+            }
+            (f as f64).encode(env)
+        }
+        123 => {
+            let b = r.take(8)?;
+            let f = f64::from_be_bytes(b.try_into().unwrap());
+            if !f.is_finite() {
+                return Err(Fallback);
+            }
+            f.encode(env)
+        }
+        122 => {
+            let b = r.take(8)?;
+            i64::from_be_bytes(b.try_into().unwrap()).encode(env)
+        }
+        121 => atoms::false_().encode(env),
+        120 => atoms::true_().encode(env),
+        119 => {
+            let (o, l) = r.var_bytes()?;
+            sub(env, bin, o, l)?
+        }
+        118 => {
+            let n = r.var_uint()? as usize;
+            let mut keys: Vec<Term<'a>> = Vec::with_capacity(n.min(1024));
+            let mut raw_keys: Vec<(usize, usize)> = Vec::with_capacity(n.min(1024));
+            let mut vals: Vec<Term<'a>> = Vec::with_capacity(n.min(1024));
+            for _ in 0..n {
+                let (o, l) = r.var_bytes()?;
+                let v = read(env, bin, r)?;
+                // the first occurrence of a key wins, as in the Elixir decoder
+                let kb = &r.buf[o..o + l];
+                if raw_keys.iter().any(|&(ko, kl)| &r.buf[ko..ko + kl] == kb) {
+                    continue;
+                }
+                raw_keys.push((o, l));
+                keys.push(sub(env, bin, o, l)?);
+                vals.push(v);
+            }
+            Term::map_from_term_arrays(env, &keys, &vals).map_err(|_| Fallback)?
+        }
+        117 => {
+            let n = r.var_uint()? as usize;
+            let mut items: Vec<Term<'a>> = Vec::with_capacity(n.min(4096));
+            for _ in 0..n {
+                items.push(read(env, bin, r)?);
+            }
+            items.encode(env)
+        }
+        116 => {
+            let (o, l) = r.var_bytes()?;
+            make_tuple(env, &[atoms::buffer().encode(env), sub(env, bin, o, l)?])
+        }
+        _ => return Err(Fallback),
+    })
+}
+
+#[inline]
+pub fn sub<'a>(env: Env<'a>, bin: &Binary<'a>, o: usize, l: usize) -> R<Term<'a>> {
+    Ok(bin.make_subbinary(o, l).map_err(|_| Fallback)?.to_term(env))
+}
+
+// ------------------------------------------------------------------ encoding
+
+pub fn write(out: &mut Vec<u8>, t: Term) -> R<()> {
+    match t.get_type() {
+        TermType::Atom => {
+            if t == atoms::nil().encode(t.get_env()) {
+                out.push(126)
+            } else if t == atoms::undefined().encode(t.get_env()) {
+                out.push(127)
+            } else if t == atoms::true_().encode(t.get_env()) {
+                out.push(120)
+            } else if t == atoms::false_().encode(t.get_env()) {
+                out.push(121)
+            } else {
+                return Err(Fallback);
+            }
+        }
+        TermType::Integer => {
+            let n: i64 = t.decode().map_err(|_| Fallback)?;
+            write_int(out, n);
+        }
+        TermType::Float => {
+            let f: f64 = t.decode().map_err(|_| Fallback)?;
+            write_float(out, f);
+        }
+        TermType::Binary => {
+            let b: Binary = t.decode().map_err(|_| Fallback)?;
+            if std::str::from_utf8(b.as_slice()).is_ok() {
+                out.push(119);
+            } else {
+                out.push(116);
+            }
+            writer::var_bytes(out, b.as_slice());
+        }
+        TermType::Tuple => {
+            let els = rustler::types::tuple::get_tuple(t).map_err(|_| Fallback)?;
+            if els.len() == 2 && els[0] == atoms::buffer().encode(t.get_env()) {
+                let b: Binary = els[1].decode().map_err(|_| Fallback)?;
+                out.push(116);
+                writer::var_bytes(out, b.as_slice());
+            } else {
+                return Err(Fallback);
+            }
+        }
+        TermType::List => {
+            let n = t.list_length().map_err(|_| Fallback)?;
+            out.push(117);
+            writer::var_uint(out, n as u64);
+            for el in t.into_list_iterator().map_err(|_| Fallback)? {
+                write(out, el)?;
+            }
+        }
+        TermType::Map => {
+            let env = t.get_env();
+            if let Ok(s) = t.map_get(atoms::struct_().encode(env)) {
+                if s == atoms::yex_buffer().encode(env) {
+                    let b: Binary = t
+                        .map_get(atoms::data().encode(env))
+                        .and_then(|d| d.decode())
+                        .map_err(|_| Fallback)?;
+                    out.push(116);
+                    writer::var_bytes(out, b.as_slice());
+                    return Ok(());
+                }
+                return Err(Fallback);
+            }
+            let size = t.map_size().map_err(|_| Fallback)?;
+            // past 32 keys the iteration order is a hash order; leave that to Elixir
+            if size > 32 {
+                return Err(Fallback);
+            }
+            out.push(118);
+            writer::var_uint(out, size as u64);
+            for (k, v) in rustler::types::map::MapIterator::new(t).ok_or(Fallback)? {
+                key_string(out, k)?;
+                write(out, v)?;
+            }
+        }
+        _ => return Err(Fallback),
+    }
+    Ok(())
+}
+
+/// `Lib0.var_string(to_string(key))` for the key types `to_string/1` handles plainly.
+fn key_string(out: &mut Vec<u8>, k: Term) -> R<()> {
+    match k.get_type() {
+        TermType::Binary => {
+            let b: Binary = k.decode().map_err(|_| Fallback)?;
+            writer::var_bytes(out, b.as_slice());
+        }
+        TermType::Atom => {
+            if k == atoms::nil().encode(k.get_env()) {
+                writer::var_bytes(out, b"");
+            } else {
+                let s = k.atom_to_string().map_err(|_| Fallback)?;
+                writer::var_bytes(out, s.as_bytes());
+            }
+        }
+        TermType::Integer => {
+            let n: i64 = k.decode().map_err(|_| Fallback)?;
+            writer::var_bytes(out, n.to_string().as_bytes());
+        }
+        _ => return Err(Fallback),
+    }
+    Ok(())
+}
+
+pub fn write_int(out: &mut Vec<u8>, n: i64) {
+    if (-0x7FFF_FFFF..=0x7FFF_FFFF).contains(&n) {
+        out.push(125);
+        writer::var_int(out, n);
+        return;
+    }
+    let f = n as f64;
+    let float_exact = n.unsigned_abs() < (1u64 << 53) || (f as i128) == n as i128;
+    if float_exact && f32_exact(f) {
+        out.push(124);
+        out.extend_from_slice(&(f as f32).to_be_bytes());
+    } else if float_exact {
+        out.push(123);
+        out.extend_from_slice(&f.to_be_bytes());
+    } else {
+        out.push(122);
+        out.extend_from_slice(&n.to_be_bytes());
+    }
+}
+
+pub fn write_float(out: &mut Vec<u8>, f: f64) {
+    if f32_exact(f) {
+        out.push(124);
+        out.extend_from_slice(&(f as f32).to_be_bytes());
+    } else {
+        out.push(123);
+        out.extend_from_slice(&f.to_be_bytes());
+    }
+}
+
+#[inline]
+fn f32_exact(f: f64) -> bool {
+    let g = f as f32;
+    g.is_finite() && (g as f64) == f
+}

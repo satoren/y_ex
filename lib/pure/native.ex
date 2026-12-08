@@ -1,0 +1,49 @@
+defmodule Yex.Pure.Native do
+  @moduledoc false
+  # Rust NIFs (native/yex_pure) for the hot, self-contained steps of the pure backend:
+  # translating between the Yjs update binary and the terms of `Yex.Pure.Update`. The
+  # document model and its processes stay in Elixir; these only build or read terms.
+  #
+  # Every NIF returns `{:ok, result}` or `:fallback`. On `:fallback` the caller runs the
+  # Elixir implementation, which handles malformed input (with its usual errors) and the
+  # rare shapes the NIF leaves out. Build with YEX_PURE_NIF=0 to leave the NIF out
+  # entirely: every call then falls back to Elixir.
+
+  @enabled System.get_env("YEX_PURE_NIF") not in ["0", "false"]
+
+  if @enabled do
+    use Rustler, otp_app: :y_ex, crate: "yex_pure", mode: :release
+  end
+
+  @doc "Whether the NIF is compiled in."
+  def enabled?, do: @enabled
+
+  # Inputs above these sizes run on a dirty CPU scheduler (each takes ~1 ms there).
+  @dirty_update_bytes 131_072
+  @dirty_encode_items 30_000
+
+  @doc "Decodes an update v1 like `Yex.Pure.Update.decode/1`: `{:ok, decoded}` or `:fallback`."
+  def decode_v1(bin) when byte_size(bin) > @dirty_update_bytes, do: decode_update_v1_dirty(bin)
+  def decode_v1(bin), do: decode_update_v1(bin)
+
+  @doc """
+  Encodes the structs part of an update v1 from the store: `{:ok, binary}` or `:fallback`.
+  `clients` is `[{client, from_clock, start_of_struct_holding_it}]` in output order.
+  """
+  def encode_structs(items, index, clients) when map_size(items) > @dirty_encode_items,
+    do: encode_structs_v1_dirty(items, index, clients)
+
+  def encode_structs(items, index, clients), do: encode_structs_v1(items, index, clients)
+
+  if @enabled do
+    def decode_update_v1(_bin), do: :erlang.nif_error(:nif_not_loaded)
+    def decode_update_v1_dirty(_bin), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_structs_v1(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_structs_v1_dirty(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
+  else
+    def decode_update_v1(_bin), do: :fallback
+    def decode_update_v1_dirty(_bin), do: :fallback
+    def encode_structs_v1(_items, _index, _clients), do: :fallback
+    def encode_structs_v1_dirty(_items, _index, _clients), do: :fallback
+  end
+end

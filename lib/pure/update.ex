@@ -2,7 +2,7 @@ defmodule Yex.Pure.Update do
   @moduledoc false
   # Yjs update format v1: decoding, encoding and integration.
   import Bitwise
-  alias Yex.Pure.{Lib0, Content, Store}
+  alias Yex.Pure.{Lib0, Content, Native, Store}
 
   # ------------------------------------------------------------------ decoding
 
@@ -15,6 +15,15 @@ defmodule Yex.Pure.Update do
 
   @doc "Decodes an update into {structs_by_client, delete_set}. Throws on malformed input."
   def decode(bin) do
+    case Native.decode_v1(bin) do
+      {:ok, decoded} -> decoded
+      :fallback -> decode_elixir(bin)
+    end
+  end
+
+  @doc false
+  # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
+  def decode_elixir(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
 
     {clients, rest} =
@@ -173,11 +182,31 @@ defmodule Yex.Pure.Update do
       |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
       |> Enum.sort_by(fn {c, _} -> -c end)
 
-    [
-      Lib0.var_uint(length(clients)),
+    specs =
       Enum.map(clients, fn {c, _} ->
-        clock = Map.get(remote_sv, c, 0)
-        clock = max(clock, first_clock(s, c))
+        clock = max(Map.get(remote_sv, c, 0), first_clock(s, c))
+
+        lo =
+          case Store.find_start(s, {c, clock}) do
+            {_, k} -> k
+            nil -> clock
+          end
+
+        {c, clock, lo}
+      end)
+
+    case Native.encode_structs(s.items, s.index, specs) do
+      {:ok, bin} -> bin
+      :fallback -> encode_structs_elixir(s, specs)
+    end
+  end
+
+  @doc false
+  # The Elixir encoder for `encode_structs/2`: the reference for the NIF, and its fallback.
+  def encode_structs_elixir(s, specs) do
+    [
+      Lib0.var_uint(length(specs)),
+      Enum.map(specs, fn {c, clock, _lo} ->
         entries = Store.client_entries_from(s, c, clock)
 
         [

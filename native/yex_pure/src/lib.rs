@@ -1,0 +1,23 @@
+//! Hot primitives of the pure Elixir backend (`Yex.Pure.*`).
+//!
+//! The document model stays in Elixir: these functions only translate between the
+//! Yjs binary update format and the Elixir terms that `Yex.Pure.Update` uses. Each one
+//! returns `{:ok, result}` or `:fallback`. `:fallback` means "let the Elixir code do
+//! it": malformed input (so that Elixir raises the same errors as before) and the rare
+//! shapes this crate does not handle (weak links, big integers, floats inside JSON...).
+
+mod any;
+mod atoms;
+mod decode;
+mod encode;
+mod json;
+mod reader;
+mod writer;
+
+/// Raised internally when the Elixir implementation should handle the input.
+#[derive(Debug)]
+pub struct Fallback;
+
+pub type R<T> = Result<T, Fallback>;
+
+rustler::init!("Elixir.Yex.Pure.Native");
