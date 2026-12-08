@@ -1620,7 +1620,7 @@ defmodule Yex.Nif do
   # ------------------------------------------------------------------ not implemented yet
 
   @all_nifs File.read!(Path.join(__DIR__, "pure/nif_defs.txt"))
-            |> String.split("\n", trim: true)
+            |> String.split(["\r\n", "\n"], trim: true)
             |> Enum.map(fn line ->
               [name, arity] = String.split(line, "/")
               {String.to_atom(name), String.to_integer(arity)}
