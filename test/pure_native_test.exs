@@ -70,8 +70,47 @@ defmodule Yex.Pure.NativeTest do
     assert decoded == Update.decode_elixir(update)
   end
 
-  defp check(doc) do
+  # Loading into an empty store natively must give the store the Elixir path builds.
+  defp assert_same_load(update, opts \\ []) do
+    empty =
+      struct(Store,
+        client_id: 99,
+        offset_kind: Keyword.get(opts, :offset_kind, :bytes),
+        skip_gc: Keyword.get(opts, :skip_gc, false)
+      )
+
+    {structs, ds, _} = Update.decode_elixir(update)
+
+    expected =
+      empty
+      |> Yex.Pure.Txn.begin(nil, make_ref())
+      |> then(&%{&1 | txn: %{&1.txn | local: false}})
+      |> Update.apply(structs, ds)
+      |> Yex.Pure.Txn.commit()
+
+    assert {:ok, got} = Update.load_into_empty(empty, update)
+    assert got.items == expected.items
+    assert got.sv == expected.sv
+    assert got.branches == expected.branches
+    assert Store.ds_from_store(got) == Store.ds_from_store(expected)
+    assert expected.pending == nil and expected.pending_ds == nil
+
+    idx = fn s ->
+      Elixir.Map.new(s.index, fn {c, i} -> {c, Yex.Pure.ClockIndex.to_list(i)} end)
+    end
+
+    assert idx.(got) == idx.(expected)
+  end
+
+  defp check(doc, load \\ true) do
     {:ok, update} = Yex.encode_state_as_update(doc)
+
+    if load do
+      assert_same_load(update)
+      assert_same_load(update, offset_kind: :utf16)
+      assert_same_load(update, skip_gc: true)
+    end
+
     assert_same_decoding(update)
     assert_same_v2(update)
     assert_same_encoding(doc)
@@ -179,11 +218,40 @@ defmodule Yex.Pure.NativeTest do
     check(doc)
   end
 
+  test "deleted nested types, overwritten map keys and split deletions load the same" do
+    doc = Doc.new()
+    m = Doc.get_map(doc, "m")
+    Map.set(m, "t", Yex.TextPrelim.from("nested text 😀"))
+    Map.set(m, "a", Yex.ArrayPrelim.from([1, Yex.MapPrelim.from(%{"x" => "y"})]))
+    Map.set(m, "k", 1)
+    Map.set(m, "k", 2)
+    Map.set(m, "k", "three")
+    Map.delete(m, "t")
+    t = Doc.get_text(doc, "text")
+    Text.insert(t, 0, "abcdefghij")
+    Text.delete(t, 2, 3)
+    Text.insert(t, 4, "XY")
+    Text.delete(t, 0, 1)
+    a = Doc.get_array(doc, "arr")
+    Array.insert_list(a, 0, Enum.to_list(1..20))
+    Array.delete_range(a, 3, 10)
+    check(doc)
+
+    # remote deletions arrive in the update's delete set, splitting structs
+    other = Doc.new()
+    :ok = Yex.apply_update(other, Yex.encode_state_as_update!(doc))
+    Text.delete(Doc.get_text(other, "text"), 1, 2)
+    Map.delete(Doc.get_map(other, "m"), "a")
+    check(other)
+  end
+
   test "sub documents" do
     doc = Doc.new()
     m = Doc.get_map(doc, "m")
     Map.set(m, "sub", Yex.Doc.new())
-    check(doc)
+    # sub documents are integrated by the Elixir code
+    assert Update.load_into_empty(%Store{}, Yex.encode_state_as_update!(doc)) == :fallback
+    check(doc, false)
   end
 
   test "random edits by several clients" do
@@ -215,8 +283,51 @@ defmodule Yex.Pure.NativeTest do
     Enum.each(docs, &check/1)
   end
 
+  test "loading concurrent edits of text, arrays and maps (fuzz)" do
+    for seed <- 1..25 do
+      :rand.seed(:exsss, {seed, 5, 9})
+
+      docs =
+        for i <- 1..3,
+            do: Doc.with_options(%Yex.Doc.Options{client_id: i * 7, offset_kind: :utf16})
+
+      for round <- 1..40 do
+        for d <- docs do
+          t = Doc.get_text(d, "t")
+          a = Doc.get_array(d, "a")
+          m = Doc.get_map(d, "m")
+          tl = Text.length(t)
+          al = Array.length(a)
+
+          case :rand.uniform(7) do
+            1 when tl > 3 -> Text.delete(t, :rand.uniform(tl - 1) - 1, 2)
+            2 when al > 2 -> Array.delete(a, :rand.uniform(al) - 1)
+            3 -> Map.set(m, "k#{:rand.uniform(4)}", :rand.uniform(100))
+            4 -> Map.delete(m, "k#{:rand.uniform(4)}")
+            5 -> Array.insert(a, :rand.uniform(al + 1) - 1, Enum.random(["x", 1, nil, [1]]))
+            _ -> Text.insert(t, :rand.uniform(tl + 1) - 1, Enum.random(["ab", "é", "😀", "z"]))
+          end
+        end
+
+        if rem(round, :rand.uniform(6)) == 0 do
+          for d1 <- docs, d2 <- docs, d1 != d2 do
+            {:ok, sv} = Yex.encode_state_vector(d2)
+            :ok = Yex.apply_update(d2, Yex.encode_state_as_update!(d1, sv))
+          end
+        end
+      end
+
+      for d <- docs do
+        update = Yex.encode_state_as_update!(d)
+        assert_same_load(update)
+        assert_same_load(update, offset_kind: :utf16)
+      end
+    end
+  end
+
   test "a Yjs document from the test data" do
     update = File.read!(Path.expand("test_data/blocknote_data.bin", __DIR__))
+    assert_same_load(update)
     assert_same_decoding(update)
     assert_same_v2(update)
     doc = Doc.new()

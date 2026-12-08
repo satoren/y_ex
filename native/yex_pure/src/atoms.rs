@@ -39,4 +39,12 @@ rustler::atoms! {
     struct_ = "__struct__",
     data,
     yex_buffer = "Elixir.Yex.Buffer",
+    left,
+    right,
+    ulen,
+    keep,
+    redone,
+    start,
+    ilen,
+    tag,
 }

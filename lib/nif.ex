@@ -1047,7 +1047,25 @@ defmodule Yex.Nif do
   def encode_diff_and_state_vector_v1_dirty(doc, txn, sv),
     do: encode_diff_and_state_vector_v1(doc, txn, sv, nil)
 
-  def apply_update_v1(doc, txn, update) do
+  def apply_update_v1(%Yex.Doc{reference: ref} = doc, nil, update) do
+    # Loading into an empty doc outside a transaction takes the native one-pass path.
+    loaded =
+      DocProc.raw(ref, fn s ->
+        case Update.load_into_empty(s, update) do
+          {:ok, s} -> {:ok, s}
+          :fallback -> {:fallback, s}
+        end
+      end)
+
+    case loaded do
+      :ok -> :ok
+      :fallback -> apply_update_v1_slow(doc, nil, update)
+    end
+  end
+
+  def apply_update_v1(doc, txn, update), do: apply_update_v1_slow(doc, txn, update)
+
+  defp apply_update_v1_slow(doc, txn, update) do
     case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(Update.decode(update))} end) do
       {:ok, {structs, ds, _rest}} ->
         w(doc, txn, fn s ->

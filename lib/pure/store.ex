@@ -460,7 +460,7 @@ defmodule Yex.Pure.Store do
             true -> b.start
           end
 
-        left = resolve_conflicts(s, it, o, it.left, MapSet.new(), MapSet.new())
+        left = resolve_conflicts(s, it, o, it.left, %{}, %{})
         {%{it | left: left}, if(left == it.left, do: left_it, else: left && item(s, left))}
       else
         {it, left_it}
@@ -535,8 +535,9 @@ defmodule Yex.Pure.Store do
       left
     else
       oi = item(s, o)
-      before_origin = MapSet.put(before_origin, o)
-      conflicting = MapSet.put(conflicting, o)
+      # plain maps used as sets: cheaper than MapSet on this hot path
+      before_origin = Map.put(before_origin, o, true)
+      conflicting = Map.put(conflicting, o, true)
       {c, _} = it.id
 
       cond do
@@ -544,16 +545,16 @@ defmodule Yex.Pure.Store do
           {oc, _} = oi.id
 
           cond do
-            oc < c -> resolve_conflicts(s, it, oi.right, o, MapSet.new(), before_origin)
+            oc < c -> resolve_conflicts(s, it, oi.right, o, %{}, before_origin)
             it.right_origin == oi.right_origin -> left
             true -> resolve_conflicts(s, it, oi.right, left, conflicting, before_origin)
           end
 
-        oi.origin != nil and MapSet.member?(before_origin, find_start(s, oi.origin)) ->
-          if MapSet.member?(conflicting, find_start(s, oi.origin)) do
+        oi.origin != nil and is_map_key(before_origin, find_start(s, oi.origin)) ->
+          if is_map_key(conflicting, find_start(s, oi.origin)) do
             resolve_conflicts(s, it, oi.right, left, conflicting, before_origin)
           else
-            resolve_conflicts(s, it, oi.right, o, MapSet.new(), before_origin)
+            resolve_conflicts(s, it, oi.right, o, %{}, before_origin)
           end
 
         true ->

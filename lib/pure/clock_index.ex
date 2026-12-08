@@ -18,6 +18,14 @@ defmodule Yex.Pure.ClockIndex do
 
   def new, do: {:gb_trees.empty(), %{}}
 
+  @doc "Builds an index from its bucket map (`%{bucket => starts descending}`)."
+  def from_buckets(buckets) do
+    tree =
+      buckets |> Map.keys() |> Enum.map(&{-&1, true}) |> Enum.sort() |> :gb_trees.from_orddict()
+
+    {tree, buckets}
+  end
+
   def empty?({_tree, buckets}), do: map_size(buckets) == 0
 
   @doc "Adds a start known to be absent."

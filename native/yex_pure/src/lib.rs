@@ -11,6 +11,7 @@ mod atoms;
 mod decode;
 mod encode;
 mod json;
+mod load;
 mod reader;
 mod v2;
 mod writer;

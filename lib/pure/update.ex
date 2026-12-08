@@ -2,7 +2,7 @@ defmodule Yex.Pure.Update do
   @moduledoc false
   # Yjs update format v1: decoding, encoding and integration.
   import Bitwise
-  alias Yex.Pure.{Lib0, Content, Native, Store}
+  alias Yex.Pure.{ClockIndex, Lib0, Content, Native, Store}
 
   # ------------------------------------------------------------------ decoding
 
@@ -370,6 +370,63 @@ defmodule Yex.Pure.Update do
   end
 
   # ------------------------------------------------------------------ applying
+
+  @doc """
+  Applies update v1 `bin` to a store with no structs and no open transaction in one
+  native pass: the same store as `Txn.begin |> apply |> Txn.commit` would give, when
+  nothing in that commit is observable (no subscriptions, undo managers or sub
+  documents). Returns `{:ok, store}` or `:fallback`.
+  """
+  def load_into_empty(%Store{} = s, bin) do
+    if loadable?(s) do
+      roots = for {{:root, name}, b} <- s.branches, do: {name, b.kind, b.tag}
+
+      case Native.load_v1(bin, roots, s.offset_kind == :utf16, s.skip_gc) do
+        {:ok, {items, index, sv, branches, dsx}} ->
+          items = :maps.from_list(item_maps(items, []))
+          index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
+          {:ok, %{s | items: items, index: index, sv: sv, branches: branches, dsx: {dsx, []}}}
+
+        :fallback ->
+          :fallback
+      end
+    else
+      :fallback
+    end
+  end
+
+  # the item tuples of the load NIF as the item maps of Store.new_item/9
+  defp item_maps([], acc), do: acc
+
+  defp item_maps([{id, len, l, r, o, ro, p, ps, c, ulen, del} | rest], acc) do
+    it = %{
+      id: id,
+      len: len,
+      left: l,
+      right: r,
+      origin: o,
+      right_origin: ro,
+      parent: p,
+      parent_sub: ps,
+      content: c,
+      ulen: ulen,
+      deleted: del,
+      keep: false,
+      redone: nil
+    }
+
+    item_maps(rest, [{id, it} | acc])
+  end
+
+  defp loadable?(s) do
+    s.txn == nil and s.items == %{} and s.pending == nil and s.pending_ds == nil and
+      s.skips == %{} and s.subs == %{} and not is_map_key(s.extra, :undo) and
+      s.dsx == {%{}, []} and
+      Enum.all?(s.branches, fn
+        {{:root, _}, %{start: nil, map: m, len: 0, ilen: 0, item: nil}} -> m == %{}
+        _ -> false
+      end)
+  end
 
   @doc """
   Integrates decoded structs and a delete set into the state (which must have an open
