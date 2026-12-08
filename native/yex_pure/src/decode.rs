@@ -26,32 +26,8 @@ pub fn wrap<'a>(env: Env<'a>, r: R<Term<'a>>) -> Term<'a> {
     }
 }
 
-/// Keys in the order the struct maps are built with.
-struct Keys<'a> {
-    item: [Term<'a>; 8],
-    short: [Term<'a>; 3],
-}
-
 fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
     let mut r = Reader::new(bin.as_slice());
-    let keys = Keys {
-        item: [
-            atoms::kind().encode(env),
-            atoms::id().encode(env),
-            atoms::len().encode(env),
-            atoms::origin().encode(env),
-            atoms::right_origin().encode(env),
-            atoms::parent().encode(env),
-            atoms::parent_sub().encode(env),
-            atoms::content().encode(env),
-        ],
-        short: [
-            atoms::kind().encode(env),
-            atoms::id().encode(env),
-            atoms::len().encode(env),
-        ],
-    };
-
     let n = r.var_uint()?;
     let mut order: Vec<u64> = Vec::new();
     let mut by_client: HashMap<u64, Vec<Term<'a>>> = HashMap::new();
@@ -64,7 +40,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
             Vec::new()
         });
         for _ in 0..num {
-            let (st, len) = read_struct(env, bin, &mut r, &keys, client, clock)?;
+            let (st, len) = read_struct(env, bin, &mut r, client, clock)?;
             list.push(st);
             clock = clock.checked_add(len).ok_or(Fallback)?;
         }
@@ -93,7 +69,6 @@ fn read_struct<'a>(
     env: Env<'a>,
     bin: &Binary<'a>,
     r: &mut Reader,
-    keys: &Keys<'a>,
     client: u64,
     clock: u64,
 ) -> R<(Term<'a>, u64)> {
@@ -107,9 +82,10 @@ fn read_struct<'a>(
             } else {
                 atoms::skip()
             };
-            let vals = [kind.encode(env), id, len.encode(env)];
-            let m = Term::map_from_term_arrays(env, &keys.short, &vals).map_err(|_| Fallback)?;
-            Ok((m, len))
+            Ok((
+                make_tuple(env, &[kind.encode(env), id, len.encode(env)]),
+                len,
+            ))
         }
         cref => {
             let nil = atoms::nil().encode(env);
@@ -142,8 +118,9 @@ fn read_struct<'a>(
                 nil
             };
             let (content, len) = read_content(env, bin, r, cref)?;
+            // Elixir turns the tuple into the struct map (a map literal there
+            // is much cheaper than building a map through the NIF API).
             let vals = [
-                atoms::item().encode(env),
                 id,
                 len.encode(env),
                 origin,
@@ -152,8 +129,7 @@ fn read_struct<'a>(
                 parent_sub,
                 content,
             ];
-            let m = Term::map_from_term_arrays(env, &keys.item, &vals).map_err(|_| Fallback)?;
-            Ok((m, len))
+            Ok((make_tuple(env, &vals), len))
         }
     }
 }

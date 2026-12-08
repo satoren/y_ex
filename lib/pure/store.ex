@@ -460,7 +460,23 @@ defmodule Yex.Pure.Store do
             true -> b.start
           end
 
-        left = resolve_conflicts(s, it, o, it.left, %{}, %{})
+        {c, _} = it.id
+
+        left =
+          resolve_conflicts(
+            s.items,
+            s,
+            o,
+            it.left,
+            0,
+            0,
+            [],
+            c,
+            it.origin,
+            it.right_origin,
+            it.right
+          )
+
         {%{it | left: left}, if(left == it.left, do: left_it, else: left && item(s, left))}
       else
         {it, left_it}
@@ -530,36 +546,77 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  defp resolve_conflicts(s, it, o, left, conflicting, before_origin) do
-    if o == nil or o == it.right do
-      left
-    else
-      oi = item(s, o)
-      # plain maps used as sets: cheaper than MapSet on this hot path
-      before_origin = Map.put(before_origin, o, true)
-      conflicting = Map.put(conflicting, o, true)
-      {c, _} = it.id
+  # YATA conflict walk. Visited structs are kept with their step; the
+  # "conflicting" set of Yjs is the visited structs with step >= `reset`.
+  # `seen` starts as a list (cheap while every struct shares our origin) and
+  # becomes a map the first time a membership test is needed.
+  defp resolve_conflicts(_items, _s, nil, left, _step, _reset, _seen, _c, _org, _ro, _r),
+    do: left
 
-      cond do
-        it.origin == oi.origin ->
-          {oc, _} = oi.id
+  defp resolve_conflicts(_items, _s, r, left, _step, _reset, _seen, _c, _org, _ro, r), do: left
 
-          cond do
-            oc < c -> resolve_conflicts(s, it, oi.right, o, %{}, before_origin)
-            it.right_origin == oi.right_origin -> left
-            true -> resolve_conflicts(s, it, oi.right, left, conflicting, before_origin)
-          end
+  defp resolve_conflicts(items, s, o, left, step, reset, seen, c, org, ro, r) do
+    %{^o => %{id: {oc, _}, origin: oorg, right_origin: oro, right: next}} = items
+    step1 = step + 1
 
-        oi.origin != nil and is_map_key(before_origin, find_start(s, oi.origin)) ->
-          if is_map_key(conflicting, find_start(s, oi.origin)) do
-            resolve_conflicts(s, it, oi.right, left, conflicting, before_origin)
-          else
-            resolve_conflicts(s, it, oi.right, o, %{}, before_origin)
-          end
+    cond do
+      oorg == org ->
+        seen = [{o, step} | seen]
 
-        true ->
-          left
-      end
+        cond do
+          oc < c -> resolve_conflicts(items, s, next, o, step1, step1, seen, c, org, ro, r)
+          ro == oro -> left
+          true -> resolve_conflicts(items, s, next, left, step1, reset, seen, c, org, ro, r)
+        end
+
+      oorg != nil ->
+        seen = Map.put(:maps.from_list(seen), o, step)
+        conflict_origin(items, s, o, left, step, reset, seen, c, org, ro, r, oorg, next)
+
+      true ->
+        left
+    end
+  end
+
+  defp resolve_conflicts_m(_items, _s, nil, left, _step, _reset, _seen, _c, _org, _ro, _r),
+    do: left
+
+  defp resolve_conflicts_m(_items, _s, r, left, _step, _reset, _seen, _c, _org, _ro, r), do: left
+
+  defp resolve_conflicts_m(items, s, o, left, step, reset, seen, c, org, ro, r) do
+    %{^o => %{id: {oc, _}, origin: oorg, right_origin: oro, right: next}} = items
+    seen = Map.put(seen, o, step)
+
+    cond do
+      oorg == org ->
+        step1 = step + 1
+
+        cond do
+          oc < c -> resolve_conflicts_m(items, s, next, o, step1, step1, seen, c, org, ro, r)
+          ro == oro -> left
+          true -> resolve_conflicts_m(items, s, next, left, step1, reset, seen, c, org, ro, r)
+        end
+
+      oorg != nil ->
+        conflict_origin(items, s, o, left, step, reset, seen, c, org, ro, r, oorg, next)
+
+      true ->
+        left
+    end
+  end
+
+  defp conflict_origin(items, s, o, left, step, reset, seen, c, org, ro, r, oorg, next) do
+    step1 = step + 1
+
+    case Map.get(seen, find_start(s, oorg)) do
+      nil ->
+        left
+
+      idx when idx >= reset ->
+        resolve_conflicts_m(items, s, next, left, step1, reset, seen, c, org, ro, r)
+
+      _ ->
+        resolve_conflicts_m(items, s, next, o, step1, step1, seen, c, org, ro, r)
     end
   end
 

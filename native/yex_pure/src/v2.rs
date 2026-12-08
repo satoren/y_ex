@@ -292,21 +292,6 @@ fn decode_update_v2_dirty<'a>(env: Env<'a>, bin: Binary<'a>) -> Term<'a> {
 
 fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
     let mut d = Dec::new(env, bin)?;
-    let item_keys = [
-        atoms::kind().encode(env),
-        atoms::id().encode(env),
-        atoms::len().encode(env),
-        atoms::origin().encode(env),
-        atoms::right_origin().encode(env),
-        atoms::parent().encode(env),
-        atoms::parent_sub().encode(env),
-        atoms::content().encode(env),
-    ];
-    let short_keys = [
-        atoms::kind().encode(env),
-        atoms::id().encode(env),
-        atoms::len().encode(env),
-    ];
     let nil = atoms::nil().encode(env);
 
     let n = d.rest.var_uint()?;
@@ -330,10 +315,8 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
                     } else {
                         (d.rest.var_uint()?, atoms::skip())
                     };
-                    let vals = [kind.encode(env), id, len.encode(env)];
                     (
-                        Term::map_from_term_arrays(env, &short_keys, &vals)
-                            .map_err(|_| Fallback)?,
+                        make_tuple(env, &[kind.encode(env), id, len.encode(env)]),
                         len,
                     )
                 }
@@ -359,7 +342,6 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
                     };
                     let (content, len) = read_content(&mut d, cref)?;
                     let vals = [
-                        atoms::item().encode(env),
                         id,
                         len.encode(env),
                         origin,
@@ -368,10 +350,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
                         parent_sub,
                         content,
                     ];
-                    (
-                        Term::map_from_term_arrays(env, &item_keys, &vals).map_err(|_| Fallback)?,
-                        len,
-                    )
+                    (make_tuple(env, &vals), len)
                 }
             };
             by_client.get_mut(&client).unwrap().push(st);

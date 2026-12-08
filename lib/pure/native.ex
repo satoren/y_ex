@@ -23,8 +23,10 @@ defmodule Yex.Pure.Native do
   @dirty_encode_items 30_000
 
   @doc "Decodes an update v1 like `Yex.Pure.Update.decode/1`: `{:ok, decoded}` or `:fallback`."
-  def decode_v1(bin) when byte_size(bin) > @dirty_update_bytes, do: decode_update_v1_dirty(bin)
-  def decode_v1(bin), do: decode_update_v1(bin)
+  def decode_v1(bin) when byte_size(bin) > @dirty_update_bytes,
+    do: decoded(decode_update_v1_dirty(bin))
+
+  def decode_v1(bin), do: decoded(decode_update_v1(bin))
 
   @doc """
   Encodes the structs part of an update v1 from the store: `{:ok, binary}` or `:fallback`.
@@ -35,8 +37,39 @@ defmodule Yex.Pure.Native do
 
   def encode_structs(items, index, clients), do: encode_structs_v1(items, index, clients)
 
-  def decode_v2(bin) when byte_size(bin) > @dirty_update_bytes, do: decode_update_v2_dirty(bin)
-  def decode_v2(bin), do: decode_update_v2(bin)
+  def decode_v2(bin) when byte_size(bin) > @dirty_update_bytes,
+    do: decoded(decode_update_v2_dirty(bin))
+
+  def decode_v2(bin), do: decoded(decode_update_v2(bin))
+
+  # The decoders return structs as tuples; map literals here are far cheaper
+  # than building maps through the NIF API.
+  defp decoded({:ok, decoded}) do
+    clients = :maps.map(fn _, l -> structs(l, []) end, elem(decoded, 0))
+    {:ok, put_elem(decoded, 0, clients)}
+  end
+
+  defp decoded(:fallback), do: :fallback
+
+  defp structs([], acc), do: :lists.reverse(acc)
+
+  defp structs([{id, len, o, ro, p, ps, c} | t], acc) do
+    it = %{
+      kind: :item,
+      id: id,
+      len: len,
+      origin: o,
+      right_origin: ro,
+      parent: p,
+      parent_sub: ps,
+      content: c
+    }
+
+    structs(t, [it | acc])
+  end
+
+  defp structs([{kind, id, len} | t], acc),
+    do: structs(t, [%{kind: kind, id: id, len: len} | acc])
 
   @doc "`Yex.Pure.UpdateV2.encode_state_as_update/2`; `ds` is the encoded v2 delete set."
   def encode_store_v2(items, index, clients, ds) when map_size(items) > @dirty_encode_items,
