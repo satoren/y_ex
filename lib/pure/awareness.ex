@@ -204,12 +204,12 @@ defmodule Yex.Pure.Awareness do
     end
   end
 
-  def decode_json(s), do: JSON.decode!(s) |> from_json()
+  def decode_json(s), do: Yex.Pure.Json.decode!(s) |> from_json()
   defp from_json(l) when is_list(l), do: Enum.map(l, &from_json/1)
   defp from_json(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, from_json(v)} end)
   defp from_json(v), do: v
 
-  def encode_json(v), do: JSON.encode!(to_json(v))
+  def encode_json(v), do: Yex.Pure.Json.encode!(to_json(v))
   defp to_json({:buffer, b}), do: :binary.bin_to_list(b)
   defp to_json(:undefined), do: nil
   defp to_json(l) when is_list(l), do: Enum.map(l, &to_json/1)

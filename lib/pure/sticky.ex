@@ -280,12 +280,12 @@ defmodule Yex.Pure.Sticky do
     case scope do
       {:relative, {c, k}} -> ~s({"item":{"client":#{c},"clock":#{k}},"assoc":#{a}})
       {:nested, {c, k}} -> ~s({"type":{"client":#{c},"clock":#{k}},"assoc":#{a}})
-      {:root, name} -> ~s({"tname":#{JSON.encode!(name)},"assoc":#{a}})
+      {:root, name} -> ~s({"tname":#{Yex.Pure.Json.encode!(name)},"assoc":#{a}})
     end
   end
 
   def from_json(json) do
-    case JSON.decode(json) do
+    case Yex.Pure.Json.decode(json) do
       {:ok, m} when is_map(m) ->
         if Enum.any?(Map.keys(m), &(&1 not in ["item", "type", "tname", "assoc"])),
           do: throw(:bad)
