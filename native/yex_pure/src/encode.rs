@@ -44,7 +44,12 @@ struct Ctx<'a> {
     k_content: Term<'a>,
 }
 
-fn encode<'a>(env: Env<'a>, items: Term<'a>, index: Term<'a>, clients: &[(u64, u64, u64)]) -> R<Term<'a>> {
+fn encode<'a>(
+    env: Env<'a>,
+    items: Term<'a>,
+    index: Term<'a>,
+    clients: &[(u64, u64, u64)],
+) -> R<Term<'a>> {
     let cx = Ctx {
         env,
         nil: atoms::nil().encode(env),
@@ -67,7 +72,10 @@ fn encode<'a>(env: Env<'a>, items: Term<'a>, index: Term<'a>, clients: &[(u64, u
             let it = items
                 .map_get(make_tuple(env, &[client.encode(env), k.encode(env)]))
                 .map_err(|_| Fallback)?;
-            let len: u64 = it.map_get(cx.k_len).and_then(|l| l.decode()).map_err(|_| Fallback)?;
+            let len: u64 = it
+                .map_get(cx.k_len)
+                .and_then(|l| l.decode())
+                .map_err(|_| Fallback)?;
             if k + len <= pos {
                 continue;
             }
@@ -94,7 +102,7 @@ fn encode<'a>(env: Env<'a>, items: Term<'a>, index: Term<'a>, clients: &[(u64, u
 
 /// Ascending struct starts >= `lo` of `client`, read from its ClockIndex
 /// (`{gb_tree, %{bucket => [start, ...] descending}}`, buckets of 64 clocks).
-fn starts_from<'a>(env: Env<'a>, index: Term<'a>, client: u64, lo: u64) -> R<Vec<u64>> {
+pub fn starts_from<'a>(env: Env<'a>, index: Term<'a>, client: u64, lo: u64) -> R<Vec<u64>> {
     let idx = match index.map_get(client.encode(env)) {
         Ok(i) => i,
         Err(_) => return Ok(Vec::new()),
@@ -208,7 +216,7 @@ fn write_item<'a>(
     write_content(env, out, ctag, &c, len, offset)
 }
 
-fn content_ref<'a>(env: Env<'a>, t: Term<'a>) -> R<u8> {
+pub fn content_ref<'a>(env: Env<'a>, t: Term<'a>) -> R<u8> {
     Ok(if t == atoms::string().encode(env) {
         4
     } else if t == atoms::any().encode(env) {
@@ -262,12 +270,17 @@ fn write_content<'a>(
                 }
             }
         }
-    } else if (ctag == atoms::any().encode(env) || ctag == atoms::json().encode(env)) && arity == 2 {
+    } else if (ctag == atoms::any().encode(env) || ctag == atoms::json().encode(env)) && arity == 2
+    {
         let n = c[1].list_length().map_err(|_| Fallback)? as u64;
         let skip = offset.min(n);
         writer::var_uint(out, n - skip);
         let is_any = ctag == atoms::any().encode(env);
-        for el in c[1].into_list_iterator().map_err(|_| Fallback)?.skip(skip as usize) {
+        for el in c[1]
+            .into_list_iterator()
+            .map_err(|_| Fallback)?
+            .skip(skip as usize)
+        {
             if is_any {
                 any::write(out, el)?;
             } else {
@@ -312,7 +325,14 @@ fn write_type<'a>(env: Env<'a>, out: &mut Vec<u8>, kind: Term<'a>, tag: Term<'a>
         writer::var_uint(out, 5);
     } else if kind == atoms::xml_element().encode(env) || kind == atoms::xml_hook().encode(env) {
         let t: Binary = tag.decode().map_err(|_| Fallback)?;
-        writer::var_uint(out, if kind == atoms::xml_element().encode(env) { 3 } else { 5 });
+        writer::var_uint(
+            out,
+            if kind == atoms::xml_element().encode(env) {
+                3
+            } else {
+                5
+            },
+        );
         writer::var_bytes(out, t.as_slice());
     } else if kind == atoms::weak_link().encode(env) {
         let t: Binary = tag.decode().map_err(|_| Fallback)?;
@@ -339,7 +359,7 @@ fn write_type<'a>(env: Env<'a>, out: &mut Vec<u8>, kind: Term<'a>, tag: Term<'a>
 
 /// Byte offset of UTF-16 offset `n` in UTF-8 `s`, and whether `n` falls inside an
 /// astral character (then the offset is that character's first byte).
-fn byte_at16(s: &[u8], mut n: u64) -> (usize, bool) {
+pub fn byte_at16(s: &[u8], mut n: u64) -> (usize, bool) {
     let mut b = 0usize;
     while n > 0 && b < s.len() {
         let c = s[b];

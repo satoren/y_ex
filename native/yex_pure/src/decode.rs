@@ -70,10 +70,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
         }
     }
     let ckeys: Vec<Term<'a>> = order.iter().map(|c| c.encode(env)).collect();
-    let cvals: Vec<Term<'a>> = order
-        .iter()
-        .map(|c| by_client[c].encode(env))
-        .collect();
+    let cvals: Vec<Term<'a>> = order.iter().map(|c| by_client[c].encode(env)).collect();
     let clients = Term::map_from_term_arrays(env, &ckeys, &cvals).map_err(|_| Fallback)?;
 
     let ds = read_ds(env, &mut r)?;
@@ -105,15 +102,27 @@ fn read_struct<'a>(
     match info & 0x1F {
         0 | 10 => {
             let len = r.var_uint()?;
-            let kind = if info & 0x1F == 0 { atoms::gc() } else { atoms::skip() };
+            let kind = if info & 0x1F == 0 {
+                atoms::gc()
+            } else {
+                atoms::skip()
+            };
             let vals = [kind.encode(env), id, len.encode(env)];
             let m = Term::map_from_term_arrays(env, &keys.short, &vals).map_err(|_| Fallback)?;
             Ok((m, len))
         }
         cref => {
             let nil = atoms::nil().encode(env);
-            let origin = if info & 0x80 != 0 { read_id(env, r)? } else { nil };
-            let right_origin = if info & 0x40 != 0 { read_id(env, r)? } else { nil };
+            let origin = if info & 0x80 != 0 {
+                read_id(env, r)?
+            } else {
+                nil
+            };
+            let right_origin = if info & 0x40 != 0 {
+                read_id(env, r)?
+            } else {
+                nil
+            };
             let cant_copy = info & 0xC0 == 0;
             let parent = if cant_copy {
                 if r.var_uint()? == 1 {
@@ -195,7 +204,10 @@ fn read_content<'a>(
             if std::str::from_utf8(s).is_err() {
                 return Err(Fallback);
             }
-            (tag(env, atoms::string(), &[sub(env, bin, o, l)?]), utf16_len(s))
+            (
+                tag(env, atoms::string(), &[sub(env, bin, o, l)?]),
+                utf16_len(s),
+            )
         }
         5 => {
             let (o, l) = r.var_bytes()?;
@@ -220,7 +232,11 @@ fn read_content<'a>(
                     let k = atoms::xml_element().encode(env);
                     tag(env, atoms::type_(), &[k, sub(env, bin, o, l)?])
                 }
-                4 => tag(env, atoms::type_(), &[atoms::xml_fragment().encode(env), nil]),
+                4 => tag(
+                    env,
+                    atoms::type_(),
+                    &[atoms::xml_fragment().encode(env), nil],
+                ),
                 5 => tag(env, atoms::type_(), &[atoms::xml_hook().encode(env), nil]),
                 6 => tag(env, atoms::type_(), &[atoms::xml_text().encode(env), nil]),
                 // weak links are validated by the Elixir decoder

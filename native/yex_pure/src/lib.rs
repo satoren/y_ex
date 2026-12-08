@@ -12,6 +12,7 @@ mod decode;
 mod encode;
 mod json;
 mod reader;
+mod v2;
 mod writer;
 
 /// Raised internally when the Elixir implementation should handle the input.

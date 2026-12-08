@@ -35,15 +35,44 @@ defmodule Yex.Pure.Native do
 
   def encode_structs(items, index, clients), do: encode_structs_v1(items, index, clients)
 
+  def decode_v2(bin) when byte_size(bin) > @dirty_update_bytes, do: decode_update_v2_dirty(bin)
+  def decode_v2(bin), do: decode_update_v2(bin)
+
+  @doc "`Yex.Pure.UpdateV2.encode_state_as_update/2`; `ds` is the encoded v2 delete set."
+  def encode_store_v2(items, index, clients, ds) when map_size(items) > @dirty_encode_items,
+    do: encode_store_v2_dirty(items, index, clients, ds)
+
+  def encode_store_v2(items, index, clients, ds),
+    do: encode_store_v2_nif(items, index, clients, ds)
+
+  @doc "`Yex.Pure.UpdateV2.encode_decoded/3` for sorted, non-empty `[{client, structs}]`."
+  def encode_decoded_v2(clients, ds) do
+    if Enum.reduce(clients, 0, fn {_, l}, n -> n + length(l) end) > @dirty_encode_items,
+      do: encode_decoded_v2_dirty(clients, ds),
+      else: encode_decoded_v2_nif(clients, ds)
+  end
+
   if @enabled do
     def decode_update_v1(_bin), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1_dirty(_bin), do: :erlang.nif_error(:nif_not_loaded)
     def encode_structs_v1(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
     def encode_structs_v1_dirty(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
+    def decode_update_v2(_bin), do: :erlang.nif_error(:nif_not_loaded)
+    def decode_update_v2_dirty(_bin), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_store_v2_nif(_i, _x, _c, _d), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_store_v2_dirty(_i, _x, _c, _d), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_decoded_v2_nif(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_decoded_v2_dirty(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
   else
     def decode_update_v1(_bin), do: :fallback
     def decode_update_v1_dirty(_bin), do: :fallback
     def encode_structs_v1(_items, _index, _clients), do: :fallback
     def encode_structs_v1_dirty(_items, _index, _clients), do: :fallback
+    def decode_update_v2(_bin), do: :fallback
+    def decode_update_v2_dirty(_bin), do: :fallback
+    def encode_store_v2_nif(_i, _x, _c, _d), do: :fallback
+    def encode_store_v2_dirty(_i, _x, _c, _d), do: :fallback
+    def encode_decoded_v2_nif(_c, _d), do: :fallback
+    def encode_decoded_v2_dirty(_c, _d), do: :fallback
   end
 end

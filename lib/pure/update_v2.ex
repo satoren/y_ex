@@ -7,7 +7,7 @@ defmodule Yex.Pure.UpdateV2 do
   # does the opposite. Everything else (integration, merging, diffing) runs on v1.
 
   import Bitwise
-  alias Yex.Pure.{Lib0, Content, Update, Store}
+  alias Yex.Pure.{Lib0, Content, Native, Update, Store}
 
   # ================================================================== lib0 signed varint
 
@@ -156,10 +156,20 @@ defmodule Yex.Pure.UpdateV2 do
 
   @doc "Encodes the structs newer than `remote_sv` plus the delete set, straight from the store."
   def encode_state_as_update(%Store{} = s, remote_sv) do
-    clients =
-      for {c, k} <- Store.public_sv(s), Update.newer?(remote_sv, c, k), into: %{} do
-        clock = max(Map.get(remote_sv, c, 0), Store.first_clock(s, c) || 0)
+    specs = Update.client_specs(s, remote_sv)
+    ds = Store.ds_from_store(s)
 
+    case Native.encode_store_v2(s.items, s.index, specs, encode_ds(ds)) do
+      {:ok, bin} -> bin
+      :fallback -> encode_state_as_update_elixir(s, specs, ds)
+    end
+  end
+
+  @doc false
+  # The Elixir encoder: the reference for the NIF, and its fallback.
+  def encode_state_as_update_elixir(s, specs, ds) do
+    clients =
+      for {c, clock, _lo} <- specs, into: %{} do
         structs =
           s
           |> Store.client_entries_from(c, clock)
@@ -172,7 +182,7 @@ defmodule Yex.Pure.UpdateV2 do
         {c, structs}
       end
 
-    encode_decoded(clients, Store.ds_from_store(s), true)
+    encode_decoded_elixir(clients, ds, true)
   end
 
   # store items carry the fields write_struct reads, so they are written as they are
@@ -212,6 +222,22 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   def encode_decoded(clients, ds, sorted \\ false) do
+    list =
+      clients
+      |> Enum.reject(fn {_, l} -> l == [] end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+      |> Enum.map(fn {c, structs} ->
+        {c, if(sorted, do: structs, else: Enum.sort_by(structs, fn %{id: {_, k}} -> k end))}
+      end)
+
+    case Native.encode_decoded_v2(list, encode_ds(ds)) do
+      {:ok, bin} -> bin
+      :fallback -> encode_decoded_elixir(list, ds, true)
+    end
+  end
+
+  @doc false
+  def encode_decoded_elixir(clients, ds, sorted \\ false) do
     clients =
       clients
       |> Enum.reject(fn {_, l} -> l == [] end)
@@ -477,6 +503,15 @@ defmodule Yex.Pure.UpdateV2 do
 
   @doc "Decodes a v2 update into {structs_by_client, delete_set, rest}. Throws on bad input."
   def decode(bin) do
+    case Native.decode_v2(bin) do
+      {:ok, decoded} -> decoded
+      :fallback -> decode_elixir(bin)
+    end
+  end
+
+  @doc false
+  # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
+  def decode_elixir(bin) do
     d = new_dec(bin)
     {n, d} = rd_rest(d, &Lib0.read_var_uint/1)
 

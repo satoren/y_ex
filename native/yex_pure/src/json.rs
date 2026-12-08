@@ -80,7 +80,7 @@ impl<'s, 'a> Parser<'s, 'a> {
                         self.ws();
                         let v = self.value(depth + 1)?;
                         // the first occurrence of a key wins, as with JSON.decode!/1
-                        if !raw.iter().any(|r| *r == k) {
+                        if !raw.contains(&k) {
                             keys.push(bytes_term(env, &k)?);
                             raw.push(k);
                             vals.push(v);
@@ -368,7 +368,11 @@ fn encode(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
 
 fn key_bytes(k: Term) -> R<Vec<u8>> {
     match k.get_type() {
-        TermType::Binary => Ok(k.decode::<Binary>().map_err(|_| Fallback)?.as_slice().to_vec()),
+        TermType::Binary => Ok(k
+            .decode::<Binary>()
+            .map_err(|_| Fallback)?
+            .as_slice()
+            .to_vec()),
         TermType::Atom => {
             if k == atoms::nil().encode(k.get_env()) {
                 Ok(Vec::new())
@@ -376,7 +380,11 @@ fn key_bytes(k: Term) -> R<Vec<u8>> {
                 Ok(k.atom_to_string().map_err(|_| Fallback)?.into_bytes())
             }
         }
-        TermType::Integer => Ok(k.decode::<i64>().map_err(|_| Fallback)?.to_string().into_bytes()),
+        TermType::Integer => Ok(k
+            .decode::<i64>()
+            .map_err(|_| Fallback)?
+            .to_string()
+            .into_bytes()),
         _ => Err(Fallback),
     }
 }

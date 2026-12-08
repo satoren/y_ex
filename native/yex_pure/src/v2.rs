@@ -1,0 +1,971 @@
+//! Update v2, mirroring `Yex.Pure.UpdateV2`: `decode/1`, `encode_state_as_update/2` and
+//! `encode_decoded/3` (sorted structs). Same fallback rules as the v1 code.
+
+use crate::any::{self, sub};
+use crate::atoms;
+use crate::decode::wrap;
+use crate::encode::{byte_at16, content_ref, starts_from};
+use crate::json;
+use crate::reader::{utf16_len, Reader};
+use crate::writer;
+use crate::{Fallback, R};
+use rustler::types::tuple::{get_tuple, make_tuple};
+use rustler::{Binary, Encoder, Env, OwnedBinary, Term};
+use std::collections::HashMap;
+
+// ================================================================== column decoders
+
+struct Rle<'b> {
+    r: Reader<'b>,
+    s: u64,
+    count: i64,
+}
+
+impl<'b> Rle<'b> {
+    fn read(&mut self) -> R<u64> {
+        if self.count == 0 {
+            let v = self.r.u8()? as u64;
+            let count = if self.r.pos >= self.r.buf.len() {
+                -1
+            } else {
+                self.r.var_uint()? as i64 + 1
+            };
+            self.s = v;
+            self.count = count - 1;
+            Ok(v)
+        } else {
+            self.count -= 1;
+            Ok(self.s)
+        }
+    }
+}
+
+/// lib0 signed var int as (abs, negative).
+fn read_signed(r: &mut Reader) -> R<(u64, bool)> {
+    let b = r.u8()?;
+    let mut abs = (b & 63) as u64;
+    let neg = b & 0x40 != 0;
+    if b & 0x80 != 0 {
+        let more = r.var_uint()?;
+        if more > (u64::MAX >> 6) {
+            return Err(Fallback);
+        }
+        abs |= more << 6;
+    }
+    Ok((abs, neg))
+}
+
+struct UintRle<'b> {
+    r: Reader<'b>,
+    s: u64,
+    count: u64,
+}
+
+impl<'b> UintRle<'b> {
+    fn read(&mut self) -> R<u64> {
+        if self.count == 0 {
+            let (abs, neg) = read_signed(&mut self.r)?;
+            let count = if neg {
+                self.r.var_uint()?.checked_add(2).ok_or(Fallback)?
+            } else {
+                1
+            };
+            self.s = abs;
+            self.count = count - 1;
+            Ok(abs)
+        } else {
+            self.count -= 1;
+            Ok(self.s)
+        }
+    }
+}
+
+struct DiffRle<'b> {
+    r: Reader<'b>,
+    s: i64,
+    count: u64,
+    diff: i64,
+}
+
+impl<'b> DiffRle<'b> {
+    fn read(&mut self) -> R<i64> {
+        if self.count == 0 {
+            let (abs, neg) = read_signed(&mut self.r)?;
+            if abs > i64::MAX as u64 {
+                return Err(Fallback);
+            }
+            let v = if neg { -(abs as i64) } else { abs as i64 };
+            let has_count = v & 1 == 1;
+            let diff = v.div_euclid(2);
+            let count = if has_count {
+                self.r.var_uint()?.checked_add(2).ok_or(Fallback)?
+            } else {
+                1
+            };
+            self.s = self.s.checked_add(diff).ok_or(Fallback)?;
+            self.diff = diff;
+            self.count = count - 1;
+        } else {
+            self.s = self.s.checked_add(self.diff).ok_or(Fallback)?;
+            self.count -= 1;
+        }
+        Ok(self.s)
+    }
+
+    fn read_u(&mut self) -> R<u64> {
+        let v = self.read()?;
+        u64::try_from(v).map_err(|_| Fallback)
+    }
+}
+
+struct Dec<'a, 'b> {
+    env: Env<'a>,
+    bin: &'b Binary<'a>,
+    key_clock: DiffRle<'b>,
+    client: UintRle<'b>,
+    left: DiffRle<'b>,
+    right: DiffRle<'b>,
+    info: Rle<'b>,
+    // joined strings: absolute byte position and end in `bin`
+    str_pos: usize,
+    str_end: usize,
+    str_lens: UintRle<'b>,
+    parent: Rle<'b>,
+    type_ref: UintRle<'b>,
+    len: UintRle<'b>,
+    rest: Reader<'b>,
+    keys: Vec<Term<'a>>,
+}
+
+fn column<'b>(buf: &'b [u8], r: &mut Reader) -> R<Reader<'b>> {
+    let (o, l) = r.var_bytes()?;
+    Ok(Reader {
+        buf: &buf[..o + l],
+        pos: o,
+    })
+}
+
+impl<'a, 'b> Dec<'a, 'b> {
+    fn new(env: Env<'a>, bin: &'b Binary<'a>) -> R<Self> {
+        let buf = bin.as_slice();
+        let mut r = Reader::new(buf);
+        r.var_uint()?;
+        let kc = column(buf, &mut r)?;
+        let cl = column(buf, &mut r)?;
+        let lc = column(buf, &mut r)?;
+        let rc = column(buf, &mut r)?;
+        let inf = column(buf, &mut r)?;
+        let mut st = column(buf, &mut r)?;
+        let pi = column(buf, &mut r)?;
+        let tr = column(buf, &mut r)?;
+        let ln = column(buf, &mut r)?;
+        let (so, sl) = st.var_bytes()?;
+        if std::str::from_utf8(&buf[so..so + sl]).is_err() {
+            return Err(Fallback);
+        }
+        Ok(Dec {
+            env,
+            bin,
+            key_clock: DiffRle {
+                r: kc,
+                s: 0,
+                count: 0,
+                diff: 0,
+            },
+            client: UintRle {
+                r: cl,
+                s: 0,
+                count: 0,
+            },
+            left: DiffRle {
+                r: lc,
+                s: 0,
+                count: 0,
+                diff: 0,
+            },
+            right: DiffRle {
+                r: rc,
+                s: 0,
+                count: 0,
+                diff: 0,
+            },
+            info: Rle {
+                r: inf,
+                s: 0,
+                count: 0,
+            },
+            str_pos: so,
+            str_end: so + sl,
+            str_lens: UintRle {
+                r: st,
+                s: 0,
+                count: 0,
+            },
+            parent: Rle {
+                r: pi,
+                s: 0,
+                count: 0,
+            },
+            type_ref: UintRle {
+                r: tr,
+                s: 0,
+                count: 0,
+            },
+            len: UintRle {
+                r: ln,
+                s: 0,
+                count: 0,
+            },
+            rest: r,
+            keys: Vec::new(),
+        })
+    }
+
+    /// Next string off the string column (its length is in UTF-16 units), as a
+    /// sub-binary, with its bytes.
+    fn str(&mut self) -> R<(Term<'a>, &'b [u8])> {
+        let n = self.str_lens.read()?;
+        let all: &'b [u8] = self.bin.as_slice();
+        let remaining = &all[self.str_pos..self.str_end];
+        let (b, mid) = byte_at16(remaining, n);
+        if mid {
+            return Err(Fallback);
+        }
+        let b = b.min(remaining.len());
+        let o = self.str_pos;
+        self.str_pos += b;
+        Ok((sub(self.env, self.bin, o, b)?, &all[o..o + b]))
+    }
+
+    fn left_id(&mut self) -> R<Term<'a>> {
+        let c = self.client.read()?;
+        let k = self.left.read_u()?;
+        Ok(make_tuple(
+            self.env,
+            &[c.encode(self.env), k.encode(self.env)],
+        ))
+    }
+
+    fn right_id(&mut self) -> R<Term<'a>> {
+        let c = self.client.read()?;
+        let k = self.right.read_u()?;
+        Ok(make_tuple(
+            self.env,
+            &[c.encode(self.env), k.encode(self.env)],
+        ))
+    }
+
+    fn key(&mut self) -> R<Term<'a>> {
+        let kc = self.key_clock.read()?;
+        if kc >= 0 && (kc as usize) < self.keys.len() {
+            return Ok(self.keys[kc as usize]);
+        }
+        let (k, _) = self.str()?;
+        self.keys.push(k);
+        Ok(k)
+    }
+}
+
+#[rustler::nif]
+fn decode_update_v2<'a>(env: Env<'a>, bin: Binary<'a>) -> Term<'a> {
+    wrap(env, decode(env, &bin))
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn decode_update_v2_dirty<'a>(env: Env<'a>, bin: Binary<'a>) -> Term<'a> {
+    wrap(env, decode(env, &bin))
+}
+
+fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
+    let mut d = Dec::new(env, bin)?;
+    let item_keys = [
+        atoms::kind().encode(env),
+        atoms::id().encode(env),
+        atoms::len().encode(env),
+        atoms::origin().encode(env),
+        atoms::right_origin().encode(env),
+        atoms::parent().encode(env),
+        atoms::parent_sub().encode(env),
+        atoms::content().encode(env),
+    ];
+    let short_keys = [
+        atoms::kind().encode(env),
+        atoms::id().encode(env),
+        atoms::len().encode(env),
+    ];
+    let nil = atoms::nil().encode(env);
+
+    let n = d.rest.var_uint()?;
+    let mut order: Vec<u64> = Vec::new();
+    let mut by_client: HashMap<u64, Vec<Term<'a>>> = HashMap::new();
+    for _ in 0..n {
+        let num = d.rest.var_uint()?;
+        let client = d.client.read()?;
+        let mut clock = d.rest.var_uint()?;
+        by_client.entry(client).or_insert_with(|| {
+            order.push(client);
+            Vec::new()
+        });
+        for _ in 0..num {
+            let info = d.info.read()? as u8;
+            let id = make_tuple(env, &[client.encode(env), clock.encode(env)]);
+            let (st, len) = match info & 0x1F {
+                0 | 10 => {
+                    let (len, kind) = if info & 0x1F == 0 {
+                        (d.len.read()?, atoms::gc())
+                    } else {
+                        (d.rest.var_uint()?, atoms::skip())
+                    };
+                    let vals = [kind.encode(env), id, len.encode(env)];
+                    (
+                        Term::map_from_term_arrays(env, &short_keys, &vals)
+                            .map_err(|_| Fallback)?,
+                        len,
+                    )
+                }
+                cref => {
+                    let origin = if info & 0x80 != 0 { d.left_id()? } else { nil };
+                    let right_origin = if info & 0x40 != 0 { d.right_id()? } else { nil };
+                    let cant_copy = info & 0xC0 == 0;
+                    let parent = if cant_copy {
+                        if d.parent.read()? == 1 {
+                            let (name, _) = d.str()?;
+                            make_tuple(env, &[atoms::root().encode(env), name])
+                        } else {
+                            let pid = d.left_id()?;
+                            make_tuple(env, &[atoms::id().encode(env), pid])
+                        }
+                    } else {
+                        nil
+                    };
+                    let parent_sub = if cant_copy && info & 0x20 != 0 {
+                        d.str()?.0
+                    } else {
+                        nil
+                    };
+                    let (content, len) = read_content(&mut d, cref)?;
+                    let vals = [
+                        atoms::item().encode(env),
+                        id,
+                        len.encode(env),
+                        origin,
+                        right_origin,
+                        parent,
+                        parent_sub,
+                        content,
+                    ];
+                    (
+                        Term::map_from_term_arrays(env, &item_keys, &vals).map_err(|_| Fallback)?,
+                        len,
+                    )
+                }
+            };
+            by_client.get_mut(&client).unwrap().push(st);
+            clock = clock.checked_add(len).ok_or(Fallback)?;
+        }
+    }
+    let ckeys: Vec<Term<'a>> = order.iter().map(|c| c.encode(env)).collect();
+    let cvals: Vec<Term<'a>> = order.iter().map(|c| by_client[c].encode(env)).collect();
+    let clients = Term::map_from_term_arrays(env, &ckeys, &cvals).map_err(|_| Fallback)?;
+
+    // delete set
+    let r = &mut d.rest;
+    let n = r.var_uint()?;
+    let mut order: Vec<u64> = Vec::new();
+    let mut ds: HashMap<u64, Vec<Term<'a>>> = HashMap::new();
+    for _ in 0..n {
+        let client = r.var_uint()?;
+        let m = r.var_uint()?;
+        let mut cur: u64 = 0;
+        let list = ds.entry(client).or_insert_with(|| {
+            order.push(client);
+            Vec::new()
+        });
+        for _ in 0..m {
+            let diff = r.var_uint()?;
+            let len1 = r.var_uint()?;
+            let k = cur.checked_add(diff).ok_or(Fallback)?;
+            let len = len1.checked_add(1).ok_or(Fallback)?;
+            list.push(make_tuple(env, &[k.encode(env), len.encode(env)]));
+            cur = k.checked_add(len).ok_or(Fallback)?;
+        }
+    }
+    let dkeys: Vec<Term<'a>> = order.iter().map(|c| c.encode(env)).collect();
+    let dvals: Vec<Term<'a>> = order.iter().map(|c| ds[c].encode(env)).collect();
+    let ds = Term::map_from_term_arrays(env, &dkeys, &dvals).map_err(|_| Fallback)?;
+
+    let pos = d.rest.pos;
+    let rest = sub(env, bin, pos, bin.len() - pos)?;
+    Ok(make_tuple(env, &[clients, ds, rest]))
+}
+
+fn tag<'a>(env: Env<'a>, a: rustler::Atom, rest: &[Term<'a>]) -> Term<'a> {
+    let mut v = Vec::with_capacity(rest.len() + 1);
+    v.push(a.encode(env));
+    v.extend_from_slice(rest);
+    make_tuple(env, &v)
+}
+
+fn read_content<'a>(d: &mut Dec<'a, '_>, cref: u8) -> R<(Term<'a>, u64)> {
+    let env = d.env;
+    let nil = atoms::nil().encode(env);
+    Ok(match cref {
+        1 => {
+            let l = d.len.read()?;
+            (tag(env, atoms::deleted(), &[]), l)
+        }
+        2 => {
+            let n = d.len.read()?;
+            let mut items = Vec::with_capacity((n as usize).min(4096));
+            for _ in 0..n {
+                let (_, s) = d.str()?;
+                items.push(if s == b"undefined" {
+                    atoms::undefined().encode(env)
+                } else {
+                    json::decode(env, s)?
+                });
+            }
+            (tag(env, atoms::json(), &[items.encode(env)]), n)
+        }
+        3 => {
+            let (o, l) = d.rest.var_bytes()?;
+            (tag(env, atoms::binary(), &[sub(env, d.bin, o, l)?]), 1)
+        }
+        4 => {
+            let (t, s) = d.str()?;
+            (tag(env, atoms::string(), &[t]), utf16_len(s))
+        }
+        5 => {
+            let v = any::read(env, d.bin, &mut d.rest)?;
+            (tag(env, atoms::embed(), &[v]), 1)
+        }
+        6 => {
+            let k = d.key()?;
+            let v = any::read(env, d.bin, &mut d.rest)?;
+            (tag(env, atoms::format(), &[k, v]), 1)
+        }
+        7 => {
+            let tref = d.type_ref.read()?;
+            let kind = match tref {
+                0 => atoms::array(),
+                1 => atoms::map(),
+                2 => atoms::text(),
+                3 => {
+                    let t = d.key()?;
+                    return Ok((
+                        tag(env, atoms::type_(), &[atoms::xml_element().encode(env), t]),
+                        1,
+                    ));
+                }
+                4 => atoms::xml_fragment(),
+                5 => atoms::xml_hook(),
+                6 => atoms::xml_text(),
+                7 => return Err(Fallback),
+                _ => atoms::undefined(),
+            };
+            (tag(env, atoms::type_(), &[kind.encode(env), nil]), 1)
+        }
+        8 => {
+            let n = d.len.read()?;
+            let mut items = Vec::with_capacity((n as usize).min(4096));
+            for _ in 0..n {
+                items.push(any::read(env, d.bin, &mut d.rest)?);
+            }
+            (tag(env, atoms::any(), &[items.encode(env)]), n)
+        }
+        9 => {
+            let (g, _) = d.str()?;
+            let opts = any::read(env, d.bin, &mut d.rest)?;
+            (tag(env, atoms::doc(), &[g, opts]), 1)
+        }
+        _ => return Err(Fallback),
+    })
+}
+
+// ================================================================== column encoders
+
+fn signed(out: &mut Vec<u8>, abs: u64, neg: bool) {
+    out.push(if abs > 63 { 0x80 } else { 0 } | if neg { 0x40 } else { 0 } | (abs & 63) as u8);
+    let mut n = abs >> 6;
+    while n > 127 {
+        out.push(0x80 | (n & 127) as u8);
+        n >>= 7;
+    }
+    if n > 0 {
+        out.push(n as u8);
+    }
+}
+
+fn int(out: &mut Vec<u8>, v: i64) {
+    signed(out, v.unsigned_abs(), v < 0)
+}
+
+fn enc_rle(values: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut last = 0u8;
+    let mut count = 0u64;
+    for &v in values {
+        if count > 0 && v == last {
+            count += 1;
+        } else {
+            if count > 0 {
+                writer::var_uint(&mut out, count - 1);
+            }
+            out.push(v);
+            last = v;
+            count = 1;
+        }
+    }
+    out
+}
+
+fn enc_uint(values: &[u64]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut s, mut count) = (0u64, 0u64);
+    let flush = |out: &mut Vec<u8>, s: u64, count: u64| match count {
+        0 => {}
+        1 => signed(out, s, false),
+        _ => {
+            signed(out, s, true);
+            writer::var_uint(out, count - 2);
+        }
+    };
+    for &v in values {
+        if v == s {
+            count += 1;
+        } else {
+            flush(&mut out, s, count);
+            s = v;
+            count = 1;
+        }
+    }
+    flush(&mut out, s, count);
+    out
+}
+
+fn enc_diff(values: &[i64]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut s, mut count, mut diff) = (0i64, 0u64, 0i64);
+    let flush = |out: &mut Vec<u8>, count: u64, diff: i64| match count {
+        0 => {}
+        1 => int(out, diff * 2),
+        _ => {
+            int(out, diff * 2 + 1);
+            writer::var_uint(out, count - 2);
+        }
+    };
+    for &v in values {
+        if count > 0 && diff == v - s {
+            s = v;
+            count += 1;
+        } else {
+            flush(&mut out, count, diff);
+            diff = v - s;
+            s = v;
+            count = 1;
+        }
+    }
+    flush(&mut out, count, diff);
+    out
+}
+
+#[derive(Default)]
+struct Enc {
+    key_clock: Vec<i64>,
+    client: Vec<u64>,
+    left: Vec<i64>,
+    right: Vec<i64>,
+    info: Vec<u8>,
+    strs: Vec<u8>,
+    str_lens: Vec<u64>,
+    parent: Vec<u8>,
+    type_ref: Vec<u64>,
+    len: Vec<u64>,
+    rest: Vec<u8>,
+    keys: i64,
+}
+
+impl Enc {
+    fn str(&mut self, s: &[u8]) {
+        self.strs.extend_from_slice(s);
+        self.str_lens.push(utf16_len(s));
+    }
+
+    fn key(&mut self, s: &[u8]) {
+        self.key_clock.push(self.keys);
+        self.keys += 1;
+        self.str(s);
+    }
+
+    fn left_id(&mut self, t: Term) -> R<()> {
+        let (c, k): (u64, i64) = t.decode().map_err(|_| Fallback)?;
+        self.client.push(c);
+        self.left.push(k);
+        Ok(())
+    }
+
+    fn finish(self, head: &[u8], ds: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8];
+        let mut strings = Vec::new();
+        writer::var_bytes(&mut strings, &self.strs);
+        strings.extend_from_slice(&enc_uint(&self.str_lens));
+        for col in [
+            enc_diff(&self.key_clock),
+            enc_uint(&self.client),
+            enc_diff(&self.left),
+            enc_diff(&self.right),
+            enc_rle(&self.info),
+            strings,
+            enc_rle(&self.parent),
+            enc_uint(&self.type_ref),
+            enc_uint(&self.len),
+        ] {
+            writer::var_bytes(&mut out, &col);
+        }
+        out.extend_from_slice(head);
+        out.extend_from_slice(&self.rest);
+        out.extend_from_slice(ds);
+        out
+    }
+}
+
+struct Cx<'a> {
+    env: Env<'a>,
+    nil: Term<'a>,
+}
+
+fn get<'a>(m: Term<'a>, k: rustler::Atom) -> R<Term<'a>> {
+    m.map_get(k.encode(m.get_env())).map_err(|_| Fallback)
+}
+
+/// Writes one struct: a store item (gc when its content is `{:gc}`) or a decoded
+/// struct map (`kind` :gc / :skip / :item), from `offset` on.
+fn write_struct<'a>(
+    cx: &Cx<'a>,
+    e: &mut Enc,
+    st: Term<'a>,
+    client: u64,
+    clock: u64,
+    len: u64,
+    offset: u64,
+) -> R<()> {
+    let env = cx.env;
+    if let Ok(kind) = st.map_get(atoms::kind().encode(env)) {
+        if kind == atoms::skip().encode(env) {
+            e.info.push(10);
+            writer::var_uint(&mut e.rest, len - offset);
+            return Ok(());
+        }
+        if kind == atoms::gc().encode(env) {
+            e.info.push(0);
+            e.len.push(len - offset);
+            return Ok(());
+        }
+    }
+    let content = get(st, atoms::content())?;
+    let c = get_tuple(content).map_err(|_| Fallback)?;
+    if c.is_empty() {
+        return Err(Fallback);
+    }
+    let ctag = c[0];
+    if ctag == atoms::gc().encode(env) {
+        e.info.push(0);
+        e.len.push(len - offset);
+        return Ok(());
+    }
+
+    let origin = get(st, atoms::origin())?;
+    let right_origin = get(st, atoms::right_origin())?;
+    let parent_sub = get(st, atoms::parent_sub())?;
+    let has_origin = offset > 0 || origin != cx.nil;
+    let has_ro = right_origin != cx.nil;
+    let has_ps = parent_sub != cx.nil;
+    let cref = content_ref(env, ctag)?;
+    if cref == 11 {
+        return Err(Fallback);
+    }
+    e.info.push(
+        cref | if has_origin { 0x80 } else { 0 }
+            | if has_ro { 0x40 } else { 0 }
+            | if has_ps { 0x20 } else { 0 },
+    );
+
+    if offset > 0 {
+        e.client.push(client);
+        e.left.push((clock + offset - 1) as i64);
+    } else if has_origin {
+        e.left_id(origin)?;
+    }
+    if has_ro {
+        let (rc, rk): (u64, i64) = right_origin.decode().map_err(|_| Fallback)?;
+        e.client.push(rc);
+        e.right.push(rk);
+    }
+    if !has_origin && !has_ro {
+        let parent = get(st, atoms::parent())?;
+        if parent == cx.nil {
+            e.parent.push(1);
+            e.str(b"");
+        } else {
+            let p = get_tuple(parent).map_err(|_| Fallback)?;
+            if p.len() != 2 {
+                return Err(Fallback);
+            }
+            if p[0] == atoms::root().encode(env) {
+                let name: Binary = p[1].decode().map_err(|_| Fallback)?;
+                e.parent.push(1);
+                e.str(name.as_slice());
+            } else if p[0] == atoms::id().encode(env) || p[0] == atoms::item().encode(env) {
+                e.parent.push(0);
+                e.left_id(p[1])?;
+            } else {
+                return Err(Fallback);
+            }
+        }
+        if has_ps {
+            let ps: Binary = parent_sub.decode().map_err(|_| Fallback)?;
+            e.str(ps.as_slice());
+        }
+    }
+    write_content(cx, e, ctag, &c, len, offset)
+}
+
+fn write_content<'a>(
+    cx: &Cx<'a>,
+    e: &mut Enc,
+    ctag: Term<'a>,
+    c: &[Term<'a>],
+    len: u64,
+    offset: u64,
+) -> R<()> {
+    let env = cx.env;
+    let arity = c.len();
+    if ctag == atoms::deleted().encode(env) {
+        e.len.push(len - offset);
+    } else if ctag == atoms::string().encode(env) && arity == 2 {
+        let s: Binary = c[1].decode().map_err(|_| Fallback)?;
+        let s = s.as_slice();
+        if offset == 0 {
+            e.str(s);
+        } else {
+            match byte_at16(s, offset) {
+                (b, false) => e.str(&s[b.min(s.len())..]),
+                (b, true) => {
+                    let rest = s.get(b + 4..).ok_or(Fallback)?;
+                    let mut v = "\u{FFFD}".as_bytes().to_vec();
+                    v.extend_from_slice(rest);
+                    e.str(&v);
+                }
+            }
+        }
+    } else if (ctag == atoms::any().encode(env) || ctag == atoms::json().encode(env)) && arity == 2
+    {
+        let n = c[1].list_length().map_err(|_| Fallback)? as u64;
+        let skip = offset.min(n);
+        e.len.push(n - skip);
+        let is_any = ctag == atoms::any().encode(env);
+        for el in c[1]
+            .into_list_iterator()
+            .map_err(|_| Fallback)?
+            .skip(skip as usize)
+        {
+            if is_any {
+                any::write(&mut e.rest, el)?;
+            } else {
+                let mut j = Vec::new();
+                json::encode_top(&mut j, el)?;
+                e.str(&j);
+            }
+        }
+    } else if offset > 0 {
+        return Err(Fallback);
+    } else if ctag == atoms::binary().encode(env) && arity == 2 {
+        let b: Binary = c[1].decode().map_err(|_| Fallback)?;
+        writer::var_bytes(&mut e.rest, b.as_slice());
+    } else if ctag == atoms::embed().encode(env) && arity == 2 {
+        any::write(&mut e.rest, c[1])?;
+    } else if ctag == atoms::format().encode(env) && arity == 3 {
+        let k: Binary = c[1].decode().map_err(|_| Fallback)?;
+        e.key(k.as_slice());
+        any::write(&mut e.rest, c[2])?;
+    } else if ctag == atoms::type_().encode(env) && arity == 3 {
+        let (kind, t) = (c[1], c[2]);
+        if kind == atoms::xml_hook().encode(env) && t == cx.nil {
+            e.type_ref.push(5);
+        } else if kind == atoms::xml_element().encode(env) || kind == atoms::xml_hook().encode(env)
+        {
+            let tb: Binary = t.decode().map_err(|_| Fallback)?;
+            e.type_ref
+                .push(if kind == atoms::xml_element().encode(env) {
+                    3
+                } else {
+                    5
+                });
+            e.key(tb.as_slice());
+        } else if kind == atoms::weak_link().encode(env) {
+            let tb: Binary = t.decode().map_err(|_| Fallback)?;
+            e.type_ref.push(7);
+            e.rest.extend_from_slice(tb.as_slice());
+        } else {
+            let r = if kind == atoms::array().encode(env) {
+                0
+            } else if kind == atoms::map().encode(env) {
+                1
+            } else if kind == atoms::text().encode(env) {
+                2
+            } else if kind == atoms::xml_fragment().encode(env) {
+                4
+            } else if kind == atoms::xml_text().encode(env) {
+                6
+            } else {
+                15
+            };
+            e.type_ref.push(r);
+        }
+    } else if ctag == atoms::doc().encode(env) && arity == 3 {
+        let g: Binary = c[1].decode().map_err(|_| Fallback)?;
+        e.str(g.as_slice());
+        any::write(&mut e.rest, c[2])?;
+    } else {
+        return Err(Fallback);
+    }
+    Ok(())
+}
+
+fn to_binary<'a>(env: Env<'a>, v: &[u8]) -> Term<'a> {
+    let mut ob = OwnedBinary::new(v.len());
+    ob.as_mut_slice().copy_from_slice(v);
+    ob.release(env).to_term(env)
+}
+
+/// `UpdateV2.encode_state_as_update/2` from the store. `clients` as for v1;
+/// `ds` is the delete set already encoded by `UpdateV2.encode_ds/1`.
+#[rustler::nif]
+fn encode_store_v2_nif<'a>(
+    env: Env<'a>,
+    items: Term<'a>,
+    index: Term<'a>,
+    clients: Vec<(u64, u64, u64)>,
+    ds: Binary<'a>,
+) -> Term<'a> {
+    wrap(
+        env,
+        encode_store(env, items, index, &clients, ds.as_slice()),
+    )
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn encode_store_v2_dirty<'a>(
+    env: Env<'a>,
+    items: Term<'a>,
+    index: Term<'a>,
+    clients: Vec<(u64, u64, u64)>,
+    ds: Binary<'a>,
+) -> Term<'a> {
+    wrap(
+        env,
+        encode_store(env, items, index, &clients, ds.as_slice()),
+    )
+}
+
+fn encode_store<'a>(
+    env: Env<'a>,
+    items: Term<'a>,
+    index: Term<'a>,
+    clients: &[(u64, u64, u64)],
+    ds: &[u8],
+) -> R<Term<'a>> {
+    let cx = Cx {
+        env,
+        nil: atoms::nil().encode(env),
+    };
+    let k_len = atoms::len().encode(env);
+    let mut e = Enc::default();
+    let mut ncl = 0u64;
+    for &(client, clock, lo) in clients {
+        // (start, item, offset) or a skip of the given length
+        let mut entries: Vec<(u64, Option<Term<'a>>, u64, u64)> = Vec::new();
+        let mut pos = clock;
+        for k in starts_from(env, index, client, lo)? {
+            let it = items
+                .map_get(make_tuple(env, &[client.encode(env), k.encode(env)]))
+                .map_err(|_| Fallback)?;
+            let len: u64 = it
+                .map_get(k_len)
+                .and_then(|l| l.decode())
+                .map_err(|_| Fallback)?;
+            if k + len <= pos {
+                continue;
+            }
+            if k > pos {
+                entries.push((pos, None, k - pos, 0));
+                entries.push((k, Some(it), len, 0));
+            } else {
+                entries.push((k, Some(it), len, pos - k));
+            }
+            pos = k + len;
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        ncl += 1;
+        writer::var_uint(&mut e.rest, entries.len() as u64);
+        e.client.push(client);
+        writer::var_uint(&mut e.rest, clock);
+        for (k, it, len, off) in entries {
+            match it {
+                None => {
+                    e.info.push(10);
+                    writer::var_uint(&mut e.rest, len);
+                }
+                Some(it) => write_struct(&cx, &mut e, it, client, k, len, off)?,
+            }
+        }
+    }
+    let mut head = Vec::new();
+    writer::var_uint(&mut head, ncl);
+    Ok(to_binary(env, &e.finish(&head, ds)))
+}
+
+/// `UpdateV2.encode_decoded/3` for `[{client, sorted_structs}]` (non-empty, in output
+/// order) and the delete set encoded by `UpdateV2.encode_ds/1`.
+#[rustler::nif]
+fn encode_decoded_v2_nif<'a>(
+    env: Env<'a>,
+    clients: Vec<(u64, Vec<Term<'a>>)>,
+    ds: Binary<'a>,
+) -> Term<'a> {
+    wrap(env, encode_decoded(env, &clients, ds.as_slice()))
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn encode_decoded_v2_dirty<'a>(
+    env: Env<'a>,
+    clients: Vec<(u64, Vec<Term<'a>>)>,
+    ds: Binary<'a>,
+) -> Term<'a> {
+    wrap(env, encode_decoded(env, &clients, ds.as_slice()))
+}
+
+fn encode_decoded<'a>(env: Env<'a>, clients: &[(u64, Vec<Term<'a>>)], ds: &[u8]) -> R<Term<'a>> {
+    let cx = Cx {
+        env,
+        nil: atoms::nil().encode(env),
+    };
+    let mut e = Enc::default();
+    for (client, structs) in clients {
+        let first = structs.first().ok_or(Fallback)?;
+        let (_, k0): (u64, u64) = get(*first, atoms::id())?.decode().map_err(|_| Fallback)?;
+        writer::var_uint(&mut e.rest, structs.len() as u64);
+        e.client.push(*client);
+        writer::var_uint(&mut e.rest, k0);
+        for st in structs {
+            let (_, k): (u64, u64) = get(*st, atoms::id())?.decode().map_err(|_| Fallback)?;
+            let len: u64 = get(*st, atoms::len())?.decode().map_err(|_| Fallback)?;
+            write_struct(&cx, &mut e, *st, *client, k, len, 0)?;
+        }
+    }
+    let mut head = Vec::new();
+    writer::var_uint(&mut head, clients.len() as u64);
+    Ok(to_binary(env, &e.finish(&head, ds)))
+}

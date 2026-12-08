@@ -4,7 +4,7 @@ defmodule Yex.Pure.NativeTest do
   use ExUnit.Case, async: true
 
   alias Yex.{Doc, Text, Array, Map, XmlFragment, XmlElement, XmlText}
-  alias Yex.Pure.{DocProc, Native, Store, Update}
+  alias Yex.Pure.{DocProc, Native, Store, Update, UpdateV2}
 
   @moduletag skip: not Native.enabled?()
 
@@ -41,7 +41,28 @@ defmodule Yex.Pure.NativeTest do
     for sv <- svs do
       {specs, expected} = elixir_encode(s, sv)
       assert {:ok, ^expected} = Native.encode_structs(s.items, s.index, specs)
+
+      ds = Store.ds_from_store(s)
+      expected_v2 = UpdateV2.encode_state_as_update_elixir(s, specs, ds)
+
+      assert {:ok, ^expected_v2} =
+               Native.encode_store_v2(s.items, s.index, specs, UpdateV2.encode_ds(ds))
     end
+  end
+
+  defp assert_same_v2(v1_update) do
+    {clients, ds, _} = Update.decode_elixir(v1_update)
+
+    list =
+      clients
+      |> Enum.reject(fn {_, l} -> l == [] end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+      |> Enum.map(fn {c, l} -> {c, Enum.sort_by(l, fn %{id: {_, k}} -> k end)} end)
+
+    v2 = UpdateV2.encode_decoded_elixir(list, ds, true)
+    assert {:ok, ^v2} = Native.encode_decoded_v2(list, UpdateV2.encode_ds(ds))
+    assert {:ok, decoded} = Native.decode_v2(v2)
+    assert decoded == UpdateV2.decode_elixir(v2)
   end
 
   defp assert_same_decoding(update) do
@@ -52,6 +73,7 @@ defmodule Yex.Pure.NativeTest do
   defp check(doc) do
     {:ok, update} = Yex.encode_state_as_update(doc)
     assert_same_decoding(update)
+    assert_same_v2(update)
     assert_same_encoding(doc)
 
     # diffs against a partial state vector decode the same too (split structs)
@@ -61,6 +83,7 @@ defmodule Yex.Pure.NativeTest do
       sv = Update.encode_sv(%{c => div(k, 2)})
       {:ok, diff} = Yex.encode_state_as_update(doc, sv)
       assert_same_decoding(diff)
+      assert_same_v2(diff)
     end
   end
 
@@ -131,6 +154,8 @@ defmodule Yex.Pure.NativeTest do
     s = store(doc)
     {specs, expected} = elixir_encode(s, %{})
     assert Native.encode_structs(s.items, s.index, specs) == :fallback
+    ds_bin = UpdateV2.encode_ds(Store.ds_from_store(s))
+    assert Native.encode_store_v2(s.items, s.index, specs, ds_bin) == :fallback
     assert IO.iodata_to_binary(Update.encode_structs(s, %{})) == expected
     {:ok, update} = Yex.encode_state_as_update(doc)
     assert_same_decoding(update)
@@ -162,7 +187,9 @@ defmodule Yex.Pure.NativeTest do
   end
 
   test "random edits by several clients" do
-    docs = for i <- 1..3, do: Doc.with_options(%Yex.Doc.Options{client_id: i, offset_kind: :utf16})
+    docs =
+      for i <- 1..3, do: Doc.with_options(%Yex.Doc.Options{client_id: i, offset_kind: :utf16})
+
     :rand.seed(:exsss, {3, 2, 1})
     chars = ["a", "é", "日", "😀", "xyz"]
 
@@ -191,6 +218,7 @@ defmodule Yex.Pure.NativeTest do
   test "a Yjs document from the test data" do
     update = File.read!(Path.expand("test_data/blocknote_data.bin", __DIR__))
     assert_same_decoding(update)
+    assert_same_v2(update)
     doc = Doc.new()
     :ok = Yex.apply_update(doc, update)
     assert_same_encoding(doc)
@@ -200,7 +228,10 @@ defmodule Yex.Pure.NativeTest do
     # malformed: truncated, trailing garbage in a var int
     assert Native.decode_v1(<<1, 1>>) == :fallback
     assert Native.decode_v1(<<>>) == :fallback
-    assert Native.decode_v1(<<255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255>>) == :fallback
+
+    assert Native.decode_v1(<<255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255>>) ==
+             :fallback
+
     # invalid UTF-8 in a string content is repaired by the Elixir decoder
     bad = <<1, 1, 1, 0, 4, 1, 1, ?t, 2, 0xFF, 0xFE, 0>>
     assert Native.decode_v1(bad) == :fallback

@@ -175,30 +175,35 @@ defmodule Yex.Pure.Update do
   end
 
   def encode_structs(s, remote_sv) do
-    # clients are compared by the state peers see (holes count as the end), as yrs does
-    clients =
-      s
-      |> Store.public_sv()
-      |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
-      |> Enum.sort_by(fn {c, _} -> -c end)
-
-    specs =
-      Enum.map(clients, fn {c, _} ->
-        clock = max(Map.get(remote_sv, c, 0), first_clock(s, c))
-
-        lo =
-          case Store.find_start(s, {c, clock}) do
-            {_, k} -> k
-            nil -> clock
-          end
-
-        {c, clock, lo}
-      end)
+    specs = client_specs(s, remote_sv)
 
     case Native.encode_structs(s.items, s.index, specs) do
       {:ok, bin} -> bin
       :fallback -> encode_structs_elixir(s, specs)
     end
+  end
+
+  @doc """
+  The clients to send to a peer at `remote_sv`, in output order:
+  `[{client, from_clock, start_of_the_struct_holding_it}]`.
+  """
+  def client_specs(s, remote_sv) do
+    # clients are compared by the state peers see (holes count as the end), as yrs does
+    s
+    |> Store.public_sv()
+    |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
+    |> Enum.sort_by(fn {c, _} -> -c end)
+    |> Enum.map(fn {c, _} ->
+      clock = max(Map.get(remote_sv, c, 0), first_clock(s, c))
+
+      lo =
+        case Store.find_start(s, {c, clock}) do
+          {_, k} -> k
+          nil -> clock
+        end
+
+      {c, clock, lo}
+    end)
   end
 
   @doc false
