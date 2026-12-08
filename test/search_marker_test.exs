@@ -116,9 +116,14 @@ defmodule Yex.Pure.SearchMarkerTest do
               _ ->
                 both(a, b, other, [random_op()])
             end
-            |> tap(fn {a, b, _} ->
+            |> then(fn {a, b, other} ->
               assert Text.to_delta_raw(a, @bid) == Text.to_delta_raw(b, @bid),
                      "seed #{seed} step #{step}"
+
+              # `a` keeps a cached string across steps; it must follow every change
+              {str, a} = Text.to_string_cached(a, @bid)
+              assert str == Text.to_string(b, @bid), "string cache: seed #{seed} step #{step}"
+              {a, b, other}
             end)
           end)
 

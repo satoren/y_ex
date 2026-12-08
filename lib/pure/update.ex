@@ -405,7 +405,18 @@ defmodule Yex.Pure.Update do
         {:ok, {items, index, sv, branches, dsx}} ->
           items = :maps.from_list(item_maps(items, []))
           index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
-          {:ok, %{s | items: items, index: index, sv: sv, branches: branches, dsx: {dsx, []}}}
+
+          {:ok,
+           %{
+             s
+             | items: items,
+               index: index,
+               sv: sv,
+               branches: branches,
+               dsx: {dsx, []},
+               marks: %{},
+               strs: %{}
+           }}
 
         :fallback ->
           :fallback

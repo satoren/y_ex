@@ -423,7 +423,10 @@ defmodule Yex.Nif do
   end
 
   def text_to_delta(t, txn), do: tr(t, txn, fn s -> Text.to_delta(s, t.doc, bid(t)) end)
-  def text_to_string(t, txn), do: tr(t, txn, fn s -> Text.to_string(s, bid(t)) end)
+  # the computed string is kept in the document process (dropped on the next change)
+  def text_to_string(%{doc: doc} = t, txn) do
+    r(doc, txn, fn s -> Text.to_string_cached(ensure_alive(s, t), bid(t)) end)
+  end
   def text_length(t, txn), do: tr(t, txn, fn s -> Text.length(s, bid(t)) end)
 
   # ------------------------------------------------------------------ array
