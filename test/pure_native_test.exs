@@ -79,7 +79,8 @@ defmodule Yex.Pure.NativeTest do
         skip_gc: Keyword.get(opts, :skip_gc, false)
       )
 
-    {structs, ds, _} = Update.decode_elixir(update)
+    {structs, ds, _} =
+      if opts[:v2], do: UpdateV2.decode_elixir(update), else: Update.decode_elixir(update)
 
     expected =
       empty
@@ -88,7 +89,7 @@ defmodule Yex.Pure.NativeTest do
       |> Update.apply(structs, ds)
       |> Yex.Pure.Txn.commit()
 
-    assert {:ok, got} = Update.load_into_empty(empty, update)
+    assert {:ok, got} = Update.load_into_empty(empty, update, if(opts[:v2], do: :v2, else: :v1))
     assert got.items == expected.items
     assert got.sv == expected.sv
     assert got.branches == expected.branches
@@ -109,6 +110,7 @@ defmodule Yex.Pure.NativeTest do
       assert_same_load(update)
       assert_same_load(update, offset_kind: :utf16)
       assert_same_load(update, skip_gc: true)
+      assert_same_load(elem(Yex.encode_state_as_update_v2(doc), 1), v2: true)
     end
 
     assert_same_decoding(update)
@@ -321,6 +323,7 @@ defmodule Yex.Pure.NativeTest do
         update = Yex.encode_state_as_update!(d)
         assert_same_load(update)
         assert_same_load(update, offset_kind: :utf16)
+        assert_same_load(elem(Yex.encode_state_as_update_v2(d), 1), v2: true)
       end
     end
   end

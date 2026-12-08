@@ -15,14 +15,14 @@ use std::collections::HashMap;
 
 // ================================================================== column decoders
 
-struct Rle<'b> {
+pub(crate) struct Rle<'b> {
     r: Reader<'b>,
     s: u64,
     count: i64,
 }
 
 impl<'b> Rle<'b> {
-    fn read(&mut self) -> R<u64> {
+    pub(crate) fn read(&mut self) -> R<u64> {
         if self.count == 0 {
             let v = self.r.u8()? as u64;
             let count = if self.r.pos >= self.r.buf.len() {
@@ -55,14 +55,14 @@ fn read_signed(r: &mut Reader) -> R<(u64, bool)> {
     Ok((abs, neg))
 }
 
-struct UintRle<'b> {
+pub(crate) struct UintRle<'b> {
     r: Reader<'b>,
     s: u64,
     count: u64,
 }
 
 impl<'b> UintRle<'b> {
-    fn read(&mut self) -> R<u64> {
+    pub(crate) fn read(&mut self) -> R<u64> {
         if self.count == 0 {
             let (abs, neg) = read_signed(&mut self.r)?;
             let count = if neg {
@@ -80,7 +80,7 @@ impl<'b> UintRle<'b> {
     }
 }
 
-struct DiffRle<'b> {
+pub(crate) struct DiffRle<'b> {
     r: Reader<'b>,
     s: i64,
     count: u64,
@@ -88,7 +88,7 @@ struct DiffRle<'b> {
 }
 
 impl<'b> DiffRle<'b> {
-    fn read(&mut self) -> R<i64> {
+    pub(crate) fn read(&mut self) -> R<i64> {
         if self.count == 0 {
             let (abs, neg) = read_signed(&mut self.r)?;
             if abs > i64::MAX as u64 {
@@ -112,29 +112,29 @@ impl<'b> DiffRle<'b> {
         Ok(self.s)
     }
 
-    fn read_u(&mut self) -> R<u64> {
+    pub(crate) fn read_u(&mut self) -> R<u64> {
         let v = self.read()?;
         u64::try_from(v).map_err(|_| Fallback)
     }
 }
 
-struct Dec<'a, 'b> {
+pub(crate) struct Dec<'a, 'b> {
     env: Env<'a>,
     bin: &'b Binary<'a>,
-    key_clock: DiffRle<'b>,
-    client: UintRle<'b>,
-    left: DiffRle<'b>,
-    right: DiffRle<'b>,
-    info: Rle<'b>,
+    pub(crate) key_clock: DiffRle<'b>,
+    pub(crate) client: UintRle<'b>,
+    pub(crate) left: DiffRle<'b>,
+    pub(crate) right: DiffRle<'b>,
+    pub(crate) info: Rle<'b>,
     // joined strings: absolute byte position and end in `bin`
-    str_pos: usize,
-    str_end: usize,
-    str_lens: UintRle<'b>,
-    parent: Rle<'b>,
-    type_ref: UintRle<'b>,
-    len: UintRle<'b>,
-    rest: Reader<'b>,
-    keys: Vec<Term<'a>>,
+    pub(crate) str_pos: usize,
+    pub(crate) str_end: usize,
+    pub(crate) str_lens: UintRle<'b>,
+    pub(crate) parent: Rle<'b>,
+    pub(crate) type_ref: UintRle<'b>,
+    pub(crate) len: UintRle<'b>,
+    pub(crate) rest: Reader<'b>,
+    pub(crate) keys: Vec<Term<'a>>,
 }
 
 fn column<'b>(buf: &'b [u8], r: &mut Reader) -> R<Reader<'b>> {
@@ -146,7 +146,7 @@ fn column<'b>(buf: &'b [u8], r: &mut Reader) -> R<Reader<'b>> {
 }
 
 impl<'a, 'b> Dec<'a, 'b> {
-    fn new(env: Env<'a>, bin: &'b Binary<'a>) -> R<Self> {
+    pub(crate) fn new(env: Env<'a>, bin: &'b Binary<'a>) -> R<Self> {
         let buf = bin.as_slice();
         let mut r = Reader::new(buf);
         r.var_uint()?;
@@ -221,6 +221,20 @@ impl<'a, 'b> Dec<'a, 'b> {
         })
     }
 
+    /// Next string off the string column as (offset, byte length) in `bin`.
+    pub(crate) fn str_range(&mut self) -> R<(usize, usize)> {
+        let n = self.str_lens.read()?;
+        let remaining = &self.bin.as_slice()[self.str_pos..self.str_end];
+        let (b, mid) = byte_at16(remaining, n);
+        if mid {
+            return Err(Fallback);
+        }
+        let b = b.min(remaining.len());
+        let o = self.str_pos;
+        self.str_pos += b;
+        Ok((o, b))
+    }
+
     /// Next string off the string column (its length is in UTF-16 units), as a
     /// sub-binary, with its bytes.
     fn str(&mut self) -> R<(Term<'a>, &'b [u8])> {
@@ -255,7 +269,7 @@ impl<'a, 'b> Dec<'a, 'b> {
         ))
     }
 
-    fn key(&mut self) -> R<Term<'a>> {
+    pub(crate) fn key(&mut self) -> R<Term<'a>> {
         let kc = self.key_clock.read()?;
         if kc >= 0 && (kc as usize) < self.keys.len() {
             return Ok(self.keys[kc as usize]);

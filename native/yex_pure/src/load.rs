@@ -331,6 +331,172 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
     Ok((clients, ds))
 }
 
+/// Update v2 into the same structs, mirroring `Yex.Pure.UpdateV2.decode/1`.
+fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
+    let mut d = crate::v2::Dec::new(env, bin)?;
+    let buf = bin.as_slice();
+    let n = d.rest.var_uint()?;
+    let mut clients: Vec<(u64, Vec<DStruct<'a>>)> = Vec::new();
+    for _ in 0..n {
+        let num = d.rest.var_uint()?;
+        let client = d.client.read()?;
+        let mut clock = d.rest.var_uint()?;
+        let pos = match clients.iter().position(|(c, _)| *c == client) {
+            Some(p) => p,
+            None => {
+                clients.push((client, Vec::new()));
+                clients.len() - 1
+            }
+        };
+        for _ in 0..num {
+            let info = d.info.read()? as u8;
+            let st = match info & 0x1F {
+                0 => DStruct::Gc((client, clock), d.len.read()?),
+                10 => return Err(Fallback),
+                cref => {
+                    let origin = if info & 0x80 != 0 {
+                        Some((d.client.read()?, d.left.read_u()?))
+                    } else {
+                        None
+                    };
+                    let ro = if info & 0x40 != 0 {
+                        Some((d.client.read()?, d.right.read_u()?))
+                    } else {
+                        None
+                    };
+                    let cant_copy = info & 0xC0 == 0;
+                    let parent = if cant_copy {
+                        if d.parent.read()? == 1 {
+                            let (o, l) = d.str_range()?;
+                            DParent::Root(buf[o..o + l].to_vec())
+                        } else {
+                            DParent::Id((d.client.read()?, d.left.read_u()?))
+                        }
+                    } else {
+                        DParent::None
+                    };
+                    let ps = if cant_copy && info & 0x20 != 0 {
+                        let (o, l) = d.str_range()?;
+                        Some(Rc::from(&buf[o..o + l]))
+                    } else {
+                        None
+                    };
+                    let nil = atoms::nil().encode(env);
+                    let tag = |a: rustler::Atom, rest: &[Term<'a>]| {
+                        let mut v = vec![a.encode(env)];
+                        v.extend_from_slice(rest);
+                        make_tuple(env, &v)
+                    };
+                    let (content, len) = match cref {
+                        1 => (C::Deleted, d.len.read()?),
+                        2 => {
+                            let n = d.len.read()?;
+                            let mut items = Vec::with_capacity((n as usize).min(4096));
+                            for _ in 0..n {
+                                let (o, l) = d.str_range()?;
+                                let s = &buf[o..o + l];
+                                items.push(if s == b"undefined" {
+                                    atoms::undefined().encode(env)
+                                } else {
+                                    json::decode(env, s)?
+                                });
+                            }
+                            (C::List(false, items), n)
+                        }
+                        3 => {
+                            let (o, l) = d.rest.var_bytes()?;
+                            (
+                                C::Other(tag(atoms::binary(), &[any::sub(env, bin, o, l)?])),
+                                1,
+                            )
+                        }
+                        4 => {
+                            let (o, l) = d.str_range()?;
+                            (C::Str(S::Src(o, l)), utf16_len(&buf[o..o + l]))
+                        }
+                        5 => {
+                            let v = any::read(env, bin, &mut d.rest)?;
+                            (C::Other(tag(atoms::embed(), &[v])), 1)
+                        }
+                        6 => {
+                            let k = d.key()?;
+                            let v = any::read(env, bin, &mut d.rest)?;
+                            (C::Format(tag(atoms::format(), &[k, v])), 1)
+                        }
+                        7 => {
+                            let kind = match d.type_ref.read()? {
+                                0 => atoms::array(),
+                                1 => atoms::map(),
+                                2 => atoms::text(),
+                                3 => {
+                                    let t = d.key()?;
+                                    clock = clock.checked_add(1).ok_or(Fallback)?;
+                                    clients[pos].1.push(DStruct::Item {
+                                        id: (client, clock - 1),
+                                        len: 1,
+                                        origin,
+                                        ro,
+                                        parent,
+                                        ps,
+                                        content: C::Type(atoms::xml_element().encode(env), t),
+                                    });
+                                    continue;
+                                }
+                                4 => atoms::xml_fragment(),
+                                5 => atoms::xml_hook(),
+                                6 => atoms::xml_text(),
+                                7 => return Err(Fallback),
+                                _ => atoms::undefined(),
+                            };
+                            (C::Type(kind.encode(env), nil), 1)
+                        }
+                        8 => {
+                            let n = d.len.read()?;
+                            let mut items = Vec::with_capacity((n as usize).min(4096));
+                            for _ in 0..n {
+                                items.push(any::read(env, bin, &mut d.rest)?);
+                            }
+                            (C::List(true, items), n)
+                        }
+                        _ => return Err(Fallback),
+                    };
+                    DStruct::Item {
+                        id: (client, clock),
+                        len,
+                        origin,
+                        ro,
+                        parent,
+                        ps,
+                        content,
+                    }
+                }
+            };
+            clock = clock.checked_add(st.len()).ok_or(Fallback)?;
+            clients[pos].1.push(st);
+        }
+    }
+    let r = &mut d.rest;
+    let n = r.var_uint()?;
+    let mut ds: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    for _ in 0..n {
+        let client = r.var_uint()?;
+        let m = r.var_uint()?;
+        let mut cur: u64 = 0;
+        let mut ranges = Vec::new();
+        for _ in 0..m {
+            let k = cur.checked_add(r.var_uint()?).ok_or(Fallback)?;
+            let l = r.var_uint()?.checked_add(1).ok_or(Fallback)?;
+            cur = k.checked_add(l).ok_or(Fallback)?;
+            ranges.push((k, l));
+        }
+        match ds.iter_mut().find(|(c, _)| *c == client) {
+            Some((_, v)) => v.extend(ranges),
+            None => ds.push((client, ranges)),
+        }
+    }
+    Ok((clients, ds))
+}
+
 fn read_content<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, cref: u8) -> R<(C<'a>, u64)> {
     let nil = atoms::nil().encode(env);
     let tag = |a: rustler::Atom, rest: &[Term<'a>]| {
@@ -1088,7 +1254,10 @@ fn load_update_v1<'a>(
     utf16: bool,
     skip_gc: bool,
 ) -> Term<'a> {
-    wrap(env, load(env, &bin, &roots, utf16, skip_gc))
+    wrap(
+        env,
+        decode(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
+    )
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -1099,17 +1268,49 @@ fn load_update_v1_dirty<'a>(
     utf16: bool,
     skip_gc: bool,
 ) -> Term<'a> {
-    wrap(env, load(env, &bin, &roots, utf16, skip_gc))
+    wrap(
+        env,
+        decode(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
+    )
+}
+
+#[rustler::nif]
+fn load_update_v2<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    roots: Vec<(Binary<'a>, Term<'a>, Term<'a>)>,
+    utf16: bool,
+    skip_gc: bool,
+) -> Term<'a> {
+    wrap(
+        env,
+        decode_v2(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
+    )
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn load_update_v2_dirty<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    roots: Vec<(Binary<'a>, Term<'a>, Term<'a>)>,
+    utf16: bool,
+    skip_gc: bool,
+) -> Term<'a> {
+    wrap(
+        env,
+        decode_v2(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
+    )
 }
 
 fn load<'a>(
     env: Env<'a>,
     bin: &Binary<'a>,
+    decoded: Decoded<'a>,
     roots: &[(Binary<'a>, Term<'a>, Term<'a>)],
     utf16: bool,
     skip_gc: bool,
 ) -> R<Term<'a>> {
-    let (clients, ds) = decode(env, bin)?;
+    let (clients, ds) = decoded;
     let mut s = St {
         src: bin.as_slice(),
         items: Vec::new(),

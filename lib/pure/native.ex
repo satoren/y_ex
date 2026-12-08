@@ -58,9 +58,16 @@ defmodule Yex.Pure.Native do
 
   def load_v1(bin, roots, utf16, skip_gc), do: load_update_v1(bin, roots, utf16, skip_gc)
 
+  def load_v2(bin, roots, utf16, skip_gc) when byte_size(bin) > 8_192,
+    do: load_update_v2_dirty(bin, roots, utf16, skip_gc)
+
+  def load_v2(bin, roots, utf16, skip_gc), do: load_update_v2(bin, roots, utf16, skip_gc)
+
   if @enabled do
     def load_update_v1(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v1_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
+    def load_update_v2(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
+    def load_update_v2_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1(_bin), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1_dirty(_bin), do: :erlang.nif_error(:nif_not_loaded)
     def encode_structs_v1(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
@@ -74,6 +81,8 @@ defmodule Yex.Pure.Native do
   else
     def load_update_v1(_b, _r, _u, _g), do: :fallback
     def load_update_v1_dirty(_b, _r, _u, _g), do: :fallback
+    def load_update_v2(_b, _r, _u, _g), do: :fallback
+    def load_update_v2_dirty(_b, _r, _u, _g), do: :fallback
     def decode_update_v1(_bin), do: :fallback
     def decode_update_v1_dirty(_bin), do: :fallback
     def encode_structs_v1(_items, _index, _clients), do: :fallback

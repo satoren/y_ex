@@ -372,16 +372,17 @@ defmodule Yex.Pure.Update do
   # ------------------------------------------------------------------ applying
 
   @doc """
-  Applies update v1 `bin` to a store with no structs and no open transaction in one
+  Applies update `bin` (v1, or v2 with `version` :v2) to a store with no structs and no open transaction in one
   native pass: the same store as `Txn.begin |> apply |> Txn.commit` would give, when
   nothing in that commit is observable (no subscriptions, undo managers or sub
   documents). Returns `{:ok, store}` or `:fallback`.
   """
-  def load_into_empty(%Store{} = s, bin) do
+  def load_into_empty(%Store{} = s, bin, version \\ :v1) do
     if loadable?(s) do
       roots = for {{:root, name}, b} <- s.branches, do: {name, b.kind, b.tag}
+      load = if version == :v2, do: &Native.load_v2/4, else: &Native.load_v1/4
 
-      case Native.load_v1(bin, roots, s.offset_kind == :utf16, s.skip_gc) do
+      case load.(bin, roots, s.offset_kind == :utf16, s.skip_gc) do
         {:ok, {items, index, sv, branches, dsx}} ->
           items = :maps.from_list(item_maps(items, []))
           index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)

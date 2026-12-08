@@ -1229,7 +1229,24 @@ defmodule Yex.Nif do
   def encode_state_as_update_v2_dirty(doc, txn, sv),
     do: encode_state_as_update_v2(doc, txn, sv, nil)
 
-  def apply_update_v2(doc, txn, update) do
+  def apply_update_v2(%Yex.Doc{reference: ref} = doc, nil, update) do
+    loaded =
+      DocProc.raw(ref, fn s ->
+        case Update.load_into_empty(s, update, :v2) do
+          {:ok, s} -> {:ok, s}
+          :fallback -> {:fallback, s}
+        end
+      end)
+
+    case loaded do
+      :ok -> :ok
+      :fallback -> apply_update_v2_slow(doc, nil, update)
+    end
+  end
+
+  def apply_update_v2(doc, txn, update), do: apply_update_v2_slow(doc, txn, update)
+
+  defp apply_update_v2_slow(doc, txn, update) do
     case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(UpdateV2.decode(update))} end) do
       {:ok, {structs, ds, _rest}} ->
         w(doc, txn, fn s ->
