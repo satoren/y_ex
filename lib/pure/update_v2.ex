@@ -359,7 +359,15 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   @doc "v2 delete set bytes"
-  def encode_ds(ds),
+  def encode_ds(ds) do
+    case Native.encode_ds(ds, true) do
+      {:ok, bin} -> bin
+      :fallback -> encode_ds_elixir(ds)
+    end
+  end
+
+  @doc false
+  def encode_ds_elixir(ds),
     do: new_enc() |> write_ds(ds) |> Map.fetch!(:rest) |> Enum.reverse() |> IO.iodata_to_binary()
 
   # ================================================================== column decoders

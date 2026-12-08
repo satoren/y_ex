@@ -4,7 +4,7 @@
 use crate::any::{self, sub};
 use crate::atoms;
 use crate::decode::wrap;
-use crate::encode::{byte_at16, content_ref, starts_from};
+use crate::encode::{byte_at16, client_structs, content_ref};
 use crate::json;
 use crate::reader::{utf16_len, Reader};
 use crate::writer;
@@ -875,14 +875,12 @@ fn encode_store<'a>(
     let k_len = atoms::len().encode(env);
     let mut e = Enc::default();
     let mut ncl = 0u64;
-    for &(client, clock, lo) in clients {
+    let structs = client_structs(env, items, index, clients)?;
+    for (&(client, clock, _), list) in clients.iter().zip(structs) {
         // (start, item, offset) or a skip of the given length
         let mut entries: Vec<(u64, Option<Term<'a>>, u64, u64)> = Vec::new();
         let mut pos = clock;
-        for k in starts_from(env, index, client, lo)? {
-            let it = items
-                .map_get(make_tuple(env, &[client.encode(env), k.encode(env)]))
-                .map_err(|_| Fallback)?;
+        for (k, it) in list {
             let len: u64 = it
                 .map_get(k_len)
                 .and_then(|l| l.decode())

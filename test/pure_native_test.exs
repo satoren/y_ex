@@ -117,6 +117,13 @@ defmodule Yex.Pure.NativeTest do
     assert_same_v2(update)
     assert_same_encoding(doc)
 
+    ds = Yex.Pure.Store.ds_from_store(store(doc))
+
+    assert IO.iodata_to_binary(Update.encode_ds(ds)) ==
+             IO.iodata_to_binary(Update.encode_ds_elixir(ds))
+
+    assert Yex.Pure.UpdateV2.encode_ds(ds) == Yex.Pure.UpdateV2.encode_ds_elixir(ds)
+
     # diffs against a partial state vector decode the same too (split structs)
     s = store(doc)
 
@@ -350,6 +357,19 @@ defmodule Yex.Pure.NativeTest do
     bad = <<1, 1, 1, 0, 4, 1, 1, ?t, 2, 0xFF, 0xFE, 0>>
     assert Native.decode_v1(bad) == :fallback
     assert {_, _, _} = Update.decode(bad)
+  end
+
+  test "delete sets encode like the Elixir encoders" do
+    for ds <- [
+          %{},
+          %{1 => []},
+          %{5 => [{3, 2}, {0, 1}, {1, 2}], 2 => [{10, 5}, {12, 1}], 9 => [{0, 1}, {2, 1}]}
+        ] do
+      assert IO.iodata_to_binary(Update.encode_ds(ds)) ==
+               IO.iodata_to_binary(Update.encode_ds_elixir(ds))
+
+      assert Yex.Pure.UpdateV2.encode_ds(ds) == Yex.Pure.UpdateV2.encode_ds_elixir(ds)
+    end
   end
 
   test "JSON content decodes like JSON.decode!/1" do

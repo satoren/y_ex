@@ -1,0 +1,56 @@
+//! Delete set encoding (v1 and v2 layouts), mirroring `Yex.Pure.Update.encode_ds/1`
+//! and `Yex.Pure.UpdateV2.encode_ds/1`.
+
+use crate::decode::wrap;
+use crate::writer;
+use crate::{Fallback, R};
+use rustler::types::map::MapIterator;
+use rustler::{Encoder, Env, OwnedBinary, Term};
+
+#[rustler::nif]
+fn encode_ds<'a>(env: Env<'a>, ds: Term<'a>, v2: bool) -> Term<'a> {
+    wrap(env, encode(env, ds, v2))
+}
+
+fn encode<'a>(env: Env<'a>, ds: Term<'a>, v2: bool) -> R<Term<'a>> {
+    let mut entries: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    for (c, list) in MapIterator::new(ds).ok_or(Fallback)? {
+        let c: u64 = c.decode().map_err(|_| Fallback)?;
+        let mut r: Vec<(u64, u64)> = list.decode().map_err(|_| Fallback)?;
+        r.sort_unstable();
+        let mut m: Vec<(u64, u64)> = Vec::with_capacity(r.len());
+        for (k, l) in r {
+            match m.last_mut() {
+                Some((pk, pl)) if k <= *pk + *pl => *pl = (*pl).max(k + l - *pk),
+                _ => m.push((k, l)),
+            }
+        }
+        if !m.is_empty() {
+            entries.push((c, m));
+        }
+    }
+    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+    let mut out = Vec::with_capacity(16);
+    writer::var_uint(&mut out, entries.len() as u64);
+    for (c, ranges) in &entries {
+        writer::var_uint(&mut out, *c);
+        writer::var_uint(&mut out, ranges.len() as u64);
+        let mut cur = 0u64;
+        for &(k, l) in ranges {
+            if v2 {
+                if l == 0 || k < cur {
+                    return Err(Fallback);
+                }
+                writer::var_uint(&mut out, k - cur);
+                writer::var_uint(&mut out, l - 1);
+                cur = k + l;
+            } else {
+                writer::var_uint(&mut out, k);
+                writer::var_uint(&mut out, l);
+            }
+        }
+    }
+    let mut ob = OwnedBinary::new(out.len());
+    ob.as_mut_slice().copy_from_slice(&out);
+    Ok(ob.release(env).encode(env))
+}

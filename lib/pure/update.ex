@@ -149,6 +149,14 @@ defmodule Yex.Pure.Update do
   end
 
   def encode_ds(ds) do
+    case Native.encode_ds(ds, false) do
+      {:ok, bin} -> bin
+      :fallback -> encode_ds_elixir(ds)
+    end
+  end
+
+  @doc false
+  def encode_ds_elixir(ds) do
     entries =
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)

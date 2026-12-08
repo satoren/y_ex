@@ -63,15 +63,12 @@ fn encode<'a>(
     let mut out: Vec<u8> = Vec::with_capacity(1024);
     writer::var_uint(&mut out, clients.len() as u64);
     let mut body: Vec<u8> = Vec::with_capacity(1024);
-    for &(client, clock, lo) in clients {
-        let starts = starts_from(env, index, client, lo)?;
+    let structs = client_structs(env, items, index, clients)?;
+    for (&(client, clock, _), list) in clients.iter().zip(structs) {
         body.clear();
         let mut count: u64 = 0;
         let mut pos = clock;
-        for k in starts {
-            let it = items
-                .map_get(make_tuple(env, &[client.encode(env), k.encode(env)]))
-                .map_err(|_| Fallback)?;
+        for (k, it) in list {
             let len: u64 = it
                 .map_get(cx.k_len)
                 .and_then(|l| l.decode())
@@ -98,6 +95,88 @@ fn encode<'a>(
     let mut ob = OwnedBinary::new(out.len());
     ob.as_mut_slice().copy_from_slice(&out);
     Ok(ob.release(env).to_term(env))
+}
+
+/// For each requested `{client, clock, lo}` (in order): its structs with start >= `lo`,
+/// ascending. When most of the store is wanted, one pass over the items map is much
+/// cheaper than a hashed lookup per struct.
+pub fn client_structs<'a>(
+    env: Env<'a>,
+    items: Term<'a>,
+    index: Term<'a>,
+    clients: &[(u64, u64, u64)],
+) -> R<Vec<Vec<(u64, Term<'a>)>>> {
+    let counts: Vec<usize> = clients
+        .iter()
+        .map(|&(c, _, lo)| count_from(env, index, c, lo))
+        .collect::<R<_>>()?;
+    let total: usize = counts.iter().sum();
+    let size = items.map_size().map_err(|_| Fallback)?;
+    if total < 256 || total * 2 < size {
+        return clients
+            .iter()
+            .map(|&(c, _, lo)| {
+                starts_from(env, index, c, lo)?
+                    .into_iter()
+                    .map(|k| {
+                        let it = items
+                            .map_get(make_tuple(env, &[c.encode(env), k.encode(env)]))
+                            .map_err(|_| Fallback)?;
+                        Ok((k, it))
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+    let mut out: Vec<Vec<(u64, Term<'a>)>> =
+        counts.iter().map(|&n| Vec::with_capacity(n)).collect();
+    for (key, it) in rustler::types::map::MapIterator::new(items).ok_or(Fallback)? {
+        let (c, k): (u64, u64) = key.decode().map_err(|_| Fallback)?;
+        // few clients: a linear scan beats hashing
+        if let Some(i) = clients.iter().position(|e| e.0 == c) {
+            if k >= clients[i].2 {
+                out[i].push((k, it));
+            }
+        }
+    }
+    for (v, &n) in out.iter_mut().zip(&counts) {
+        if v.len() != n {
+            return Err(Fallback);
+        }
+        v.sort_unstable_by_key(|e| e.0);
+    }
+    Ok(out)
+}
+
+/// Number of struct starts >= `lo` of `client` in its ClockIndex.
+fn count_from<'a>(env: Env<'a>, index: Term<'a>, client: u64, lo: u64) -> R<usize> {
+    let idx = match index.map_get(client.encode(env)) {
+        Ok(i) => i,
+        Err(_) => return Ok(0),
+    };
+    let parts = get_tuple(idx).map_err(|_| Fallback)?;
+    if parts.len() != 2 {
+        return Err(Fallback);
+    }
+    let lo_bucket = lo >> 6;
+    let mut n = 0;
+    for (b, list) in rustler::types::map::MapIterator::new(parts[1]).ok_or(Fallback)? {
+        let b: u64 = b.decode().map_err(|_| Fallback)?;
+        if b < lo_bucket {
+            continue;
+        }
+        if b > lo_bucket {
+            n += list.list_length().map_err(|_| Fallback)?;
+            continue;
+        }
+        for k in list.into_list_iterator().map_err(|_| Fallback)? {
+            let k: u64 = k.decode().map_err(|_| Fallback)?;
+            if k >= lo {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
 }
 
 /// Ascending struct starts >= `lo` of `client`, read from its ClockIndex

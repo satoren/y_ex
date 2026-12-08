@@ -9,6 +9,7 @@
 mod any;
 mod atoms;
 mod decode;
+mod ds;
 mod encode;
 mod json;
 mod load;
