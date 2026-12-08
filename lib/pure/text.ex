@@ -54,8 +54,65 @@ defmodule Yex.Pure.Text do
   # ------------------------------------------------------------------ positions
 
   def find_position(s, bid, index) do
-    b = Store.branch(s, bid)
-    find_next(s, %{left: nil, right: b.start, index: 0, attrs: %{}}, index)
+    {pos, remaining} = start_position(s, bid, index)
+    {s, pos} = find_next(s, pos, remaining)
+
+    s =
+      if pos.index > 0 and pos.right != nil,
+        do: Store.add_marker(s, bid, {pos.index, pos.right, pos.attrs}),
+        else: s
+
+    {s, pos}
+  end
+
+  # Where to start walking for `index`: the closest search marker (walking back from
+  # one past `index` when that is closer), else the branch start. The walk then always
+  # reaches a struct start below `index` with something left to walk, so it ends where
+  # a walk from the branch start would.
+  defp start_position(s, bid, index) do
+    {lo, hi} = if index > 0, do: Store.markers_around(s, bid, index), else: {nil, nil}
+
+    back =
+      case {lo, hi} do
+        {_, nil} -> nil
+        {{lvi, _, _}, {hvi, _, _}} when index - lvi <= hvi - index -> nil
+        {_, {hvi, id, attrs}} -> walk_back(s, Store.item(s, id).left, hvi, index, attrs)
+      end
+
+    cond do
+      back != nil ->
+        back
+
+      lo != nil ->
+        {vi, id, attrs} = lo
+        {%{left: Store.item(s, id).left, right: id, index: vi, attrs: attrs}, index - vi}
+
+      true ->
+        {%{left: nil, right: Store.branch(s, bid).start, index: 0, attrs: %{}}, index}
+    end
+  end
+
+  # Walks left from a marker to the first counted struct starting below `index`.
+  # Gives up (nil) on a live format struct, whose attributes would have to be undone.
+  defp walk_back(_s, nil, _vi, _index, _attrs), do: nil
+
+  defp walk_back(s, id, vi, index, attrs) do
+    it = Store.item(s, id)
+
+    cond do
+      it.deleted ->
+        walk_back(s, it.left, vi, index, attrs)
+
+      match?({:format, _, _}, it.content) ->
+        nil
+
+      true ->
+        start = vi - index_len(s, it)
+
+        if start < index,
+          do: {%{left: it.left, right: id, index: start, attrs: attrs}, index - start},
+          else: walk_back(s, it.left, start, index, attrs)
+    end
   end
 
   defp find_next(s, %{right: nil} = pos, remaining) do
@@ -87,9 +144,10 @@ defmodule Yex.Pure.Text do
               end
 
             {s, _l, _r} = Store.split_item(s, it, off)
-            {s, %{pos | index: pos.index + off}, 0}
+            # visible units actually passed (less than asked inside a multi-byte char)
+            {s, %{pos | index: pos.index + index_len(s, Store.item(s, it.id))}, 0}
           else
-            {s, %{pos | index: pos.index + it.len}, remaining - clen}
+            {s, %{pos | index: pos.index + clen}, remaining - clen}
           end
       end
 
@@ -133,8 +191,11 @@ defmodule Yex.Pure.Text do
       case attrs do
         nil ->
           pos = skip_deleted(s, pos)
-          {s, _} = Types.create_item(s, bid, pos.left, pos.right, {:string, u})
-          s
+          marks = Store.marks(s, bid)
+          before = length(s, bid)
+          {s, id} = Types.create_item(s, bid, pos.left, pos.right, {:string, u})
+          at = pos.index
+          shift_marks(s, bid, marks, at, length(s, bid) - before, {at, id, pos.attrs})
 
         attrs ->
           {s, _pos, _id} = insert_at(s, bid, pos, {:string, u}, attrs)
@@ -247,11 +308,53 @@ defmodule Yex.Pure.Text do
 
   def delete(s, bid, index, len) do
     {s, pos} = find_position(s, bid, index)
-    {s, _pos} = remove(s, pos, len)
-    s
+    marks = Store.marks(s, bid)
+    at = pos.index
+    before = length(s, bid)
+    {s, _pos, formats_kept} = remove(s, pos, len, bid)
+    d = before - length(s, bid)
+
+    # Markers before the range still hold. Past it they moved back by the deleted
+    # length, unless a format struct went too (their attributes may have changed).
+    marks =
+      if formats_kept do
+        items = s.items
+
+        for {vi, id, a} = m <- marks, is_map_key(items, id) do
+          cond do
+            vi < at -> m
+            vi >= at + d -> {vi - d, id, a}
+            true -> {at, id, a}
+          end
+        end
+        |> Enum.uniq_by(&elem(&1, 0))
+      else
+        for {vi, _, _} = m <- marks, vi < at, do: m
+      end
+
+    Store.put_marks(s, bid, marks)
+  end
+
+  # After a plain text insert of `n` units at `index`: structs past it moved by `n`,
+  # with the same formats before them; the new struct starts at `index`.
+  defp shift_marks(s, bid, marks, index, n, new) do
+    items = s.items
+
+    shifted =
+      for {vi, id, a} <- marks,
+          vi != index and is_map_key(items, id),
+          do: if(vi > index, do: {vi + n, id, a}, else: {vi, id, a})
+
+    Store.put_marks(s, bid, if(index > 0, do: [new | shifted], else: shifted))
   end
 
   defp remove(s, pos, len) do
+    {s, pos, _} = remove(s, pos, len, nil)
+    {s, pos}
+  end
+
+  # The third element tells whether no format struct was deleted (known only with `bid`).
+  defp remove(s, pos, len, bid) do
     start = pos.right
     start_attrs = pos.attrs
     {s, pos, remaining} = remove_loop(s, pos, len)
@@ -260,14 +363,14 @@ defmodule Yex.Pure.Text do
       raise ArgumentError, "Index out of bounds"
     end
 
-    s =
-      if start != nil do
-        clean_format_gap(s, start, pos.right, start_attrs, pos.attrs)
-      else
-        s
-      end
-
-    {s, pos}
+    if start != nil do
+      # a probe marker: any delete in the branch drops the markers
+      s = if bid, do: Store.put_marks(s, bid, [{-1, nil, nil}]), else: s
+      s = clean_format_gap(s, start, pos.right, start_attrs, pos.attrs)
+      {s, pos, bid != nil and Store.marks(s, bid) != []}
+    else
+      {s, pos, bid != nil}
+    end
   end
 
   defp remove_loop(s, %{right: nil} = pos, rem), do: {s, pos, rem}

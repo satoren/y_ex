@@ -28,7 +28,9 @@ defmodule Yex.Pure.Store do
             # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
             dsx: {%{}, []},
             # client => sorted [{clock, len}] holes left by structs integrated past a gap
-            skips: %{}
+            skips: %{},
+            # search markers: bid => [{index, item_id, attrs}], see marker/3
+            marks: %{}
 
   # ---------------------------------------------------------------- branches
 
@@ -36,6 +38,86 @@ defmodule Yex.Pure.Store do
     do: %{start: nil, map: %{}, len: 0, ilen: 0, kind: kind, tag: tag, item: item}
 
   def branch(s, bid), do: Map.get(s.branches, bid)
+
+  # ---------------------------------------------------------------- search markers
+  #
+  # A marker `{index, id, attrs}` says: struct `id` starts at visible index `index` of
+  # the list branch, and `attrs` are the text formats in effect just before it. Any
+  # structural change of the branch (integrate / delete) drops its markers; Text's own
+  # local edits put back the ones they know to still hold. A marker whose struct was
+  # merged away is ignored. Walks start from a marker only for an index past it, so
+  # they visit exactly what a walk from the branch start would.
+
+  @max_marks 32
+
+  @doc "The marker with the largest index below `index`, or nil."
+  def marker(%{marks: marks}, _bid, _index) when map_size(marks) == 0, do: nil
+
+  def marker(%{marks: marks, items: items}, bid, index) do
+    case marks do
+      %{^bid => list} -> best_marker(list, items, index, nil)
+      _ -> nil
+    end
+  end
+
+  defp best_marker([], _items, _index, acc), do: acc
+
+  defp best_marker([{vi, id, _} = m | t], items, index, acc)
+       when vi < index and is_map_key(items, id) do
+    case acc do
+      {avi, _, _} when avi >= vi -> best_marker(t, items, index, acc)
+      _ -> best_marker(t, items, index, m)
+    end
+  end
+
+  defp best_marker([_ | t], items, index, acc), do: best_marker(t, items, index, acc)
+
+  @doc "Valid markers `{below, at_or_above}` closest to `index` (each may be nil)."
+  def markers_around(%{marks: marks}, _bid, _index) when map_size(marks) == 0, do: {nil, nil}
+
+  def markers_around(%{marks: marks, items: items}, bid, index) do
+    case marks do
+      %{^bid => list} -> around(list, items, index, nil, nil)
+      _ -> {nil, nil}
+    end
+  end
+
+  defp around([], _items, _index, lo, hi), do: {lo, hi}
+
+  defp around([{vi, id, _} = m | t], items, index, lo, hi) when is_map_key(items, id) do
+    if vi < index do
+      case lo do
+        {lvi, _, _} when lvi >= vi -> around(t, items, index, lo, hi)
+        _ -> around(t, items, index, m, hi)
+      end
+    else
+      case hi do
+        {hvi, _, _} when hvi <= vi -> around(t, items, index, lo, hi)
+        _ -> around(t, items, index, lo, m)
+      end
+    end
+  end
+
+  defp around([_ | t], items, index, lo, hi), do: around(t, items, index, lo, hi)
+
+  def marks(%{marks: marks}, bid), do: Map.get(marks, bid, [])
+
+  def put_marks(%{marks: marks} = s, bid, []), do: %{s | marks: Map.delete(marks, bid)}
+
+  def put_marks(%{marks: marks} = s, bid, list),
+    do: %{s | marks: Map.put(marks, bid, Enum.take(list, @max_marks))}
+
+  def add_marker(%{items: items} = s, bid, {vi, _, _} = m) do
+    list = for {v, id, _} = o <- marks(s, bid), v != vi and is_map_key(items, id), do: o
+    put_marks(s, bid, [m | list])
+  end
+
+  def clear_marks(%{marks: marks} = s, _bid) when map_size(marks) == 0, do: s
+
+  def clear_marks(%{marks: marks} = s, bid) do
+    if is_map_key(marks, bid), do: %{s | marks: Map.delete(marks, bid)}, else: s
+  end
+
   def put_branch(s, bid, b), do: %{s | branches: Map.put(s.branches, bid, b)}
 
   def update_branch(s, bid, fun) do
@@ -441,6 +523,7 @@ defmodule Yex.Pure.Store do
 
   def integrate(%{items: items} = s, it, 0) do
     parent = it.parent
+    s = if it.parent_sub == nil, do: clear_marks(s, parent), else: s
     b = branch(s, parent)
 
     left_it = if it.left, do: Map.fetch!(items, it.left)
@@ -658,6 +741,8 @@ defmodule Yex.Pure.Store do
     if it.deleted do
       s
     else
+      s = if it.parent_sub == nil, do: clear_marks(s, it.parent), else: s
+
       s =
         if countable?(it) and it.parent_sub == nil do
           update_branch(s, it.parent, fn b ->
@@ -770,9 +855,11 @@ defmodule Yex.Pure.Store do
   defp normalized?([]), do: true
   defp normalized?(_), do: false
 
-  defp do_merge_ranges(ranges) do
-    ranges
-    |> Enum.sort()
+  defp do_merge_ranges(ranges), do: ranges |> Enum.sort() |> coalesce()
+
+  # sorted ranges -> merged ranges
+  defp coalesce(sorted) do
+    sorted
     |> Enum.reduce([], fn
       {k, l}, [{pk, pl} | rest] when k <= pk + pl -> [{pk, max(pl, k + l - pk)} | rest]
       r, acc -> [r | acc]
@@ -791,8 +878,15 @@ defmodule Yex.Pure.Store do
 
   def note_deleted(s, _c, _k, _len), do: s
 
+  # Pending deletions are folded in only once enough pile up: folding costs a pass
+  # over the client's whole delete set, too much to pay on every commit.
+  @compact_after 64
+
   def compact_ds(%{dsx: {_, []}} = s), do: s
-  def compact_ds(s), do: %{s | dsx: {ds_from_store(s), []}}
+
+  def compact_ds(%{dsx: {_, pend}} = s) do
+    if length(pend) >= @compact_after, do: %{s | dsx: {ds_from_store(s), []}}, else: s
+  end
 
   @doc "Delete set of the struct store."
   def ds_from_store(%{dsx: {ds, []}}), do: ds
@@ -801,7 +895,14 @@ defmodule Yex.Pure.Store do
     pend
     |> Enum.group_by(&elem(&1, 0), fn {_, k, l} -> {k, l} end)
     |> Enum.reduce(ds, fn {c, ranges}, acc ->
-      Map.put(acc, c, merge_ranges(ranges ++ Map.get(acc, c, [])))
+      old = Map.get(acc, c, [])
+
+      merged =
+        if normalized?(old),
+          do: coalesce(:lists.merge(Enum.sort(ranges), old)),
+          else: merge_ranges(ranges ++ old)
+
+      Map.put(acc, c, merged)
     end)
   end
 

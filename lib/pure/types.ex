@@ -207,7 +207,39 @@ defmodule Yex.Pure.Types do
     if index == 0 do
       {s, nil, b.start}
     else
-      walk_pos(s, b.start, index)
+      {id, rem} = list_start(s, bid, b, index)
+      {s, left, right} = walk_pos(s, id, rem)
+      s = if right != nil, do: Store.add_marker(s, bid, {index, right, nil}), else: s
+      {s, left, right}
+    end
+  end
+
+  # Where a walk to list `index` (> 0) starts: the closest search marker (see
+  # Store.marker/3), walking back from one at or past `index` when that is closer.
+  # Either way the walk resumes at a counted struct starting below `index`.
+  defp list_start(s, bid, b, index) do
+    case Store.markers_around(s, bid, index) do
+      {nil, nil} ->
+        {b.start, index}
+
+      {{lvi, id, _}, hi} when hi == nil or index - lvi <= elem(hi, 0) - index ->
+        {id, index - lvi}
+
+      {_, {hvi, id, _}} ->
+        list_back(s, Store.item(s, id).left, hvi, index) || {b.start, index}
+    end
+  end
+
+  defp list_back(_s, nil, _vi, _index), do: nil
+
+  defp list_back(s, id, vi, index) do
+    it = Store.item(s, id)
+
+    if not it.deleted and Store.countable?(it) do
+      start = vi - it.len
+      if start < index, do: {id, index - start}, else: list_back(s, it.left, start, index)
+    else
+      list_back(s, it.left, vi, index)
     end
   end
 
@@ -237,7 +269,22 @@ defmodule Yex.Pure.Types do
     len = list_length(s, bid)
     if index > len or index < 0, do: raise(ArgumentError, "Index out of bounds")
     {s, left, right} = list_position(s, bid, index)
-    insert_after(s, bid, left, right, inputs) |> elem(0)
+    marks = Store.marks(s, bid)
+    {s, ids} = insert_after(s, bid, left, right, inputs)
+    n = list_length(s, bid) - len
+
+    # structs past `index` moved by the inserted length; the first new one starts at it
+    items = s.items
+
+    shifted =
+      for {vi, id, a} <- marks,
+          vi != index and is_map_key(items, id),
+          do: if(vi > index, do: {vi + n, id, a}, else: {vi, id, a})
+
+    case ids do
+      [first | _] when index > 0 -> Store.put_marks(s, bid, [{index, first, nil} | shifted])
+      _ -> Store.put_marks(s, bid, shifted)
+    end
   end
 
   @doc "Inserts inputs between left/right, packing consecutive any values. Returns {s, ids}."
@@ -281,8 +328,24 @@ defmodule Yex.Pure.Types do
       s
     else
       b = Store.branch(s, bid)
-      {s, start} = skip_to(s, b.start, index)
-      delete_n(s, start, length)
+      {id, rem} = if index == 0, do: {b.start, 0}, else: list_start(s, bid, b, index)
+      {s, start} = skip_to(s, id, rem)
+      marks = Store.marks(s, bid)
+      s = delete_n(s, start, length)
+      d = total - list_length(s, bid)
+      items = s.items
+
+      marks =
+        for {vi, id, a} = m <- marks, is_map_key(items, id) do
+          cond do
+            vi < index -> m
+            vi >= index + d -> {vi - d, id, a}
+            true -> {index, id, a}
+          end
+        end
+        |> Enum.uniq_by(&elem(&1, 0))
+
+      Store.put_marks(s, bid, marks)
     end
   end
 
@@ -329,7 +392,12 @@ defmodule Yex.Pure.Types do
   @doc "Returns {item, offset} for list index or nil."
   def list_get(s, bid, index) do
     b = Store.branch(s, bid)
-    if index < 0, do: nil, else: get_at(s, b && b.start, index)
+
+    cond do
+      index < 0 or b == nil -> nil
+      index == 0 -> get_at(s, b.start, 0)
+      true -> (fn {id, rem} -> get_at(s, id, rem) end).(list_start(s, bid, b, index))
+    end
   end
 
   defp get_at(_s, nil, _), do: nil
