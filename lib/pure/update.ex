@@ -403,7 +403,9 @@ defmodule Yex.Pure.Update do
       roots = for {{:root, name}, b} <- s.branches, do: {name, b.kind, b.tag}
       load = if version == :v2, do: &Native.load_v2/4, else: &Native.load_v1/4
 
-      case load.(bin, roots, s.offset_kind == :utf16, s.skip_gc) do
+      case with_heap_for(bin, version, fn ->
+             load.(bin, roots, s.offset_kind == :utf16, s.skip_gc)
+           end) do
         {:ok, {items, index, sv, branches, dsx}} ->
           index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
 
@@ -424,6 +426,28 @@ defmodule Yex.Pure.Update do
       end
     else
       :fallback
+    end
+  end
+
+  # The loaded store is one big term (about 3 words per v1 byte, 6 per v2 byte).
+  # Growing the heap to fit it ahead saves the series of collections that would
+  # otherwise copy it again and again as the heap grows step by step.
+  @max_heap_hint 32_000_000
+  defp with_heap_for(bin, version, fun) do
+    est = min(byte_size(bin) * if(version == :v2, do: 8, else: 4), @max_heap_hint)
+    old = Process.flag(:min_heap_size, est)
+
+    # a small process collects cheaply: this only sets up the big heap (a process
+    # already that big has the room)
+    case Process.info(self(), :total_heap_size) do
+      {:total_heap_size, h} when h < est -> :erlang.garbage_collect()
+      _ -> :ok
+    end
+
+    try do
+      fun.()
+    after
+      Process.flag(:min_heap_size, old)
     end
   end
 
