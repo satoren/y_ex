@@ -274,17 +274,13 @@ defmodule Yex.Pure.Types do
     n = list_length(s, bid) - len
 
     # structs past `index` moved by the inserted length; the first new one starts at it
-    items = s.items
+    new =
+      case ids do
+        [first | _] when index > 0 -> {index, first, nil}
+        _ -> nil
+      end
 
-    shifted =
-      for {vi, id, a} <- marks,
-          vi != index and is_map_key(items, id),
-          do: if(vi > index, do: {vi + n, id, a}, else: {vi, id, a})
-
-    case ids do
-      [first | _] when index > 0 -> Store.put_marks(s, bid, [{index, first, nil} | shifted])
-      _ -> Store.put_marks(s, bid, shifted)
-    end
+    Store.insert_marks(s, bid, marks, index, n, new)
   end
 
   @doc "Inserts inputs between left/right, packing consecutive any values. Returns {s, ids}."
@@ -333,19 +329,7 @@ defmodule Yex.Pure.Types do
       marks = Store.marks(s, bid)
       s = delete_n(s, start, length)
       d = total - list_length(s, bid)
-      items = s.items
-
-      marks =
-        for {vi, id, a} = m <- marks, is_map_key(items, id) do
-          cond do
-            vi < index -> m
-            vi >= index + d -> {vi - d, id, a}
-            true -> {index, id, a}
-          end
-        end
-        |> Enum.uniq_by(&elem(&1, 0))
-
-      Store.put_marks(s, bid, marks)
+      Store.delete_marks(s, bid, marks, index, d, true)
     end
   end
 

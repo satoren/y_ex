@@ -84,32 +84,81 @@ defmodule Yex.Pure.Store do
 
   defp around([], _items, _index, lo, hi), do: {lo, hi}
 
-  defp around([{vi, id, _} = m | t], items, index, lo, hi) when is_map_key(items, id) do
-    if vi < index do
-      case lo do
-        {lvi, _, _} when lvi >= vi -> around(t, items, index, lo, hi)
-        _ -> around(t, items, index, m, hi)
-      end
-    else
-      case hi do
-        {hvi, _, _} when hvi <= vi -> around(t, items, index, lo, hi)
-        _ -> around(t, items, index, lo, m)
-      end
+  # validity (the struct not merged away) is checked only for a better candidate
+  defp around([{vi, id, _} = m | t], items, index, lo, hi) when vi < index do
+    case lo do
+      {lvi, _, _} when lvi >= vi -> around(t, items, index, lo, hi)
+      _ when is_map_key(items, id) -> around(t, items, index, m, hi)
+      _ -> around(t, items, index, lo, hi)
     end
   end
 
-  defp around([_ | t], items, index, lo, hi), do: around(t, items, index, lo, hi)
+  defp around([{vi, id, _} = m | t], items, index, lo, hi) do
+    case hi do
+      {hvi, _, _} when hvi <= vi -> around(t, items, index, lo, hi)
+      _ when is_map_key(items, id) -> around(t, items, index, lo, m)
+      _ -> around(t, items, index, lo, hi)
+    end
+  end
 
   def marks(%{marks: marks}, bid), do: Map.get(marks, bid, [])
 
   def put_marks(%{marks: marks} = s, bid, []), do: %{s | marks: Map.delete(marks, bid)}
+  def put_marks(%{marks: marks} = s, bid, list), do: %{s | marks: Map.put(marks, bid, list)}
 
-  def put_marks(%{marks: marks} = s, bid, list),
-    do: %{s | marks: Map.put(marks, bid, Enum.take(list, @max_marks))}
+  def add_marker(%{items: items} = s, bid, {vi, _, _} = m),
+    do: put_marks(s, bid, [m | keep_marks(marks(s, bid), items, vi, @max_marks - 1)])
 
-  def add_marker(%{items: items} = s, bid, {vi, _, _} = m) do
-    list = for {v, id, _} = o <- marks(s, bid), v != vi and is_map_key(items, id), do: o
-    put_marks(s, bid, [m | list])
+  defp keep_marks(_, _items, _vi, 0), do: []
+  defp keep_marks([], _items, _vi, _n), do: []
+
+  defp keep_marks([{v, _, _} = m | t], items, vi, n) when v != vi,
+    do: [m | keep_marks(t, items, vi, n - 1)]
+
+  defp keep_marks([_ | t], items, vi, n), do: keep_marks(t, items, vi, n)
+
+  @doc """
+  Markers after inserting `n` units at `at` (markers past it move by `n`, one at `at`
+  is dropped), plus `new` in front when given. One pass, capped.
+  """
+  def insert_marks(%{items: items} = s, bid, marks, at, n, new) do
+    shifted = shift_ins(marks, items, at, n, @max_marks - 1)
+    put_marks(s, bid, if(new, do: [new | shifted], else: shifted))
+  end
+
+  defp shift_ins(_, _items, _at, _n, 0), do: []
+  defp shift_ins([], _items, _at, _n, _k), do: []
+
+  # the newest markers are the ones a commit merge most likely left stale: drop those
+  defp shift_ins([{_, id, _} | t], items, at, n, k)
+       when k > @max_marks - 4 and not is_map_key(items, id),
+       do: shift_ins(t, items, at, n, k)
+
+  defp shift_ins([{vi, id, a} | t], items, at, n, k) when vi != at do
+    m = if vi > at, do: {vi + n, id, a}, else: {vi, id, a}
+    [m | shift_ins(t, items, at, n, k - 1)]
+  end
+
+  defp shift_ins([_ | t], items, at, n, k), do: shift_ins(t, items, at, n, k)
+
+  @doc """
+  Markers after deleting `d` units at `at`: before it they stay, past the range they
+  move back by `d`, inside it they collapse to `at` (only the first is kept). With
+  `keep_after` false only the ones before `at` stay.
+  """
+  def delete_marks(%{items: items} = s, bid, marks, at, d, keep_after),
+    do: put_marks(s, bid, shift_del(marks, items, at, d, keep_after, false))
+
+  defp shift_del([], _items, _at, _d, _ka, _seen), do: []
+
+  defp shift_del([{vi, id, a} = m | t], items, at, d, ka, seen) do
+    cond do
+      vi < at -> [m | shift_del(t, items, at, d, ka, seen)]
+      not ka -> shift_del(t, items, at, d, ka, seen)
+      vi >= at + d -> [{vi - d, id, a} | shift_del(t, items, at, d, ka, seen)]
+      seen -> shift_del(t, items, at, d, ka, seen)
+      true -> [{at, id, a} | shift_del(t, items, at, d, ka, true)]
+    end
   end
 
   def clear_marks(%{marks: marks} = s, _bid) when map_size(marks) == 0, do: s

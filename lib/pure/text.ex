@@ -316,37 +316,13 @@ defmodule Yex.Pure.Text do
 
     # Markers before the range still hold. Past it they moved back by the deleted
     # length, unless a format struct went too (their attributes may have changed).
-    marks =
-      if formats_kept do
-        items = s.items
-
-        for {vi, id, a} = m <- marks, is_map_key(items, id) do
-          cond do
-            vi < at -> m
-            vi >= at + d -> {vi - d, id, a}
-            true -> {at, id, a}
-          end
-        end
-        |> Enum.uniq_by(&elem(&1, 0))
-      else
-        for {vi, _, _} = m <- marks, vi < at, do: m
-      end
-
-    Store.put_marks(s, bid, marks)
+    Store.delete_marks(s, bid, marks, at, d, formats_kept)
   end
 
   # After a plain text insert of `n` units at `index`: structs past it moved by `n`,
   # with the same formats before them; the new struct starts at `index`.
-  defp shift_marks(s, bid, marks, index, n, new) do
-    items = s.items
-
-    shifted =
-      for {vi, id, a} <- marks,
-          vi != index and is_map_key(items, id),
-          do: if(vi > index, do: {vi + n, id, a}, else: {vi, id, a})
-
-    Store.put_marks(s, bid, if(index > 0, do: [new | shifted], else: shifted))
-  end
+  defp shift_marks(s, bid, marks, index, n, new),
+    do: Store.insert_marks(s, bid, marks, index, n, if(index > 0, do: new))
 
   defp remove(s, pos, len) do
     {s, pos, _} = remove(s, pos, len, nil)
