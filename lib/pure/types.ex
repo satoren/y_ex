@@ -271,7 +271,16 @@ defmodule Yex.Pure.Types do
     if index > len or index < 0, do: raise(ArgumentError, "Index out of bounds")
     {s, left, right} = list_position(s, bid, index)
     marks = Store.marks(s, bid)
-    {s, ids} = insert_after(s, bid, left, right, inputs)
+
+    # appending plain values right after one's own last struct extends it in place
+    {s, ids} =
+      with [{:anys, vs}] <- normalize_groups(inputs),
+           %Store{} = s <- Store.extend_own(s, bid, left, right, {:any, vs}) do
+        {s, []}
+      else
+        _ -> insert_after(s, bid, left, right, inputs)
+      end
+
     n = list_length(s, bid) - len
 
     # structs past `index` moved by the inserted length; the first new one starts at it

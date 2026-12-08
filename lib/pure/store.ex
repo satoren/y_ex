@@ -537,17 +537,18 @@ defmodule Yex.Pure.Store do
   def countable?(it), do: Content.countable?(itm(it, :content))
 
   @doc """
-  Typing fast path: appends string `u` to `lid`, the client's own last struct, instead
-  of integrating a new struct right after it. The result is exactly what the commit
-  merge would make of the new struct, minus the work. Returns nil when that does not
-  hold (or when observers / undo managers want to see the new struct).
+  Typing fast path: appends `content` (`{:string, u}` or `{:any, values}`) to `lid`, the
+  client's own last struct, instead of integrating a new struct right after it. The
+  result is exactly what the commit merge would make of the new struct, minus the
+  work. Returns nil when that does not hold (or when observers / undo managers want
+  to see the new struct).
   """
-  def extend_own_string(
+  def extend_own(
         %{subs: subs, extra: extra, txn: %{local: true}, client_id: c} = s,
         bid,
         lid,
         right,
-        u
+        content
       )
       when map_size(subs) == 0 and not is_map_key(extra, :undo) and
              not is_map_key(extra, :no_extend) and lid != nil do
@@ -558,22 +559,23 @@ defmodule Yex.Pure.Store do
             id: {^c, k},
             len: len,
             deleted: false,
-            content: {:string, lu},
+            content: lc,
             redone: nil,
             parent: ^bid,
             parent_sub: nil,
             right: ^right,
             right_origin: ^right
           ) = l
-      } ->
+      }
+      when elem(lc, 0) == elem(content, 0) and elem(lc, 0) in [:string, :any] ->
         stop = k + len
 
         if Map.get(s.sv, c, 0) == stop and parent_alive?(s, bid) do
-          plen = Content.len({:string, u})
-          pulen = Content.ulen({:string, u})
-          part = itm(content: {:string, u}, len: plen, ulen: pulen)
+          plen = Content.len(content)
+          pulen = Content.ulen(content)
+          part = itm(content: content, len: plen, ulen: pulen)
           ulen = if is_integer(itm(l, :ulen)) and is_integer(pulen), do: itm(l, :ulen) + pulen
-          merged = itm(l, len: len + plen, content: {:string, lu <> u}, ulen: ulen)
+          merged = itm(l, len: len + plen, content: Content.merge(lc, content), ulen: ulen)
           b = branch(s, bid)
           b = %{b | len: b.len + plen, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
 
@@ -591,7 +593,9 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  def extend_own_string(_s, _bid, _lid, _right, _u), do: nil
+  def extend_own(_s, _bid, _lid, _right, _content), do: nil
+
+  def extend_own_string(s, bid, lid, right, u), do: extend_own(s, bid, lid, right, {:string, u})
 
   defp parent_alive?(s, bid) do
     case branch(s, bid) do

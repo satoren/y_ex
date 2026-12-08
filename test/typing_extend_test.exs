@@ -115,4 +115,41 @@ defmodule Yex.Pure.TypingExtendTest do
       end
     end
   end
+
+  test "pushing to an array with and without the extend path gives the same store" do
+    alias Yex.Pure.Types
+    abid = {:root, "a"}
+
+    arr = fn extend ->
+      s = new_store(1, :bytes, extend)
+      {s, _} = Store.get_or_create_root(s, "a", :array)
+      s
+    end
+
+    for seed <- 1..30 do
+      :rand.seed(:exsss, {seed, 3, 4})
+
+      Enum.reduce(1..120, {arr.(true), arr.(false)}, fn step, {a, b} ->
+        len = Types.list_length(a, abid)
+        v = &Enum.map(&1, fn x -> {:any, Types.to_any!(x)} end)
+        at = :rand.uniform(len + 1) - 1
+
+        f =
+          case :rand.uniform(8) do
+            n when n <= 4 -> &Types.list_insert(&1, abid, len, v.([step]))
+            5 -> &Types.list_insert(&1, abid, len, v.([step, [step], %{"k" => step}]))
+            6 -> &Types.list_insert(&1, abid, at, v.([step]))
+            7 when len > 0 -> &Types.list_delete(&1, abid, min(at, len - 1), 1)
+            _ -> &Types.list_insert(&1, abid, len, v.([step, step + 1]))
+          end
+
+        {a, b} = {txn(a, f), txn(b, f)}
+        assert Types.list_values(a, nil, abid) == Types.list_values(b, nil, abid)
+        assert a.items == b.items, "seed #{seed} step #{step}"
+        assert a.sv == b.sv
+        assert a.branches[abid] == b.branches[abid]
+        {a, b}
+      end)
+    end
+  end
 end
