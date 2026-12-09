@@ -145,8 +145,9 @@ defmodule Yex.Pure.DocProc do
                 "Failed to acquire transaction: another transaction is in progress"
 
         true ->
-          {r, _} = fun.(s)
-          {r, s}
+          # a read changes nothing but may leave caches behind
+          {r, s2} = fun.(s)
+          {r, %{s | strs: s2.strs}}
       end
     end)
   end

@@ -1,5 +1,6 @@
 defmodule Yex.Pure.Txn do
   @moduledoc false
+  import Yex.Pure.Item
   alias Yex.Pure.{Store, Update, Events}
 
   def begin(%Store{} = s, origin, ref) do
@@ -76,33 +77,78 @@ defmodule Yex.Pure.Txn do
   def ds_to_public(ds),
     do: Map.new(ds, fn {c, r} -> {c, Enum.map(r, fn {k, l} -> {k, l} end)} end)
 
-  defp merge_all(s, t, ds, after_state) do
-    s =
-      Enum.reduce(ds, s, fn {client, ranges}, s ->
-        # ranges inside this transaction's new structs are covered by the pass below
-        before = Map.get(t.before_state, client, 0)
-        fresh? = Map.get(after_state, client, 0) != before
+  defp only_extended?(_s, _client, 0, _clock), do: false
 
-        Enum.reduce(ranges, s, fn
-          {k, _l}, s when fresh? and k > before ->
-            s
+  defp only_extended?(s, client, before, clock) do
+    case Store.find_start(s, {client, before - 1}) do
+      {_, k} = id -> k + itm(Store.item(s, id), :len) == clock
+      nil -> false
+    end
+  end
 
-          {k, l}, s ->
-            ids = Store.client_structs_between(s, client, k, k + l + 1)
+  # start ids of the structs covering [k, stop) when they tile it exactly, else nil
+  defp new_structs(_items, _client, k, stop, acc) when k >= stop, do: :lists.reverse(acc)
 
-            Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
-        end)
+  defp new_structs(items, client, k, stop, acc) do
+    id = {client, k}
+
+    case items do
+      %{^id => itm(len: len)} -> new_structs(items, client, k + len, stop, [id | acc])
+      _ -> nil
+    end
+  end
+
+  defp merge_from(s, client, before) do
+    ids = Store.client_structs_from(s, client, max(before - 1, 0))
+    Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
+  end
+
+  defp merge_deleted(s, t, ds, after_state) do
+    Enum.reduce(ds, s, fn {client, ranges}, s ->
+      # ranges inside this transaction's new structs are covered by the pass below
+      before = Map.get(t.before_state, client, 0)
+      fresh? = Map.get(after_state, client, 0) != before
+
+      Enum.reduce(ranges, s, fn
+        {k, _l}, s when fresh? and k > before ->
+          s
+
+        {k, l}, s ->
+          ids = Store.client_structs_between(s, client, k, k + l + 1)
+          Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
       end)
+    end)
+  end
+
+  defp merge_all(s, t, ds, after_state) do
+    s = if ds == %{}, do: s, else: merge_deleted(s, t, ds, after_state)
 
     s =
       Enum.reduce(after_state, s, fn {client, clock}, s ->
         before = Map.get(t.before_state, client, 0)
 
-        if before != clock do
-          ids = Store.client_structs_from(s, client, max(before - 1, 0))
-          Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
-        else
+        if before == clock do
           s
+        else
+          # only the new structs can merge: the one before them keeps its chances
+          # (its right neighbour by clock is unchanged). They usually start at
+          # `before` back to back.
+          case new_structs(s.items, client, before, clock, []) do
+            nil when ds == %{} ->
+              if only_extended?(s, client, before, clock) do
+                # typing extended one struct in place (Store.extend_own): nothing new
+                # to merge, and that struct's own merge chances did not change
+                s
+              else
+                merge_from(s, client, before)
+              end
+
+            nil ->
+              merge_from(s, client, before)
+
+            ids ->
+              Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
+          end
         end
       end)
 
@@ -114,7 +160,7 @@ defmodule Yex.Pure.Txn do
         start ->
           it = Store.item(s, start)
           {_, sk} = start
-          next = {c, sk + it.len}
+          next = {c, sk + itm(it, :len)}
           s = if Map.has_key?(s.items, next), do: Store.try_merge_left(s, next), else: s
 
           case Store.find_start(s, {c, k}) do

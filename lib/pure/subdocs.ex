@@ -9,6 +9,7 @@ defmodule Yex.Pure.Subdocs do
   # Rule against deadlocks: a document process may call its subdocuments, never its parent.
   # Ancestry is kept in a public ETS table (`Yex.Pure.EventBuffer` owns it).
 
+  import Yex.Pure.Item
   alias Yex.Pure.{DocProc, Store}
 
   @parents :yex_pure_doc_parents
@@ -301,7 +302,7 @@ defmodule Yex.Pure.Subdocs do
   # ------------------------------------------------------------------ output
 
   def out(s, doc, it) do
-    case subdocs(s)[it.id] do
+    case subdocs(s)[itm(it, :id)] do
       nil -> nil
       e -> wrapper(e, doc && doc.worker_pid)
     end
@@ -314,7 +315,7 @@ defmodule Yex.Pure.Subdocs do
     |> Enum.reject(fn {id, _} -> id in pending end)
     |> Enum.filter(fn {id, _} ->
       case Store.get_item(s, id) do
-        %{deleted: false} -> true
+        itm(deleted: false) -> true
         _ -> false
       end
     end)

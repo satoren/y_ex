@@ -2,7 +2,8 @@ defmodule Yex.Pure.Update do
   @moduledoc false
   # Yjs update format v1: decoding, encoding and integration.
   import Bitwise
-  alias Yex.Pure.{Lib0, Content, Store}
+  import Yex.Pure.Item
+  alias Yex.Pure.{ClockIndex, Lib0, Content, Native, Store}
 
   # ------------------------------------------------------------------ decoding
 
@@ -15,6 +16,15 @@ defmodule Yex.Pure.Update do
 
   @doc "Decodes an update into {structs_by_client, delete_set}. Throws on malformed input."
   def decode(bin) do
+    case Native.decode_v1(bin) do
+      {:ok, decoded} -> decoded
+      :fallback -> decode_elixir(bin)
+    end
+  end
+
+  @doc false
+  # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
+  def decode_elixir(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
 
     {clients, rest} =
@@ -140,6 +150,26 @@ defmodule Yex.Pure.Update do
   end
 
   def encode_ds(ds) do
+    case Native.encode_ds(ds, [], false) do
+      {:ok, bin} -> bin
+      :fallback -> encode_ds_elixir(ds)
+    end
+  end
+
+  @doc "Delete set bytes of the whole store (v1, or v2 with `v2: true`)."
+  def store_ds_bin(%Store{dsx: {ds, pend}} = s, v2 \\ false) do
+    case Native.encode_ds(ds, pend, v2) do
+      {:ok, bin} ->
+        bin
+
+      :fallback ->
+        ds = Store.ds_from_store(s)
+        if v2, do: Yex.Pure.UpdateV2.encode_ds(ds), else: IO.iodata_to_binary(encode_ds(ds))
+    end
+  end
+
+  @doc false
+  def encode_ds_elixir(ds) do
     entries =
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
@@ -161,23 +191,47 @@ defmodule Yex.Pure.Update do
 
   @doc "Encodes all structs newer than `remote_sv` plus the full delete set."
   def encode_state_as_update(%Store{} = s, remote_sv) do
-    ds = Store.ds_from_store(s)
-    IO.iodata_to_binary([encode_structs(s, remote_sv), encode_ds(ds)])
+    IO.iodata_to_binary([encode_structs(s, remote_sv), store_ds_bin(s)])
   end
 
   def encode_structs(s, remote_sv) do
-    # clients are compared by the state peers see (holes count as the end), as yrs does
-    clients =
-      s
-      |> Store.public_sv()
-      |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
-      |> Enum.sort_by(fn {c, _} -> -c end)
+    specs = client_specs(s, remote_sv)
 
+    case Native.encode_structs(s.items, s.index, specs) do
+      {:ok, bin} -> bin
+      :fallback -> encode_structs_elixir(s, specs)
+    end
+  end
+
+  @doc """
+  The clients to send to a peer at `remote_sv`, in output order:
+  `[{client, from_clock, start_of_the_struct_holding_it}]`.
+  """
+  def client_specs(s, remote_sv) do
+    # clients are compared by the state peers see (holes count as the end), as yrs does
+    s
+    |> Store.public_sv()
+    |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
+    |> Enum.sort_by(fn {c, _} -> -c end)
+    |> Enum.map(fn {c, _} ->
+      clock = max(Map.get(remote_sv, c, 0), first_clock(s, c))
+
+      lo =
+        case Store.find_start(s, {c, clock}) do
+          {_, k} -> k
+          nil -> clock
+        end
+
+      {c, clock, lo}
+    end)
+  end
+
+  @doc false
+  # The Elixir encoder for `encode_structs/2`: the reference for the NIF, and its fallback.
+  def encode_structs_elixir(s, specs) do
     [
-      Lib0.var_uint(length(clients)),
-      Enum.map(clients, fn {c, _} ->
-        clock = Map.get(remote_sv, c, 0)
-        clock = max(clock, first_clock(s, c))
+      Lib0.var_uint(length(specs)),
+      Enum.map(specs, fn {c, clock, _lo} ->
         entries = Store.client_entries_from(s, c, clock)
 
         [
@@ -205,23 +259,24 @@ defmodule Yex.Pure.Update do
   end
 
   @doc "Encodes one stored item with offset."
-  def write_item(_s, %{content: {:gc}, len: len}, offset),
+  def write_item(_s, itm(content: {:gc}, len: len), offset),
     do: [<<0>>, Lib0.var_uint(len - offset)]
 
   def write_item(s, it, offset) do
-    {c, k} = it.id
-    origin = if offset > 0, do: {c, k + offset - 1}, else: it.origin
-    content = if offset > 0, do: elem(split_content(it, offset), 1), else: it.content
-    len = it.len - offset
+    {c, k} = itm(it, :id)
+    origin = if offset > 0, do: {c, k + offset - 1}, else: itm(it, :origin)
+    content = if offset > 0, do: elem(split_content(it, offset), 1), else: itm(it, :content)
+    len = itm(it, :len) - offset
 
     info =
       (Content.ref(content) &&& 0x1F) ||| if(origin, do: 0x80, else: 0) |||
-        if(it.right_origin, do: 0x40, else: 0) ||| if(it.parent_sub, do: 0x20, else: 0)
+        if(itm(it, :right_origin), do: 0x40, else: 0) |||
+        if(itm(it, :parent_sub), do: 0x20, else: 0)
 
     parent_info =
-      if origin == nil and it.right_origin == nil do
+      if origin == nil and itm(it, :right_origin) == nil do
         p =
-          case it.parent do
+          case itm(it, :parent) do
             {:root, name} ->
               [Lib0.var_uint(1), Lib0.var_string(name)]
 
@@ -236,7 +291,7 @@ defmodule Yex.Pure.Update do
               [Lib0.var_uint(1), Lib0.var_string("")]
           end
 
-        [p, if(it.parent_sub, do: Lib0.var_string(it.parent_sub), else: [])]
+        [p, if(itm(it, :parent_sub), do: Lib0.var_string(itm(it, :parent_sub)), else: [])]
       else
         []
       end
@@ -246,7 +301,7 @@ defmodule Yex.Pure.Update do
     [
       <<info>>,
       if(origin, do: write_id(origin), else: []),
-      if(it.right_origin, do: write_id(it.right_origin), else: []),
+      if(itm(it, :right_origin), do: write_id(itm(it, :right_origin)), else: []),
       parent_info,
       case content do
         {:deleted} -> Lib0.var_uint(len)
@@ -255,8 +310,8 @@ defmodule Yex.Pure.Update do
     ]
   end
 
-  defp split_content(%{content: {:deleted}} = _it, _offset), do: {{:deleted}, {:deleted}}
-  defp split_content(it, offset), do: Content.split(it.content, offset)
+  defp split_content(itm(content: {:deleted}), _offset), do: {{:deleted}, {:deleted}}
+  defp split_content(it, offset), do: Content.split(itm(it, :content), offset)
 
   def write_id({c, k}), do: [Lib0.var_uint(c), Lib0.var_uint(k)]
 
@@ -336,6 +391,75 @@ defmodule Yex.Pure.Update do
   end
 
   # ------------------------------------------------------------------ applying
+
+  @doc """
+  Applies update `bin` (v1, or v2 with `version` :v2) to a store with no structs and no open transaction in one
+  native pass: the same store as `Txn.begin |> apply |> Txn.commit` would give, when
+  nothing in that commit is observable (no subscriptions, undo managers or sub
+  documents). Returns `{:ok, store}` or `:fallback`.
+  """
+  def load_into_empty(%Store{} = s, bin, version \\ :v1) do
+    if loadable?(s) do
+      roots = for {{:root, name}, b} <- s.branches, do: {name, b.kind, b.tag}
+      load = if version == :v2, do: &Native.load_v2/4, else: &Native.load_v1/4
+
+      case with_heap_for(bin, version, fn ->
+             load.(bin, roots, s.offset_kind == :utf16, s.skip_gc)
+           end) do
+        {:ok, {items, index, sv, branches, dsx}} ->
+          index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
+
+          {:ok,
+           %{
+             s
+             | items: items,
+               index: index,
+               sv: sv,
+               branches: branches,
+               dsx: {dsx, []},
+               marks: %{},
+               strs: %{}
+           }}
+
+        :fallback ->
+          :fallback
+      end
+    else
+      :fallback
+    end
+  end
+
+  # The loaded store is one big term (about 3 words per v1 byte, 6 per v2 byte).
+  # Growing the heap to fit it ahead saves the series of collections that would
+  # otherwise copy it again and again as the heap grows step by step.
+  @max_heap_hint 32_000_000
+  defp with_heap_for(bin, version, fun) do
+    est = min(byte_size(bin) * if(version == :v2, do: 8, else: 4), @max_heap_hint)
+    old = Process.flag(:min_heap_size, est)
+
+    # a small process collects cheaply: this only sets up the big heap (a process
+    # already that big has the room)
+    case Process.info(self(), :total_heap_size) do
+      {:total_heap_size, h} when h < est -> :erlang.garbage_collect()
+      _ -> :ok
+    end
+
+    try do
+      fun.()
+    after
+      Process.flag(:min_heap_size, old)
+    end
+  end
+
+  defp loadable?(s) do
+    s.txn == nil and s.items == %{} and s.pending == nil and s.pending_ds == nil and
+      s.skips == %{} and s.subs == %{} and not is_map_key(s.extra, :undo) and
+      s.dsx == {%{}, []} and
+      Enum.all?(s.branches, fn
+        {{:root, _}, %{start: nil, map: m, len: 0, ilen: 0, item: nil}} -> m == %{}
+        _ -> false
+      end)
+  end
 
   @doc """
   Integrates decoded structs and a delete set into the state (which must have an open
@@ -479,7 +603,7 @@ defmodule Yex.Pure.Update do
 
   defp integrate_struct(s, %{kind: :gc, id: {c, k}, len: len}, offset) do
     it = Store.new_item({c, k + offset}, nil, nil, nil, nil, nil, nil, {:gc}, len - offset)
-    Store.add_struct(s, %{it | deleted: true})
+    Store.add_struct(s, itm(it, deleted: true))
   end
 
   defp integrate_struct(s, st, offset) do
@@ -505,8 +629,8 @@ defmodule Yex.Pure.Update do
 
         st.parent == nil ->
           cond do
-            left_it != nil -> {s, left_it.parent, left_it.parent_sub}
-            right_it != nil -> {s, right_it.parent, right_it.parent_sub}
+            left_it != nil -> {s, itm(left_it, :parent), itm(left_it, :parent_sub)}
+            right_it != nil -> {s, itm(right_it, :parent), itm(right_it, :parent_sub)}
             true -> {s, nil, nil}
           end
 
@@ -514,7 +638,7 @@ defmodule Yex.Pure.Update do
           {:id, pid} = st.parent
 
           case Store.get_item(s, pid) do
-            %{content: {:type, _, _}, id: start} ->
+            itm(content: {:type, _, _}, id: start) ->
               if Map.has_key?(s.branches, {:item, start}),
                 do: {s, {:item, start}, st.parent_sub},
                 else: {s, nil, nil}
@@ -543,22 +667,28 @@ defmodule Yex.Pure.Update do
         st.len
       )
 
-    it = %{it | right_origin: right}
+    it = itm(it, right_origin: right)
     {s, _} = Store.integrate(s, it, offset)
     s
   end
 
-  defp gc_item?(%{content: {:gc}}), do: true
+  defp gc_item?(itm(content: {:gc})), do: true
   defp gc_item?(_), do: false
 
   @doc "Applies a delete set. Returns {s, unapplied_ds}."
   def apply_ds(s, ds) do
     # Updates carry the sender's whole delete set; skip what is already deleted here.
+    # (Folding the pending deletions now keeps the work for the next reader too.)
     known = Store.ds_from_store(s)
+    s = %{s | dsx: {known, []}}
 
     Enum.reduce(ds, {s, %{}}, fn {client, ranges}, {s, un} ->
       state = Store.get_state(s, client)
-      ranges = subtract_ranges(Store.merge_ranges(ranges), Map.get(known, client, []))
+      mine = Map.get(known, client, [])
+
+      # the common case in sync: the sender knows exactly our deletions
+      ranges =
+        if ranges == mine, do: [], else: subtract_ranges(Store.merge_ranges(ranges), mine)
 
       # deletions inside holes wait until the holes are filled
       holes = Map.get(s.skips, client, [])
@@ -578,9 +708,9 @@ defmodule Yex.Pure.Update do
 
           s =
             Store.iterate_range(s, client, clock, min(end_clock, state) - clock, fn s, it ->
-              if it.deleted or it.content == {:gc} or it.parent == nil,
+              if itm(it, :deleted) or itm(it, :content) == {:gc} or itm(it, :parent) == nil,
                 do: s,
-                else: Store.delete(s, it.id)
+                else: Store.delete(s, itm(it, :id))
             end)
 
           {s, un}

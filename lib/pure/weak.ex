@@ -9,6 +9,7 @@ defmodule Yex.Pure.Weak do
   # splits yrs makes when materializing a quote. Those only matter for weak
   # link events and for GC of quoted items; reads here slice by clock instead.
 
+  import Yex.Pure.Item
   alias Yex.Pure.{Lib0, Sticky, Store, Types, Content}
 
   import Bitwise
@@ -156,7 +157,7 @@ defmodule Yex.Pure.Weak do
     |> units(source(s, bid))
     |> Enum.flat_map(fn
       {it, from, n} ->
-        case it.content do
+        case itm(it, :content) do
           {:string, u} -> [Content.slice16(u, from, n)]
           _ -> []
         end
@@ -171,7 +172,7 @@ defmodule Yex.Pure.Weak do
     |> units(source(s, bid))
     |> Enum.flat_map(fn {it, from, n} ->
       if Store.countable?(it) do
-        case it.content do
+        case itm(it, :content) do
           {:type, _, _} -> [Types.out_value(s, doc, it)]
           {:doc, _, _} -> [Types.out_value(s, doc, it)]
           c -> c |> Content.values() |> Enum.slice(from, n) |> Enum.map(&Types.out_any/1)
@@ -189,8 +190,8 @@ defmodule Yex.Pure.Weak do
     with {:relative, id} <- scope,
          it when it != nil <- start_item(s, id, assoc),
          last = last_right(s, it),
-         false <- last.deleted do
-      case last.content do
+         false <- itm(last, :deleted) do
+      case itm(last, :content) do
         {:type, _, _} -> Types.out_value(s, doc, last)
         {:doc, _, _} -> Types.out_value(s, doc, last)
         c -> c |> Content.values() |> List.last() |> Types.out_any()
@@ -201,7 +202,7 @@ defmodule Yex.Pure.Weak do
   end
 
   defp last_right(s, it) do
-    case it.right do
+    case itm(it, :right) do
       nil -> it
       r -> last_right(s, Store.item(s, r))
     end
@@ -215,7 +216,7 @@ defmodule Yex.Pure.Weak do
 
       it ->
         if assoc == :after and Store.last_id(it) == id do
-          it.right && Store.item(s, it.right)
+          itm(it, :right) && Store.item(s, itm(it, :right))
         else
           it
         end
@@ -251,11 +252,11 @@ defmodule Yex.Pure.Weak do
   defp first_of(_s, _), do: nil
 
   defp walk(s, it, start_id, start_assoc, stop, acc) do
-    {c, k} = it.id
+    {c, k} = itm(it, :id)
 
     from =
       case start_id do
-        {^c, sk} when sk >= k and sk < k + it.len ->
+        {^c, sk} when sk >= k and sk < k + itm(it, :len) ->
           sk - k + if(start_assoc == :after, do: 1, else: 0)
 
         _ ->
@@ -264,19 +265,19 @@ defmodule Yex.Pure.Weak do
 
     {to, done} =
       case stop do
-        {{^c, ek}, assoc} when ek >= k and ek < k + it.len ->
+        {{^c, ek}, assoc} when ek >= k and ek < k + itm(it, :len) ->
           {if(assoc == :after, do: ek - k + 1, else: ek - k), true}
 
         _ ->
-          {it.len, false}
+          {itm(it, :len), false}
       end
 
-    acc = if to > from and not it.deleted, do: [{it, from, to - from} | acc], else: acc
+    acc = if to > from and not itm(it, :deleted), do: [{it, from, to - from} | acc], else: acc
 
     cond do
       done -> Enum.reverse(acc)
-      it.right == nil -> Enum.reverse(acc)
-      true -> walk(s, Store.item(s, it.right), start_id, start_assoc, stop, acc)
+      itm(it, :right) == nil -> Enum.reverse(acc)
+      true -> walk(s, Store.item(s, itm(it, :right)), start_id, start_assoc, stop, acc)
     end
   end
 end

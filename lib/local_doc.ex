@@ -94,7 +94,14 @@ defmodule Yex.LocalDoc do
   end
 
   @spec apply_update(t(), binary()) :: {:ok, t()} | {:error, term()}
-  def apply_update(%__MODULE__{} = doc, update) do
+  def apply_update(%__MODULE__{store: s} = doc, update) do
+    case Update.load_into_empty(s, update) do
+      {:ok, s} -> {:ok, %__MODULE__{store: s}}
+      :fallback -> apply_update_slow(doc, update)
+    end
+  end
+
+  defp apply_update_slow(doc, update) do
     decoding(fn ->
       {structs, ds, _rest} = Yex.Pure.Weak.check_update!(Update.decode(update))
 

@@ -7,7 +7,8 @@ defmodule Yex.Pure.UpdateV2 do
   # does the opposite. Everything else (integration, merging, diffing) runs on v1.
 
   import Bitwise
-  alias Yex.Pure.{Lib0, Content, Update, Store}
+  import Yex.Pure.Item
+  alias Yex.Pure.{Lib0, Content, Native, Update, Store}
 
   # ================================================================== lib0 signed varint
 
@@ -156,10 +157,19 @@ defmodule Yex.Pure.UpdateV2 do
 
   @doc "Encodes the structs newer than `remote_sv` plus the delete set, straight from the store."
   def encode_state_as_update(%Store{} = s, remote_sv) do
-    clients =
-      for {c, k} <- Store.public_sv(s), Update.newer?(remote_sv, c, k), into: %{} do
-        clock = max(Map.get(remote_sv, c, 0), Store.first_clock(s, c) || 0)
+    specs = Update.client_specs(s, remote_sv)
 
+    case Native.encode_store_v2(s.items, s.index, specs, Update.store_ds_bin(s, true)) do
+      {:ok, bin} -> bin
+      :fallback -> encode_state_as_update_elixir(s, specs, Store.ds_from_store(s))
+    end
+  end
+
+  @doc false
+  # The Elixir encoder: the reference for the NIF, and its fallback.
+  def encode_state_as_update_elixir(s, specs, ds) do
+    clients =
+      for {c, clock, _lo} <- specs, into: %{} do
         structs =
           s
           |> Store.client_entries_from(c, clock)
@@ -172,32 +182,31 @@ defmodule Yex.Pure.UpdateV2 do
         {c, structs}
       end
 
-    encode_decoded(clients, Store.ds_from_store(s), true)
+    encode_decoded_elixir(clients, ds, true)
   end
 
-  # store items carry the fields write_struct reads, so they are written as they are
-  defp stored(%{content: {:gc}, id: id, len: len}), do: %{kind: :gc, id: id, len: len}
-  defp stored(it), do: it
+  defp stored(itm(content: {:gc}, id: id, len: len)), do: %{kind: :gc, id: id, len: len}
+  defp stored(it), do: item_struct(it, 0)
 
-  defp item_struct(%{content: {:gc}, id: {c, k}, len: len}, off),
+  defp item_struct(itm(content: {:gc}, id: {c, k}, len: len), off),
     do: %{kind: :gc, id: {c, k + off}, len: len - off}
 
   defp item_struct(it, 0) do
     %{
       kind: :item,
-      id: it.id,
-      len: it.len,
-      origin: it.origin,
-      right_origin: it.right_origin,
-      parent: it.parent,
-      parent_sub: it.parent_sub,
-      content: it.content
+      id: itm(it, :id),
+      len: itm(it, :len),
+      origin: itm(it, :origin),
+      right_origin: itm(it, :right_origin),
+      parent: itm(it, :parent),
+      parent_sub: itm(it, :parent_sub),
+      content: itm(it, :content)
     }
   end
 
-  defp item_struct(%{id: {c, k}} = it, off) do
+  defp item_struct(itm(id: {c, k}) = it, off) do
     content =
-      case it.content do
+      case itm(it, :content) do
         {:deleted} -> {:deleted}
         other -> elem(Content.split(other, off), 1)
       end
@@ -205,13 +214,29 @@ defmodule Yex.Pure.UpdateV2 do
     %{
       item_struct(it, 0)
       | id: {c, k + off},
-        len: it.len - off,
+        len: itm(it, :len) - off,
         origin: {c, k + off - 1},
         content: content
     }
   end
 
   def encode_decoded(clients, ds, sorted \\ false) do
+    list =
+      clients
+      |> Enum.reject(fn {_, l} -> l == [] end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+      |> Enum.map(fn {c, structs} ->
+        {c, if(sorted, do: structs, else: Enum.sort_by(structs, fn %{id: {_, k}} -> k end))}
+      end)
+
+    case Native.encode_decoded_v2(list, encode_ds(ds)) do
+      {:ok, bin} -> bin
+      :fallback -> encode_decoded_elixir(list, ds, true)
+    end
+  end
+
+  @doc false
+  def encode_decoded_elixir(clients, ds, sorted \\ false) do
     clients =
       clients
       |> Enum.reject(fn {_, l} -> l == [] end)
@@ -292,6 +317,9 @@ defmodule Yex.Pure.UpdateV2 do
   defp write_content(e, {:any, l}, _),
     do: Enum.reduce(l, push(e, :len, length(l)), fn v, e -> rest(e, Lib0.any(v)) end)
 
+  defp write_content(e, {:any_chunks, _, _} = c, o),
+    do: write_content(e, {:any, Content.values(c)}, o)
+
   defp write_content(e, {:doc, guid, opts}, _), do: e |> push(:str, guid) |> rest(Lib0.any(opts))
   defp write_content(_e, {:move, _}, _), do: throw(:move_not_supported_in_v2)
 
@@ -333,7 +361,15 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   @doc "v2 delete set bytes"
-  def encode_ds(ds),
+  def encode_ds(ds) do
+    case Native.encode_ds(ds, [], true) do
+      {:ok, bin} -> bin
+      :fallback -> encode_ds_elixir(ds)
+    end
+  end
+
+  @doc false
+  def encode_ds_elixir(ds),
     do: new_enc() |> write_ds(ds) |> Map.fetch!(:rest) |> Enum.reverse() |> IO.iodata_to_binary()
 
   # ================================================================== column decoders
@@ -477,6 +513,15 @@ defmodule Yex.Pure.UpdateV2 do
 
   @doc "Decodes a v2 update into {structs_by_client, delete_set, rest}. Throws on bad input."
   def decode(bin) do
+    case Native.decode_v2(bin) do
+      {:ok, decoded} -> decoded
+      :fallback -> decode_elixir(bin)
+    end
+  end
+
+  @doc false
+  # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
+  def decode_elixir(bin) do
     d = new_dec(bin)
     {n, d} = rd_rest(d, &Lib0.read_var_uint/1)
 

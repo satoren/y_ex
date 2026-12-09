@@ -1,0 +1,458 @@
+defmodule Yex.Pure.NativeTest do
+  # The Rust NIFs (Yex.Pure.Native) must produce exactly what the Elixir code they
+  # replace produces. These compare both on documents covering every content kind.
+  use ExUnit.Case, async: true
+
+  alias Yex.{Doc, Text, Array, Map, XmlFragment, XmlElement, XmlText}
+  alias Yex.Pure.{DocProc, Native, Store, Update, UpdateV2}
+
+  @moduletag skip: not Native.enabled?()
+
+  defp store(%Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s, s} end)
+
+  defp elixir_encode(s, sv) do
+    clients =
+      s
+      |> Store.public_sv()
+      |> Enum.filter(fn {c, k} -> Update.newer?(sv, c, k) end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+
+    specs =
+      Enum.map(clients, fn {c, _} ->
+        clock = max(Elixir.Map.get(sv, c, 0), Store.first_clock(s, c) || 0)
+        lo = with {_, k} <- Store.find_start(s, {c, clock}), do: k, else: (_ -> clock)
+        {c, clock, lo}
+      end)
+
+    {specs, IO.iodata_to_binary(Update.encode_structs_elixir(s, specs))}
+  end
+
+  # Both encoders for the full state and for state vectors cutting into structs.
+  defp assert_same_encoding(doc) do
+    s = store(doc)
+
+    svs =
+      [%{}, s.sv] ++
+        for seed <- 1..5 do
+          :rand.seed(:exsss, {seed, 7, 11})
+          Elixir.Map.new(s.sv, fn {c, k} -> {c, :rand.uniform(k + 1) - 1} end)
+        end
+
+    for sv <- svs do
+      {specs, expected} = elixir_encode(s, sv)
+      assert {:ok, ^expected} = Native.encode_structs(s.items, s.index, specs)
+
+      ds = Store.ds_from_store(s)
+      expected_v2 = UpdateV2.encode_state_as_update_elixir(s, specs, ds)
+
+      assert {:ok, ^expected_v2} =
+               Native.encode_store_v2(s.items, s.index, specs, UpdateV2.encode_ds(ds))
+    end
+  end
+
+  defp assert_same_v2(v1_update) do
+    {clients, ds, _} = Update.decode_elixir(v1_update)
+
+    list =
+      clients
+      |> Enum.reject(fn {_, l} -> l == [] end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+      |> Enum.map(fn {c, l} -> {c, Enum.sort_by(l, fn %{id: {_, k}} -> k end)} end)
+
+    v2 = UpdateV2.encode_decoded_elixir(list, ds, true)
+    assert {:ok, ^v2} = Native.encode_decoded_v2(list, UpdateV2.encode_ds(ds))
+    assert {:ok, decoded} = Native.decode_v2(v2)
+    assert decoded == UpdateV2.decode_elixir(v2)
+  end
+
+  defp assert_same_decoding(update) do
+    assert {:ok, decoded} = Native.decode_v1(update)
+    assert decoded == Update.decode_elixir(update)
+  end
+
+  # Loading into an empty store natively must give the store the Elixir path builds.
+  defp assert_same_load(update, opts \\ []) do
+    empty =
+      struct(Store,
+        client_id: 99,
+        offset_kind: Keyword.get(opts, :offset_kind, :bytes),
+        skip_gc: Keyword.get(opts, :skip_gc, false)
+      )
+
+    {structs, ds, _} =
+      if opts[:v2], do: UpdateV2.decode_elixir(update), else: Update.decode_elixir(update)
+
+    expected =
+      empty
+      |> Yex.Pure.Txn.begin(nil, make_ref())
+      |> then(&%{&1 | txn: %{&1.txn | local: false}})
+      |> Update.apply(structs, ds)
+      |> Yex.Pure.Txn.commit()
+
+    assert {:ok, got} = Update.load_into_empty(empty, update, if(opts[:v2], do: :v2, else: :v1))
+    assert got.items == expected.items
+    assert got.sv == expected.sv
+    assert got.branches == expected.branches
+    assert Store.ds_from_store(got) == Store.ds_from_store(expected)
+    assert expected.pending == nil and expected.pending_ds == nil
+
+    idx = fn s ->
+      Elixir.Map.new(s.index, fn {c, i} -> {c, Yex.Pure.ClockIndex.to_list(i)} end)
+    end
+
+    assert idx.(got) == idx.(expected)
+  end
+
+  defp check(doc, load \\ true) do
+    {:ok, update} = Yex.encode_state_as_update(doc)
+
+    if load do
+      assert_same_load(update)
+      assert_same_load(update, offset_kind: :utf16)
+      assert_same_load(update, skip_gc: true)
+      assert_same_load(elem(Yex.encode_state_as_update_v2(doc), 1), v2: true)
+    end
+
+    assert_same_decoding(update)
+    assert_same_v2(update)
+    assert_same_encoding(doc)
+
+    st = store(doc)
+    ds = Yex.Pure.Store.ds_from_store(st)
+    assert Update.store_ds_bin(st) == IO.iodata_to_binary(Update.encode_ds_elixir(ds))
+    assert Update.store_ds_bin(st, true) == Yex.Pure.UpdateV2.encode_ds_elixir(ds)
+    # with deletions not yet folded into the delete set
+    pend = %{st | dsx: {%{}, for({c, r} <- ds, {k, l} <- r, do: {c, k, l})}}
+    assert Update.store_ds_bin(pend) == IO.iodata_to_binary(Update.encode_ds_elixir(ds))
+
+    assert IO.iodata_to_binary(Update.encode_ds(ds)) ==
+             IO.iodata_to_binary(Update.encode_ds_elixir(ds))
+
+    assert Yex.Pure.UpdateV2.encode_ds(ds) == Yex.Pure.UpdateV2.encode_ds_elixir(ds)
+
+    # diffs against a partial state vector decode the same too (split structs)
+    s = store(doc)
+
+    for {c, k} <- s.sv, k > 1 do
+      sv = Update.encode_sv(%{c => div(k, 2)})
+      {:ok, diff} = Yex.encode_state_as_update(doc, sv)
+      assert_same_decoding(diff)
+      assert_same_v2(diff)
+    end
+  end
+
+  test "text with multi byte and astral characters, deletes and formats" do
+    doc = Doc.new()
+    t = Doc.get_text(doc, "t")
+    Text.insert(t, 0, "héllo 😀 wörld 日本語 🎉🎉 end")
+    Text.delete(t, 3, 4)
+    Text.insert(t, 2, "ab😀c")
+    Text.format(t, 1, 5, %{"bold" => true, "color" => "#ff0000", "n" => 3, "m" => nil})
+    Text.format(t, 4, 2, %{"nested" => %{"a" => [1, "x", false], "b" => "q\"\\/\n\t\u0001"}})
+    Text.insert_embed(t, 3, %{"image" => "a.png", "size" => [1, 2]})
+
+    other = Doc.new()
+    ot = Doc.get_text(other, "t")
+    Text.insert(ot, 0, "concurrent 🎉")
+    {:ok, u} = Yex.encode_state_as_update(other)
+    :ok = Yex.apply_update(doc, u)
+    Text.insert(t, 5, "after merge")
+    Text.delete(t, 0, 2)
+    check(doc)
+  end
+
+  test "arrays grown by pushes (chunked value lists) encode like a single insert" do
+    doc = Doc.new()
+    a = Doc.get_array(doc, "a")
+    for i <- 1..600, do: Array.push(a, i)
+
+    s = store(doc)
+    assert [{:any_chunks, _, 600}] = for({_, it} <- s.items, do: elem(it, 9))
+    assert_same_encoding(doc)
+
+    flat = Doc.new()
+    Array.insert_list(Doc.get_array(flat, "a"), 0, Enum.to_list(1..600))
+    {:ok, flat_u} = Yex.encode_state_as_update(flat)
+    {:ok, u} = Yex.encode_state_as_update(doc)
+    # same struct layout as one insert (only the client id differs)
+    assert byte_size(u) == byte_size(flat_u)
+
+    # splitting a chunked list (insert and delete in the middle)
+    Array.insert(a, 300, "x")
+    Array.delete_range(a, 10, 5)
+    assert_same_encoding(doc)
+
+    copy = Doc.new()
+    {:ok, u} = Yex.encode_state_as_update(doc)
+    :ok = Yex.apply_update(copy, u)
+    assert Array.to_list(Doc.get_array(copy, "a")) == Array.to_list(a)
+    assert length(Array.to_list(a)) == 596
+  end
+
+  test "text_string reads the live strings in list order" do
+    s = Yex.LocalDoc.new().store
+    {s, bid} = Store.get_or_create_root(s, "t", :text)
+    txn = fn s, f -> s |> Yex.Pure.Txn.begin(nil, make_ref()) |> f.() |> Yex.Pure.Txn.commit() end
+    s = txn.(s, &Yex.Pure.Text.insert(&1, bid, 0, "héllo 😀 world"))
+    s = txn.(s, &Yex.Pure.Text.insert(&1, bid, 3, "XY"))
+    s = txn.(s, &Yex.Pure.Text.delete(&1, bid, 1, 2))
+    s = txn.(s, &Yex.Pure.Text.format(&1, bid, 0, 4, %{"b" => true}))
+
+    walk = fn walk, id, acc ->
+      case id && Store.item(s, id) do
+        nil -> acc
+        {:item, _, _, _, r, _, _, _, _, {:string, u}, _, false, _, _} -> walk.(walk, r, acc <> u)
+        it -> walk.(walk, elem(it, 4), acc)
+      end
+    end
+
+    expected = walk.(walk, Store.branch(s, bid).start, "")
+    assert {:ok, ^expected} = Native.text_string(s.items, Store.branch(s, bid).start)
+    assert Yex.Pure.Text.to_string(s, bid) == Yex.Pure.Content.to_utf8(expected)
+  end
+
+  test "array and map values of every lib0 type" do
+    doc = Doc.new()
+    a = Doc.get_array(doc, "a")
+
+    values = [
+      1,
+      -1,
+      0,
+      2_147_483_647,
+      -2_147_483_647,
+      2_147_483_648,
+      -9_007_199_254_740_991,
+      9_007_199_254_740_993,
+      1.5,
+      -0.1,
+      1.0e300,
+      0.0,
+      "str",
+      "",
+      "😀",
+      true,
+      false,
+      nil,
+      [1, [2, ["deep", %{"k" => 1}]]],
+      %{"a" => 1, "b" => %{"c" => [true]}, "" => "empty key"},
+      Yex.Buffer.from(<<0, 1, 255>>)
+    ]
+
+    Array.insert_list(a, 0, values)
+    Array.delete(a, 2)
+    Array.insert_list(a, 3, Enum.to_list(1..50))
+    Array.delete_range(a, 10, 5)
+
+    m = Doc.get_map(doc, "m")
+    for {v, i} <- Enum.with_index(values), do: Map.set(m, "k#{i}", v)
+    Map.set(m, "k0", "overwritten")
+    Map.delete(m, "k1")
+    check(doc)
+  end
+
+  test "maps past 32 keys are left to the Elixir encoder" do
+    doc = Doc.new()
+    m = Doc.get_map(doc, "m")
+    Map.set(m, "big", Enum.into(1..40, %{}, &{"key#{&1}", &1}))
+    s = store(doc)
+    {specs, expected} = elixir_encode(s, %{})
+    assert Native.encode_structs(s.items, s.index, specs) == :fallback
+    ds_bin = UpdateV2.encode_ds(Store.ds_from_store(s))
+    assert Native.encode_store_v2(s.items, s.index, specs, ds_bin) == :fallback
+    assert IO.iodata_to_binary(Update.encode_structs(s, %{})) == expected
+    {:ok, update} = Yex.encode_state_as_update(doc)
+    assert_same_decoding(update)
+  end
+
+  test "nested shared types and xml" do
+    doc = Doc.new()
+    a = Doc.get_array(doc, "a")
+    Array.push(a, Yex.MapPrelim.from(%{"x" => Yex.TextPrelim.from("inner 😀")}))
+    Array.push(a, Yex.ArrayPrelim.from([1, 2, 3]))
+
+    f = Doc.get_xml_fragment(doc, "x")
+    XmlFragment.push(f, Yex.XmlTextPrelim.from("hello"))
+    XmlFragment.push(f, Yex.XmlElementPrelim.empty("div"))
+    {:ok, el} = XmlFragment.fetch(f, 1)
+    XmlElement.insert_attribute(el, "class", "c1")
+    XmlElement.push(el, Yex.XmlTextPrelim.from("inside"))
+    {:ok, xt} = XmlFragment.fetch(f, 0)
+    XmlText.format(xt, 0, 3, %{"b" => true})
+    XmlFragment.delete(f, 0, 1)
+    check(doc)
+  end
+
+  test "deleted nested types, overwritten map keys and split deletions load the same" do
+    doc = Doc.new()
+    m = Doc.get_map(doc, "m")
+    Map.set(m, "t", Yex.TextPrelim.from("nested text 😀"))
+    Map.set(m, "a", Yex.ArrayPrelim.from([1, Yex.MapPrelim.from(%{"x" => "y"})]))
+    Map.set(m, "k", 1)
+    Map.set(m, "k", 2)
+    Map.set(m, "k", "three")
+    Map.delete(m, "t")
+    t = Doc.get_text(doc, "text")
+    Text.insert(t, 0, "abcdefghij")
+    Text.delete(t, 2, 3)
+    Text.insert(t, 4, "XY")
+    Text.delete(t, 0, 1)
+    a = Doc.get_array(doc, "arr")
+    Array.insert_list(a, 0, Enum.to_list(1..20))
+    Array.delete_range(a, 3, 10)
+    check(doc)
+
+    # remote deletions arrive in the update's delete set, splitting structs
+    other = Doc.new()
+    :ok = Yex.apply_update(other, Yex.encode_state_as_update!(doc))
+    Text.delete(Doc.get_text(other, "text"), 1, 2)
+    Map.delete(Doc.get_map(other, "m"), "a")
+    check(other)
+  end
+
+  test "sub documents" do
+    doc = Doc.new()
+    m = Doc.get_map(doc, "m")
+    Map.set(m, "sub", Yex.Doc.new())
+    # sub documents are integrated by the Elixir code
+    assert Update.load_into_empty(%Store{}, Yex.encode_state_as_update!(doc)) == :fallback
+    check(doc, false)
+  end
+
+  test "random edits by several clients" do
+    docs =
+      for i <- 1..3, do: Doc.with_options(%Yex.Doc.Options{client_id: i, offset_kind: :utf16})
+
+    :rand.seed(:exsss, {3, 2, 1})
+    chars = ["a", "é", "日", "😀", "xyz"]
+
+    for round <- 1..30 do
+      for d <- docs do
+        t = Doc.get_text(d, "t")
+        len = Text.length(t)
+
+        if len > 4 and :rand.uniform() < 0.3,
+          do: Text.delete(t, :rand.uniform(len - 2), 2),
+          else: Text.insert(t, :rand.uniform(len + 1) - 1, Enum.random(chars))
+      end
+
+      if rem(round, 5) == 0 do
+        for d1 <- docs, d2 <- docs, d1 != d2 do
+          {:ok, sv} = Yex.encode_state_vector(d2)
+          {:ok, u} = Yex.encode_state_as_update(d1, sv)
+          :ok = Yex.apply_update(d2, u)
+        end
+      end
+    end
+
+    Enum.each(docs, &check/1)
+  end
+
+  test "loading concurrent edits of text, arrays and maps (fuzz)" do
+    for seed <- 1..25 do
+      :rand.seed(:exsss, {seed, 5, 9})
+
+      docs =
+        for i <- 1..3,
+            do: Doc.with_options(%Yex.Doc.Options{client_id: i * 7, offset_kind: :utf16})
+
+      for round <- 1..40 do
+        for d <- docs do
+          t = Doc.get_text(d, "t")
+          a = Doc.get_array(d, "a")
+          m = Doc.get_map(d, "m")
+          tl = Text.length(t)
+          al = Array.length(a)
+
+          case :rand.uniform(7) do
+            1 when tl > 3 -> Text.delete(t, :rand.uniform(tl - 1) - 1, 2)
+            2 when al > 2 -> Array.delete(a, :rand.uniform(al) - 1)
+            3 -> Map.set(m, "k#{:rand.uniform(4)}", :rand.uniform(100))
+            4 -> Map.delete(m, "k#{:rand.uniform(4)}")
+            5 -> Array.insert(a, :rand.uniform(al + 1) - 1, Enum.random(["x", 1, nil, [1]]))
+            _ -> Text.insert(t, :rand.uniform(tl + 1) - 1, Enum.random(["ab", "é", "😀", "z"]))
+          end
+        end
+
+        if rem(round, :rand.uniform(6)) == 0 do
+          for d1 <- docs, d2 <- docs, d1 != d2 do
+            {:ok, sv} = Yex.encode_state_vector(d2)
+            :ok = Yex.apply_update(d2, Yex.encode_state_as_update!(d1, sv))
+          end
+        end
+      end
+
+      for d <- docs do
+        update = Yex.encode_state_as_update!(d)
+        assert_same_load(update)
+        assert_same_load(update, offset_kind: :utf16)
+        assert_same_load(elem(Yex.encode_state_as_update_v2(d), 1), v2: true)
+      end
+    end
+  end
+
+  test "a Yjs document from the test data" do
+    update = File.read!(Path.expand("test_data/blocknote_data.bin", __DIR__))
+    assert_same_load(update)
+    assert_same_decoding(update)
+    assert_same_v2(update)
+    doc = Doc.new()
+    :ok = Yex.apply_update(doc, update)
+    assert_same_encoding(doc)
+  end
+
+  test "updates the NIF leaves to Elixir fall back" do
+    # malformed: truncated, trailing garbage in a var int
+    assert Native.decode_v1(<<1, 1>>) == :fallback
+    assert Native.decode_v1(<<>>) == :fallback
+
+    assert Native.decode_v1(<<255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255>>) ==
+             :fallback
+
+    # invalid UTF-8 in a string content is repaired by the Elixir decoder
+    bad = <<1, 1, 1, 0, 4, 1, 1, ?t, 2, 0xFF, 0xFE, 0>>
+    assert Native.decode_v1(bad) == :fallback
+    assert {_, _, _} = Update.decode(bad)
+  end
+
+  test "delete sets encode like the Elixir encoders" do
+    for ds <- [
+          %{},
+          %{1 => []},
+          %{5 => [{3, 2}, {0, 1}, {1, 2}], 2 => [{10, 5}, {12, 1}], 9 => [{0, 1}, {2, 1}]}
+        ] do
+      assert IO.iodata_to_binary(Update.encode_ds(ds)) ==
+               IO.iodata_to_binary(Update.encode_ds_elixir(ds))
+
+      assert Yex.Pure.UpdateV2.encode_ds(ds) == Yex.Pure.UpdateV2.encode_ds_elixir(ds)
+    end
+  end
+
+  test "JSON content decodes like JSON.decode!/1" do
+    for json <- [
+          ~s({"a":1,"a":2}),
+          ~s([1e2, 1.5, -0, 0.1, 123456789012]),
+          ~s("\\ud83d\\ude00 \\u00e9 \\n"),
+          ~s( { "x" : [ true , false , null ] } ),
+          ~s("plain")
+        ] do
+      update = format_update(json)
+      assert_same_decoding(update)
+    end
+
+    for json <- [~s("\\ud800"), "1e400", "[1,]", "undefined", "12345678901234567890"] do
+      update = format_update(json)
+      assert Native.decode_v1(update) == :fallback
+      assert {_, _, _} = Update.decode(update)
+    end
+  end
+
+  # one ContentFormat item {"k" => json} in root text "t" of client 1
+  defp format_update(json) do
+    IO.iodata_to_binary([
+      <<1, 1, 1, 0, 6, 1, 1, ?t, 1, ?k>>,
+      Yex.Pure.Lib0.var_string(json),
+      <<0>>
+    ])
+  end
+end

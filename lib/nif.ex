@@ -5,6 +5,7 @@ defmodule Yex.Nif do
   # raise `Yex.Pure.NotImplementedError` (see the bottom of the module).
 
   alias Yex.Pure.{DocProc, Store, Types, Text, Update, Lib0}
+  import Yex.Pure.Item
 
   def dirty_cutoff(), do: 16_384
   def dirty_encode_items(), do: 16_384
@@ -42,7 +43,7 @@ defmodule Yex.Nif do
       {:item, id} ->
         case {Store.branch(s, bid), Store.get_item(s, id)} do
           {nil, _} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
-          {_, %{deleted: true}} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
+          {_, itm(deleted: true)} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
           {_, nil} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
           _ -> s
         end
@@ -324,7 +325,7 @@ defmodule Yex.Nif do
 
           case Subdocs.subdocs(ps)[id] do
             %{pid: ^pid} = e ->
-              deleted = match?(%{deleted: true}, Store.get_item(ps, id))
+              deleted = match?(itm(deleted: true), Store.get_item(ps, id))
               ps = Yex.Pure.Txn.begin(ps, nil, make_ref())
               ps = Subdocs.replace_destroyed(ps, id, e)
               t = ps.txn
@@ -423,7 +424,11 @@ defmodule Yex.Nif do
   end
 
   def text_to_delta(t, txn), do: tr(t, txn, fn s -> Text.to_delta(s, t.doc, bid(t)) end)
-  def text_to_string(t, txn), do: tr(t, txn, fn s -> Text.to_string(s, bid(t)) end)
+  # the computed string is kept in the document process (dropped on the next change)
+  def text_to_string(%{doc: doc} = t, txn) do
+    r(doc, txn, fn s -> Text.to_string_cached(ensure_alive(s, t), bid(t)) end)
+  end
+
   def text_length(t, txn), do: tr(t, txn, fn s -> Text.length(s, bid(t)) end)
 
   # ------------------------------------------------------------------ array
@@ -524,7 +529,7 @@ defmodule Yex.Nif do
       tw(m, txn, fn s ->
         s =
           Types.map_entries(s, bid(m))
-          |> Enum.reduce(s, fn {_k, it}, s -> Store.delete(s, it.id) end)
+          |> Enum.reduce(s, fn {_k, it}, s -> Store.delete(s, itm(it, :id)) end)
 
         {:ok, s}
       end)
@@ -573,7 +578,7 @@ defmodule Yex.Nif do
             true
 
           {:item, id} ->
-            Store.branch(s, bid) != nil and match?(%{deleted: false}, Store.get_item(s, id))
+            Store.branch(s, bid) != nil and match?(itm(deleted: false), Store.get_item(s, id))
         end
 
       {alive, s}
@@ -615,7 +620,7 @@ defmodule Yex.Nif do
 
           {%{item: iid} = b, _} ->
             cond do
-              iid != nil and Store.get_item(s, iid).deleted -> {:error, :deleted}
+              iid != nil and itm(Store.get_item(s, iid), :deleted) -> {:error, :deleted}
               b.kind in [:undefined, :xml_hook] -> {:error, :unsupported}
               true -> {:ok, Types.out_type(s, doc, bid)}
             end
@@ -658,7 +663,7 @@ defmodule Yex.Nif do
         idx = norm_index(Types.list_length(s, bid(x)), index)
 
         case Types.list_get(s, bid(x), idx) do
-          {%{content: {:type, _, _}} = it, off} -> {:ok, Types.out_value(s, x.doc, it, off)}
+          {itm(content: {:type, _, _}) = it, off} -> {:ok, Types.out_value(s, x.doc, it, off)}
           _ -> :error
         end
       end)
@@ -704,7 +709,7 @@ defmodule Yex.Nif do
                 rescue
                   _ -> nil
                 end) do
-          Xml.child_items(s, bid(x)) |> Enum.find_index(&(&1.id == nid))
+          Xml.child_items(s, bid(x)) |> Enum.find_index(&(itm(&1, :id) == nid))
         else
           _ -> nil
         end
@@ -718,8 +723,8 @@ defmodule Yex.Nif do
         matches =
           Xml.tree_walk(s, bid(x))
           |> Enum.filter(fn it ->
-            match?({:type, :xml_element, t} when is_binary(t), it.content) and
-              String.upcase(elem(it.content, 2)) == up
+            match?({:type, :xml_element, t} when is_binary(t), itm(it, :content)) and
+              String.upcase(elem(itm(it, :content), 2)) == up
           end)
 
         matches = if first_only, do: Enum.take(matches, 1), else: matches
@@ -1050,7 +1055,25 @@ defmodule Yex.Nif do
   def encode_diff_and_state_vector_v1_dirty(doc, txn, sv),
     do: encode_diff_and_state_vector_v1(doc, txn, sv, nil)
 
-  def apply_update_v1(doc, txn, update) do
+  def apply_update_v1(%Yex.Doc{reference: ref} = doc, nil, update) do
+    # Loading into an empty doc outside a transaction takes the native one-pass path.
+    loaded =
+      DocProc.raw(ref, fn s ->
+        case Update.load_into_empty(s, update) do
+          {:ok, s} -> {:ok, s}
+          :fallback -> {:fallback, s}
+        end
+      end)
+
+    case loaded do
+      :ok -> :ok
+      :fallback -> apply_update_v1_slow(doc, nil, update)
+    end
+  end
+
+  def apply_update_v1(doc, txn, update), do: apply_update_v1_slow(doc, txn, update)
+
+  defp apply_update_v1_slow(doc, txn, update) do
     case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(Update.decode(update))} end) do
       {:ok, {structs, ds, _rest}} ->
         w(doc, txn, fn s ->
@@ -1214,7 +1237,24 @@ defmodule Yex.Nif do
   def encode_state_as_update_v2_dirty(doc, txn, sv),
     do: encode_state_as_update_v2(doc, txn, sv, nil)
 
-  def apply_update_v2(doc, txn, update) do
+  def apply_update_v2(%Yex.Doc{reference: ref} = doc, nil, update) do
+    loaded =
+      DocProc.raw(ref, fn s ->
+        case Update.load_into_empty(s, update, :v2) do
+          {:ok, s} -> {:ok, s}
+          :fallback -> {:fallback, s}
+        end
+      end)
+
+    case loaded do
+      :ok -> :ok
+      :fallback -> apply_update_v2_slow(doc, nil, update)
+    end
+  end
+
+  def apply_update_v2(doc, txn, update), do: apply_update_v2_slow(doc, txn, update)
+
+  defp apply_update_v2_slow(doc, txn, update) do
     case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(UpdateV2.decode(update))} end) do
       {:ok, {structs, ds, _rest}} ->
         w(doc, txn, fn s ->

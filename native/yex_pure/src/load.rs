@@ -1,0 +1,1612 @@
+//! Loading an update v1 into an empty document in one pass.
+//!
+//! Mirrors, for a store with no items, `Txn.begin |> Update.apply |> Txn.commit` of the
+//! Elixir backend (integration with YATA conflict resolution, the update's delete set,
+//! gc and merging at commit), and returns the resulting store fields as the same Elixir
+//! terms. Anything outside the plain case falls back: missing dependencies (pending
+//! structs), holes, deletions past the known state, sub documents, weak links, move
+//! content and whatever the decoders already leave to Elixir.
+
+use crate::any;
+use crate::atoms;
+use crate::decode::wrap;
+use crate::encode::byte_at16;
+use crate::json;
+use crate::reader::{utf16_len, Reader};
+use crate::{Fallback, R};
+use rustler::types::binary::NewBinary;
+use rustler::types::tuple::make_tuple;
+use rustler::{Binary, Encoder, Env, Term};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
+
+/// Multiplicative hash for integer keys (client ids, indices).
+#[derive(Default)]
+struct IntHasher(u64);
+
+impl Hasher for IntHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<IntHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<IntHasher>>;
+
+type Id = (u64, u64);
+
+/// String bytes: a range of the update binary, or owned once split oddly or merged.
+#[derive(Clone)]
+enum S {
+    Src(usize, usize),
+    Own(Vec<u8>),
+}
+
+impl S {
+    fn get<'s>(&'s self, src: &'s [u8]) -> &'s [u8] {
+        match self {
+            S::Src(o, l) => &src[*o..*o + *l],
+            S::Own(v) => v,
+        }
+    }
+    fn blen(&self) -> usize {
+        match self {
+            S::Src(_, l) => *l,
+            S::Own(v) => v.len(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum C<'a> {
+    Gc,
+    Deleted,
+    Str(S),
+    List(bool, Vec<Term<'a>>), // (is_any, values)
+    Type(Term<'a>, Term<'a>),
+    Format(Term<'a>),
+    Other(Term<'a>),
+}
+
+impl<'a> C<'a> {
+    fn countable(&self) -> bool {
+        !matches!(self, C::Gc | C::Deleted | C::Format(_))
+    }
+    fn ulen(&self) -> Option<u64> {
+        match self {
+            C::Str(s) => Some(s.blen() as u64),
+            _ => None,
+        }
+    }
+    fn split(&self, off: u64, src: &[u8]) -> R<(C<'a>, C<'a>)> {
+        Ok(match self {
+            C::Str(st) => {
+                let s = st.get(src);
+                match byte_at16(s, off) {
+                    (b, false) => {
+                        let b = b.min(s.len());
+                        match st {
+                            S::Src(o, l) => (C::Str(S::Src(*o, b)), C::Str(S::Src(o + b, l - b))),
+                            S::Own(v) => (
+                                C::Str(S::Own(v[..b].to_vec())),
+                                C::Str(S::Own(v[b..].to_vec())),
+                            ),
+                        }
+                    }
+                    (b, true) => {
+                        let mut l = s[..b].to_vec();
+                        l.extend_from_slice("\u{FFFD}".as_bytes());
+                        let mut r = "\u{FFFD}".as_bytes().to_vec();
+                        r.extend_from_slice(s.get(b + 4..).ok_or(Fallback)?);
+                        (C::Str(S::Own(l)), C::Str(S::Own(r)))
+                    }
+                }
+            }
+            C::List(a, l) => {
+                let o = (off as usize).min(l.len());
+                (C::List(*a, l[..o].to_vec()), C::List(*a, l[o..].to_vec()))
+            }
+            C::Deleted => (C::Deleted, C::Deleted),
+            C::Gc => (C::Gc, C::Gc),
+            _ => return Err(Fallback),
+        })
+    }
+    fn mergeable(&self, o: &C) -> bool {
+        matches!(
+            (self, o),
+            (C::Str(_), C::Str(_)) | (C::Deleted, C::Deleted) | (C::Gc, C::Gc)
+        ) || matches!((self, o), (C::List(a, _), C::List(b, _)) if a == b)
+    }
+    fn merge(&mut self, o: C<'a>, src: &[u8]) {
+        match (self, o) {
+            (C::Str(a), C::Str(b)) => {
+                // adjacent ranges of the update stay a range
+                if let (S::Src(ao, al), S::Src(bo, bl)) = (&*a, &b) {
+                    if ao + al == *bo {
+                        *a = S::Src(*ao, al + bl);
+                        return;
+                    }
+                }
+                let mut v = a.get(src).to_vec();
+                v.extend_from_slice(b.get(src));
+                *a = S::Own(v);
+            }
+            (C::List(_, a), C::List(_, b)) => a.extend(b),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum BKey {
+    Root(Vec<u8>),
+    Item(Id),
+}
+
+/// Structs by client (in update order) and the delete set ranges by client.
+type Decoded<'a> = (Vec<(u64, Vec<DStruct<'a>>)>, Vec<(u64, Vec<(u64, u64)>)>);
+
+enum DParent {
+    None,
+    Root(Vec<u8>),
+    Id(Id),
+}
+
+enum DStruct<'a> {
+    Gc(Id, u64),
+    Item {
+        id: Id,
+        len: u64,
+        origin: Option<Id>,
+        ro: Option<Id>,
+        parent: DParent,
+        ps: Option<Rc<[u8]>>,
+        content: C<'a>,
+    },
+}
+
+impl DStruct<'_> {
+    fn id(&self) -> Id {
+        match self {
+            DStruct::Gc(id, _) => *id,
+            DStruct::Item { id, .. } => *id,
+        }
+    }
+    fn len(&self) -> u64 {
+        match self {
+            DStruct::Gc(_, l) => *l,
+            DStruct::Item { len, .. } => *len,
+        }
+    }
+}
+
+struct It<'a> {
+    id: Id,
+    len: u64,
+    left: Option<usize>,
+    right: Option<usize>,
+    origin: Option<Id>,
+    ro: Option<Id>,
+    parent: Option<u32>,
+    ps: Option<Rc<[u8]>>,
+    content: C<'a>,
+    ulen: Option<u64>,
+    deleted: bool,
+    alive: bool,
+}
+
+struct Br<'a> {
+    key: BKey,
+    alive: bool,
+    start: Option<usize>,
+    map: HashMap<Rc<[u8]>, usize>,
+    len: u64,
+    ilen: u64,
+    kind: Term<'a>,
+    tag: Term<'a>,
+    item: Option<Id>,
+}
+
+struct St<'a, 's> {
+    src: &'s [u8],
+    items: Vec<It<'a>>,
+    // client => item index + 1 owning each clock (0 = none)
+    owner: FastMap<u64, Vec<u32>>,
+    sv: FastMap<u64, u64>,
+    branches: Vec<Br<'a>>,
+    bkeys: HashMap<BKey, u32>,
+    noted: Vec<(u64, u64, u64)>,
+    tds: Vec<(u64, u64, u64)>,
+    utf16: bool,
+    undefined: Term<'a>,
+    nil: Term<'a>,
+}
+
+// ------------------------------------------------------------------ decoding
+
+fn read_id(r: &mut Reader) -> R<Id> {
+    Ok((r.var_uint()?, r.var_uint()?))
+}
+
+fn bytes(r: &mut Reader) -> R<Vec<u8>> {
+    let (o, l) = r.var_bytes()?;
+    Ok(r.buf[o..o + l].to_vec())
+}
+
+fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
+    let mut r = Reader::new(bin.as_slice());
+    let n = r.var_uint()?;
+    let mut clients: Vec<(u64, Vec<DStruct<'a>>)> = Vec::new();
+    for _ in 0..n {
+        let num = r.var_uint()?;
+        let client = r.var_uint()?;
+        let mut clock = r.var_uint()?;
+        let pos = match clients.iter().position(|(c, _)| *c == client) {
+            Some(p) => p,
+            None => {
+                clients.push((client, Vec::new()));
+                clients.len() - 1
+            }
+        };
+        for _ in 0..num {
+            let info = r.u8()?;
+            let st = match info & 0x1F {
+                0 => DStruct::Gc((client, clock), r.var_uint()?),
+                10 => return Err(Fallback),
+                cref => {
+                    let origin = if info & 0x80 != 0 {
+                        Some(read_id(&mut r)?)
+                    } else {
+                        None
+                    };
+                    let ro = if info & 0x40 != 0 {
+                        Some(read_id(&mut r)?)
+                    } else {
+                        None
+                    };
+                    let cant_copy = info & 0xC0 == 0;
+                    let parent = if cant_copy {
+                        if r.var_uint()? == 1 {
+                            DParent::Root(bytes(&mut r)?)
+                        } else {
+                            DParent::Id(read_id(&mut r)?)
+                        }
+                    } else {
+                        DParent::None
+                    };
+                    let ps = if cant_copy && info & 0x20 != 0 {
+                        Some(Rc::from(bytes(&mut r)?))
+                    } else {
+                        None
+                    };
+                    let (content, len) = read_content(env, bin, &mut r, cref)?;
+                    DStruct::Item {
+                        id: (client, clock),
+                        len,
+                        origin,
+                        ro,
+                        parent,
+                        ps,
+                        content,
+                    }
+                }
+            };
+            clock = clock.checked_add(st.len()).ok_or(Fallback)?;
+            clients[pos].1.push(st);
+        }
+    }
+    let n = r.var_uint()?;
+    let mut ds: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    for _ in 0..n {
+        let client = r.var_uint()?;
+        let m = r.var_uint()?;
+        let mut ranges = Vec::new();
+        for _ in 0..m {
+            let k = r.var_uint()?;
+            let l = r.var_uint()?;
+            if l > 0 {
+                k.checked_add(l).ok_or(Fallback)?;
+                ranges.push((k, l));
+            }
+        }
+        if !ranges.is_empty() {
+            match ds.iter_mut().find(|(c, _)| *c == client) {
+                Some((_, v)) => v.extend(ranges),
+                None => ds.push((client, ranges)),
+            }
+        }
+    }
+    Ok((clients, ds))
+}
+
+/// Update v2 into the same structs, mirroring `Yex.Pure.UpdateV2.decode/1`.
+fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
+    let mut d = crate::v2::Dec::new(env, bin)?;
+    let buf = bin.as_slice();
+    let n = d.rest.var_uint()?;
+    let mut clients: Vec<(u64, Vec<DStruct<'a>>)> = Vec::new();
+    for _ in 0..n {
+        let num = d.rest.var_uint()?;
+        let client = d.client.read()?;
+        let mut clock = d.rest.var_uint()?;
+        let pos = match clients.iter().position(|(c, _)| *c == client) {
+            Some(p) => p,
+            None => {
+                clients.push((client, Vec::new()));
+                clients.len() - 1
+            }
+        };
+        for _ in 0..num {
+            let info = d.info.read()? as u8;
+            let st = match info & 0x1F {
+                0 => DStruct::Gc((client, clock), d.len.read()?),
+                10 => return Err(Fallback),
+                cref => {
+                    let origin = if info & 0x80 != 0 {
+                        Some((d.client.read()?, d.left.read_u()?))
+                    } else {
+                        None
+                    };
+                    let ro = if info & 0x40 != 0 {
+                        Some((d.client.read()?, d.right.read_u()?))
+                    } else {
+                        None
+                    };
+                    let cant_copy = info & 0xC0 == 0;
+                    let parent = if cant_copy {
+                        if d.parent.read()? == 1 {
+                            let (o, l) = d.str_range()?;
+                            DParent::Root(buf[o..o + l].to_vec())
+                        } else {
+                            DParent::Id((d.client.read()?, d.left.read_u()?))
+                        }
+                    } else {
+                        DParent::None
+                    };
+                    let ps = if cant_copy && info & 0x20 != 0 {
+                        let (o, l) = d.str_range()?;
+                        Some(Rc::from(&buf[o..o + l]))
+                    } else {
+                        None
+                    };
+                    let nil = atoms::nil().encode(env);
+                    let tag = |a: rustler::Atom, rest: &[Term<'a>]| {
+                        let mut v = vec![a.encode(env)];
+                        v.extend_from_slice(rest);
+                        make_tuple(env, &v)
+                    };
+                    let (content, len) = match cref {
+                        1 => (C::Deleted, d.len.read()?),
+                        2 => {
+                            let n = d.len.read()?;
+                            let mut items = Vec::with_capacity((n as usize).min(4096));
+                            for _ in 0..n {
+                                let (o, l) = d.str_range()?;
+                                let s = &buf[o..o + l];
+                                items.push(if s == b"undefined" {
+                                    atoms::undefined().encode(env)
+                                } else {
+                                    json::decode(env, s)?
+                                });
+                            }
+                            (C::List(false, items), n)
+                        }
+                        3 => {
+                            let (o, l) = d.rest.var_bytes()?;
+                            (
+                                C::Other(tag(atoms::binary(), &[any::sub(env, bin, o, l)?])),
+                                1,
+                            )
+                        }
+                        4 => {
+                            let (o, l) = d.str_range()?;
+                            (C::Str(S::Src(o, l)), utf16_len(&buf[o..o + l]))
+                        }
+                        5 => {
+                            let v = any::read(env, bin, &mut d.rest)?;
+                            (C::Other(tag(atoms::embed(), &[v])), 1)
+                        }
+                        6 => {
+                            let k = d.key()?;
+                            let v = any::read(env, bin, &mut d.rest)?;
+                            (C::Format(tag(atoms::format(), &[k, v])), 1)
+                        }
+                        7 => {
+                            let kind = match d.type_ref.read()? {
+                                0 => atoms::array(),
+                                1 => atoms::map(),
+                                2 => atoms::text(),
+                                3 => {
+                                    let t = d.key()?;
+                                    clock = clock.checked_add(1).ok_or(Fallback)?;
+                                    clients[pos].1.push(DStruct::Item {
+                                        id: (client, clock - 1),
+                                        len: 1,
+                                        origin,
+                                        ro,
+                                        parent,
+                                        ps,
+                                        content: C::Type(atoms::xml_element().encode(env), t),
+                                    });
+                                    continue;
+                                }
+                                4 => atoms::xml_fragment(),
+                                5 => atoms::xml_hook(),
+                                6 => atoms::xml_text(),
+                                7 => return Err(Fallback),
+                                _ => atoms::undefined(),
+                            };
+                            (C::Type(kind.encode(env), nil), 1)
+                        }
+                        8 => {
+                            let n = d.len.read()?;
+                            let mut items = Vec::with_capacity((n as usize).min(4096));
+                            for _ in 0..n {
+                                items.push(any::read(env, bin, &mut d.rest)?);
+                            }
+                            (C::List(true, items), n)
+                        }
+                        _ => return Err(Fallback),
+                    };
+                    DStruct::Item {
+                        id: (client, clock),
+                        len,
+                        origin,
+                        ro,
+                        parent,
+                        ps,
+                        content,
+                    }
+                }
+            };
+            clock = clock.checked_add(st.len()).ok_or(Fallback)?;
+            clients[pos].1.push(st);
+        }
+    }
+    let r = &mut d.rest;
+    let n = r.var_uint()?;
+    let mut ds: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    for _ in 0..n {
+        let client = r.var_uint()?;
+        let m = r.var_uint()?;
+        let mut cur: u64 = 0;
+        let mut ranges = Vec::new();
+        for _ in 0..m {
+            let k = cur.checked_add(r.var_uint()?).ok_or(Fallback)?;
+            let l = r.var_uint()?.checked_add(1).ok_or(Fallback)?;
+            cur = k.checked_add(l).ok_or(Fallback)?;
+            ranges.push((k, l));
+        }
+        match ds.iter_mut().find(|(c, _)| *c == client) {
+            Some((_, v)) => v.extend(ranges),
+            None => ds.push((client, ranges)),
+        }
+    }
+    Ok((clients, ds))
+}
+
+fn read_content<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, cref: u8) -> R<(C<'a>, u64)> {
+    let nil = atoms::nil().encode(env);
+    let tag = |a: rustler::Atom, rest: &[Term<'a>]| {
+        let mut v = vec![a.encode(env)];
+        v.extend_from_slice(rest);
+        make_tuple(env, &v)
+    };
+    Ok(match cref {
+        1 => (C::Deleted, r.var_uint()?),
+        2 => {
+            let n = r.var_uint()?;
+            let mut items = Vec::with_capacity((n as usize).min(4096));
+            for _ in 0..n {
+                let (o, l) = r.var_bytes()?;
+                let s = &r.buf[o..o + l];
+                items.push(if s == b"undefined" {
+                    atoms::undefined().encode(env)
+                } else {
+                    json::decode(env, s)?
+                });
+            }
+            (C::List(false, items), n)
+        }
+        3 => {
+            let (o, l) = r.var_bytes()?;
+            (
+                C::Other(tag(atoms::binary(), &[any::sub(env, bin, o, l)?])),
+                1,
+            )
+        }
+        4 => {
+            let (o, l) = r.var_bytes()?;
+            let s = &r.buf[o..o + l];
+            if std::str::from_utf8(s).is_err() {
+                return Err(Fallback);
+            }
+            (C::Str(S::Src(o, l)), utf16_len(s))
+        }
+        5 => {
+            let (o, l) = r.var_bytes()?;
+            let v = json::decode(env, &r.buf[o..o + l])?;
+            (C::Other(tag(atoms::embed(), &[v])), 1)
+        }
+        6 => {
+            let (ko, kl) = r.var_bytes()?;
+            let (vo, vl) = r.var_bytes()?;
+            let v = json::decode(env, &r.buf[vo..vo + vl])?;
+            (
+                C::Format(tag(atoms::format(), &[any::sub(env, bin, ko, kl)?, v])),
+                1,
+            )
+        }
+        7 => {
+            let kind = match r.var_uint()? {
+                0 => atoms::array(),
+                1 => atoms::map(),
+                2 => atoms::text(),
+                3 => {
+                    let (o, l) = r.var_bytes()?;
+                    return Ok((
+                        C::Type(atoms::xml_element().encode(env), any::sub(env, bin, o, l)?),
+                        1,
+                    ));
+                }
+                4 => atoms::xml_fragment(),
+                5 => atoms::xml_hook(),
+                6 => atoms::xml_text(),
+                7 => return Err(Fallback),
+                _ => atoms::undefined(),
+            };
+            (C::Type(kind.encode(env), nil), 1)
+        }
+        8 => {
+            let n = r.var_uint()?;
+            let mut items = Vec::with_capacity((n as usize).min(4096));
+            for _ in 0..n {
+                items.push(any::read(env, bin, r)?);
+            }
+            (C::List(true, items), n)
+        }
+        // sub documents need the Elixir side (Subdocs)
+        _ => return Err(Fallback),
+    })
+}
+
+// ------------------------------------------------------------------ store operations
+
+impl<'a, 's> St<'a, 's> {
+    fn state(&self, c: u64) -> u64 {
+        self.sv.get(&c).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn find_start(&self, (c, k): Id) -> Option<usize> {
+        let o = self.owner.get(&c)?;
+        match o.get(k as usize) {
+            Some(&x) if x > 0 => Some(x as usize - 1),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn by_id(&self, id: Id) -> Option<usize> {
+        self.find_start(id).filter(|&i| self.items[i].id == id)
+    }
+
+    fn set_owner(&mut self, c: u64, from: u64, to: u64, v: u32) {
+        let o = self.owner.entry(c).or_default();
+        if o.len() < to as usize {
+            o.resize(to as usize, 0);
+        }
+        for x in &mut o[from as usize..to as usize] {
+            *x = v;
+        }
+    }
+
+    fn index_len_of(&self, it: &It) -> u64 {
+        if self.utf16 {
+            return it.len;
+        }
+        match &it.content {
+            C::Str(s) => it.ulen.unwrap_or(s.blen() as u64),
+            _ => it.len,
+        }
+    }
+
+    fn push(&mut self, it: It<'a>) -> usize {
+        let i = self.items.len();
+        let (c, k) = it.id;
+        let len = it.len;
+        self.items.push(it);
+        self.set_owner(c, k, k + len, i as u32 + 1);
+        i
+    }
+
+    fn note(&mut self, c: u64, k: u64, l: u64) {
+        if l > 0 {
+            self.noted.push((c, k, l));
+        }
+    }
+
+    /// Store.add_struct/2 for a new id.
+    fn add_struct(&mut self, it: It<'a>) -> usize {
+        let (c, k) = it.id;
+        let stop = k + it.len;
+        let e = self.sv.entry(c).or_insert(0);
+        if *e < stop {
+            *e = stop;
+        }
+        if it.deleted {
+            self.note(c, k, it.len);
+        }
+        self.push(it)
+    }
+
+    /// Store.split_item/3: returns the right part.
+    fn split(&mut self, li: usize, diff: u64) -> R<usize> {
+        let (lc, rc) = self.items[li].content.split(diff, self.src)?;
+        let lu = lc.ulen();
+        let left = &self.items[li];
+        let ru = match (lu, left.ulen) {
+            (Some(lu), Some(u)) => Some(u.wrapping_sub(lu)),
+            _ => rc.ulen(),
+        };
+        let (c, k) = left.id;
+        let right = It {
+            id: (c, k + diff),
+            len: left.len - diff,
+            left: Some(li),
+            right: left.right,
+            origin: Some((c, k + diff - 1)),
+            ro: left.ro,
+            parent: left.parent,
+            ps: left.ps.clone(),
+            content: rc,
+            ulen: ru,
+            deleted: left.deleted,
+            alive: true,
+        };
+        let ri = self.push(right);
+        {
+            let l = &mut self.items[li];
+            l.len = diff;
+            l.right = Some(ri);
+            l.content = lc;
+            l.ulen = lu;
+        }
+        if let Some(rr) = self.items[ri].right {
+            self.items[rr].left = Some(ri);
+        }
+        let r = &self.items[ri];
+        if r.right.is_none() {
+            if let (Some(ps), Some(p)) = (r.ps.clone(), r.parent) {
+                let b = &mut self.branches[p as usize];
+                if b.alive {
+                    b.map.insert(ps, ri);
+                }
+            }
+        }
+        Ok(ri)
+    }
+
+    fn clean_start(&mut self, id: Id) -> R<usize> {
+        let i = self.find_start(id).ok_or(Fallback)?;
+        let sk = self.items[i].id.1;
+        if sk == id.1 {
+            Ok(i)
+        } else {
+            self.split(i, id.1 - sk)
+        }
+    }
+
+    fn clean_end(&mut self, id: Id) -> R<usize> {
+        let i = self.find_start(id).ok_or(Fallback)?;
+        let it = &self.items[i];
+        if id.1 != it.id.1 + it.len - 1 {
+            let diff = id.1 - it.id.1 + 1;
+            self.split(i, diff)?;
+        }
+        Ok(i)
+    }
+
+    fn add_branch(&mut self, key: BKey, kind: Term<'a>, tag: Term<'a>, item: Option<Id>) -> u32 {
+        if let Some(&b) = self.bkeys.get(&key) {
+            return b;
+        }
+        let b = self.branches.len() as u32;
+        self.bkeys.insert(key.clone(), b);
+        self.branches.push(Br {
+            key,
+            alive: true,
+            start: None,
+            map: HashMap::new(),
+            len: 0,
+            ilen: 0,
+            kind,
+            tag,
+            item,
+        });
+        b
+    }
+
+    fn live_branch(&self, key: &BKey) -> Option<u32> {
+        self.bkeys
+            .get(key)
+            .copied()
+            .filter(|&b| self.branches[b as usize].alive)
+    }
+
+    fn leftmost(&self, mut i: Option<usize>) -> Option<usize> {
+        while let Some(x) = i {
+            match self.items[x].left {
+                None => return Some(x),
+                l => i = l,
+            }
+        }
+        None
+    }
+
+    fn integrate_struct(&mut self, st: DStruct<'a>) -> R<()> {
+        let (id, len, origin, ro, dparent, dps, content) = match st {
+            DStruct::Gc(id, len) => {
+                self.add_struct(It {
+                    id,
+                    len,
+                    left: None,
+                    right: None,
+                    origin: None,
+                    ro: None,
+                    parent: None,
+                    ps: None,
+                    content: C::Gc,
+                    ulen: None,
+                    deleted: true,
+                    alive: true,
+                });
+                return Ok(());
+            }
+            DStruct::Item {
+                id,
+                len,
+                origin,
+                ro,
+                parent,
+                ps,
+                content,
+            } => (id, len, origin, ro, parent, ps, content),
+        };
+        let left = match origin {
+            Some(o) => Some(self.clean_end(o)?),
+            None => None,
+        };
+        let right = match ro {
+            Some(r) => Some(self.clean_start(r)?),
+            None => None,
+        };
+        let is_gc = |i: Option<usize>, s: &Self| {
+            i.map(|i| matches!(s.items[i].content, C::Gc))
+                .unwrap_or(false)
+        };
+        let (parent, ps) = if is_gc(left, self) || is_gc(right, self) {
+            (None, None)
+        } else {
+            match dparent {
+                DParent::None => {
+                    if let Some(l) = left {
+                        (self.items[l].parent, self.items[l].ps.clone())
+                    } else if let Some(r) = right {
+                        (self.items[r].parent, self.items[r].ps.clone())
+                    } else {
+                        (None, None)
+                    }
+                }
+                DParent::Id(pid) => match self.find_start(pid) {
+                    Some(pi) if matches!(self.items[pi].content, C::Type(..)) => {
+                        match self.live_branch(&BKey::Item(self.items[pi].id)) {
+                            Some(b) => (Some(b), dps),
+                            None => (None, None),
+                        }
+                    }
+                    _ => (None, None),
+                },
+                DParent::Root(name) => {
+                    let (u, n) = (self.undefined, self.nil);
+                    (Some(self.add_branch(BKey::Root(name), u, n, None)), dps)
+                }
+            }
+        };
+        let ulen = content.ulen();
+        let it = It {
+            id,
+            len,
+            left,
+            right,
+            origin: left.and(origin),
+            ro: right.map(|r| self.items[r].id),
+            parent,
+            ps,
+            content,
+            ulen,
+            deleted: false,
+            alive: true,
+        };
+        self.integrate(it)
+    }
+
+    fn integrate(&mut self, mut it: It<'a>) -> R<()> {
+        let parent = match it.parent {
+            None => {
+                it.content = C::Gc;
+                it.left = None;
+                it.right = None;
+                it.origin = None;
+                it.ro = None;
+                it.ps = None;
+                it.deleted = true;
+                self.add_struct(it);
+                return Ok(());
+            }
+            Some(p) => p as usize,
+        };
+        let (bstart, bps_head, bitem) = {
+            let b = &self.branches[parent];
+            if !b.alive {
+                return Err(Fallback);
+            }
+            (
+                b.start,
+                it.ps.as_ref().and_then(|ps| b.map.get(ps).copied()),
+                b.item,
+            )
+        };
+        let needs_conflict = match it.left {
+            None => match it.right {
+                None => true,
+                Some(r) => self.items[r].left.is_some(),
+            },
+            Some(l) => self.items[l].right != it.right,
+        };
+        if needs_conflict {
+            let o = match it.left {
+                Some(l) => self.items[l].right,
+                None if it.ps.is_some() => self.leftmost(bps_head),
+                None => bstart,
+            };
+            it.left = self.resolve_conflicts(&it, o);
+        }
+        let new_idx = self.items.len();
+        let mut new_start = false;
+        match it.left {
+            Some(l) => {
+                it.right = self.items[l].right;
+                self.items[l].right = Some(new_idx);
+            }
+            None => {
+                if it.ps.is_some() {
+                    it.right = self.leftmost(bps_head);
+                } else {
+                    it.right = bstart;
+                    new_start = true;
+                }
+            }
+        }
+        let mut delete_left = false;
+        let mut new_map_head = false;
+        if let Some(r) = it.right {
+            self.items[r].left = Some(new_idx);
+        } else if it.ps.is_some() {
+            new_map_head = true;
+            delete_left = it.left.is_some();
+        }
+        let counts = it.ps.is_none() && it.content.countable() && !it.deleted;
+        let ilen = self.index_len_of(&it);
+        let ps = it.ps.clone();
+        let has_right = it.right.is_some();
+        let content_type = match &it.content {
+            C::Type(k, t) => Some((*k, *t)),
+            _ => None,
+        };
+        let is_deleted_content = matches!(it.content, C::Deleted);
+        let it_left = it.left;
+        let (c, k) = it.id;
+        let len = it.len;
+        let i = self.add_struct(it);
+        {
+            let b = &mut self.branches[parent];
+            if new_start {
+                b.start = Some(i);
+            }
+            if new_map_head {
+                b.map.insert(ps.clone().unwrap(), i);
+            }
+            if counts {
+                b.len += len;
+                b.ilen += ilen;
+            }
+        }
+        if delete_left {
+            self.delete(it_left.unwrap())?;
+        }
+        if let Some((kind, tag)) = content_type {
+            self.add_branch(BKey::Item((c, k)), kind, tag, Some((c, k)));
+        } else if is_deleted_content {
+            self.tds.push((c, k, len));
+            self.note(c, k, len);
+            self.items[i].deleted = true;
+        }
+        let parent_deleted = match bitem {
+            Some(pid) => self
+                .by_id(pid)
+                .map(|p| self.items[p].deleted)
+                .unwrap_or(false),
+            None => false,
+        };
+        if parent_deleted || (ps.is_some() && has_right) {
+            self.delete(i)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_conflicts(&self, it: &It<'a>, mut o: Option<usize>) -> Option<usize> {
+        let mut left = it.left;
+        let mut conflicting: FastSet<usize> = FastSet::default();
+        let mut before_origin: FastSet<usize> = FastSet::default();
+        let c = it.id.0;
+        loop {
+            let oi_idx = match o {
+                None => return left,
+                Some(x) if Some(x) == it.right => return left,
+                Some(x) => x,
+            };
+            let oi = &self.items[oi_idx];
+            before_origin.insert(oi_idx);
+            conflicting.insert(oi_idx);
+            if it.origin == oi.origin {
+                if oi.id.0 < c {
+                    left = Some(oi_idx);
+                    conflicting.clear();
+                } else if it.ro == oi.ro {
+                    return left;
+                }
+                o = oi.right;
+            } else if let Some(oo) = oi.origin.and_then(|x| self.find_start(x)) {
+                if before_origin.contains(&oo) {
+                    if !conflicting.contains(&oo) {
+                        left = Some(oi_idx);
+                        conflicting.clear();
+                    }
+                    o = oi.right;
+                } else {
+                    return left;
+                }
+            } else {
+                return left;
+            }
+        }
+    }
+
+    fn delete(&mut self, i: usize) -> R<()> {
+        if self.items[i].deleted {
+            return Ok(());
+        }
+        let it = &self.items[i];
+        if it.content.countable() && it.ps.is_none() {
+            if let Some(p) = it.parent {
+                let il = self.index_len_of(it);
+                let len = it.len;
+                let b = &mut self.branches[p as usize];
+                if b.alive {
+                    b.len -= len;
+                    b.ilen -= il;
+                }
+            }
+        }
+        let (c, k) = self.items[i].id;
+        let len = self.items[i].len;
+        self.note(c, k, len);
+        self.items[i].deleted = true;
+        self.tds.push((c, k, len));
+        if matches!(self.items[i].content, C::Type(..)) {
+            if let Some(b) = self.live_branch(&BKey::Item((c, k))) {
+                let mut cur = self.branches[b as usize].start;
+                while let Some(x) = cur {
+                    if !self.items[x].deleted {
+                        self.delete(x)?;
+                    }
+                    cur = self.items[x].right;
+                }
+                let entries: Vec<usize> = self.branches[b as usize].map.values().copied().collect();
+                for e in entries {
+                    if !self.items[e].deleted {
+                        self.delete(e)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ commit: gc and merge
+
+    fn gc_item(&mut self, i: usize, parent_gcd: bool) {
+        if matches!(self.items[i].content, C::Type(..)) {
+            if let Some(b) = self.live_branch(&BKey::Item(self.items[i].id)) {
+                let br = &mut self.branches[b as usize];
+                br.alive = false;
+                let start = br.start;
+                let heads: Vec<usize> = br.map.values().copied().collect();
+                self.gc_chain(start, true);
+                for e in heads {
+                    self.gc_chain(Some(e), false);
+                }
+            }
+        }
+        let it = &mut self.items[i];
+        if parent_gcd {
+            it.content = C::Gc;
+            it.parent = None;
+            it.ps = None;
+            it.left = None;
+            it.right = None;
+            it.origin = None;
+            it.ro = None;
+        } else {
+            it.content = C::Deleted;
+        }
+    }
+
+    fn gc_chain(&mut self, mut cur: Option<usize>, rightwards: bool) {
+        while let Some(x) = cur {
+            if !self.items[x].alive {
+                return;
+            }
+            let next = if rightwards {
+                self.items[x].right
+            } else {
+                self.items[x].left
+            };
+            if matches!(self.items[x].content, C::Gc) {
+            } else if self.items[x].deleted {
+                self.gc_item(x, true);
+            } else {
+                let (c, k) = self.items[x].id;
+                let len = self.items[x].len;
+                self.note(c, k, len);
+                self.items[x].deleted = true;
+                self.gc_item(x, true);
+            }
+            cur = next;
+        }
+    }
+
+    fn gc_range(&mut self, c: u64, mut clock: u64, end: u64) {
+        loop {
+            let i = match self.find_start((c, clock)) {
+                None => return,
+                Some(i) => i,
+            };
+            let k = self.items[i].id.1;
+            if k >= end {
+                return;
+            }
+            if self.items[i].deleted && !matches!(self.items[i].content, C::Gc) {
+                self.gc_item(i, false);
+            }
+            let next = k + self.items[i].len;
+            if next < end {
+                clock = next;
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn mergeable(&self, l: usize, r: usize) -> bool {
+        let (a, b) = (&self.items[l], &self.items[r]);
+        match (&a.content, &b.content) {
+            (C::Gc, C::Gc) => return true,
+            (C::Gc, _) | (_, C::Gc) => return false,
+            _ => {}
+        }
+        b.origin == Some((a.id.0, a.id.1 + a.len - 1))
+            && a.right == Some(r)
+            && a.ro == b.ro
+            && a.deleted == b.deleted
+            && a.parent == b.parent
+            && a.ps == b.ps
+            && a.content.mergeable(&b.content)
+    }
+
+    fn try_merge_left(&mut self, mut i: usize) {
+        loop {
+            if !self.items[i].alive {
+                return;
+            }
+            let (c, k) = self.items[i].id;
+            if !matches!(self.items[i].content, C::Gc)
+                && self.items[i].origin != k.checked_sub(1).map(|p| (c, p))
+            {
+                return;
+            }
+            if k == 0 {
+                return;
+            }
+            let li = match self.find_start((c, k - 1)) {
+                None => return,
+                Some(l) => l,
+            };
+            if !self.mergeable(li, i) {
+                return;
+            }
+            let right_content = std::mem::replace(&mut self.items[i].content, C::Gc);
+            let (rlen, rulen, rright, rps, rparent) = {
+                let r = &self.items[i];
+                (r.len, r.ulen, r.right, r.ps.clone(), r.parent)
+            };
+            let src = self.src;
+            {
+                let l = &mut self.items[li];
+                l.len += rlen;
+                l.content.merge(right_content, src);
+                l.ulen = match (l.ulen, rulen) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    _ => None,
+                };
+                l.right = rright;
+            }
+            self.items[i].alive = false;
+            self.set_owner(c, k, k + rlen, li as u32 + 1);
+            if let Some(rr) = rright {
+                if !matches!(self.items[li].content, C::Gc) {
+                    self.items[rr].left = Some(li);
+                }
+            }
+            if let (Some(ps), Some(p)) = (rps, rparent) {
+                let b = &mut self.branches[p as usize];
+                if b.alive && b.map.get(&ps) == Some(&i) {
+                    b.map.insert(ps, li);
+                }
+            }
+            i = li;
+        }
+    }
+}
+
+fn merge_ranges(mut r: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    r.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(r.len());
+    for (k, l) in r {
+        if let Some((pk, pl)) = out.last_mut() {
+            if k <= *pk + *pl {
+                *pl = (*pl).max(k + l - *pk);
+                continue;
+            }
+        }
+        out.push((k, l));
+    }
+    out
+}
+
+fn by_client(v: &[(u64, u64, u64)]) -> FastMap<u64, Vec<(u64, u64)>> {
+    let mut m: FastMap<u64, Vec<(u64, u64)>> = FastMap::default();
+    for &(c, k, l) in v {
+        m.entry(c).or_default().push((k, l));
+    }
+    m.into_iter().map(|(c, r)| (c, merge_ranges(r))).collect()
+}
+
+fn subtract(rs: &[(u64, u64)], known: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut ki = 0;
+    for &(k0, l0) in rs {
+        let (mut k, mut l) = (k0, l0);
+        loop {
+            if l == 0 {
+                break;
+            }
+            match known.get(ki) {
+                None => {
+                    out.push((k, l));
+                    break;
+                }
+                Some(&(kk, kl)) => {
+                    if kk + kl <= k {
+                        ki += 1;
+                    } else if k + l <= kk {
+                        out.push((k, l));
+                        break;
+                    } else if k < kk {
+                        out.push((k, kk - k));
+                        l = k + l - kk;
+                        k = kk;
+                    } else if k + l <= kk + kl {
+                        break;
+                    } else {
+                        l = k + l - kk - kl;
+                        k = kk + kl;
+                        ki += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ the NIF
+
+/// `roots`: `[{name, kind, tag}]` of the store's (empty) root branches.
+#[rustler::nif]
+fn load_update_v1<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    roots: Vec<(Binary<'a>, Term<'a>, Term<'a>)>,
+    utf16: bool,
+    skip_gc: bool,
+) -> Term<'a> {
+    wrap(
+        env,
+        decode(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
+    )
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn load_update_v1_dirty<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    roots: Vec<(Binary<'a>, Term<'a>, Term<'a>)>,
+    utf16: bool,
+    skip_gc: bool,
+) -> Term<'a> {
+    wrap(
+        env,
+        decode(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
+    )
+}
+
+#[rustler::nif]
+fn load_update_v2<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    roots: Vec<(Binary<'a>, Term<'a>, Term<'a>)>,
+    utf16: bool,
+    skip_gc: bool,
+) -> Term<'a> {
+    wrap(
+        env,
+        decode_v2(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
+    )
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn load_update_v2_dirty<'a>(
+    env: Env<'a>,
+    bin: Binary<'a>,
+    roots: Vec<(Binary<'a>, Term<'a>, Term<'a>)>,
+    utf16: bool,
+    skip_gc: bool,
+) -> Term<'a> {
+    wrap(
+        env,
+        decode_v2(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
+    )
+}
+
+fn load<'a>(
+    env: Env<'a>,
+    bin: &Binary<'a>,
+    decoded: Decoded<'a>,
+    roots: &[(Binary<'a>, Term<'a>, Term<'a>)],
+    utf16: bool,
+    skip_gc: bool,
+) -> R<Term<'a>> {
+    let (clients, ds) = decoded;
+    let mut s = St {
+        src: bin.as_slice(),
+        items: Vec::new(),
+        owner: FastMap::default(),
+        sv: FastMap::default(),
+        branches: Vec::new(),
+        bkeys: HashMap::new(),
+        noted: Vec::new(),
+        tds: Vec::new(),
+        utf16,
+        undefined: atoms::undefined().encode(env),
+        nil: atoms::nil().encode(env),
+    };
+    for (name, kind, tag) in roots {
+        s.add_branch(BKey::Root(name.as_slice().to_vec()), *kind, *tag, None);
+    }
+
+    // Update.apply: integrate clients in ascending order until nothing moves
+    let mut queues: Vec<(u64, std::collections::VecDeque<DStruct<'a>>)> =
+        clients.into_iter().map(|(c, v)| (c, v.into())).collect();
+    queues.sort_by_key(|(c, _)| *c);
+    for (_, q) in &queues {
+        let mut prev: Option<u64> = None;
+        for st in q {
+            if let Some(p) = prev {
+                if st.id().1 <= p {
+                    return Err(Fallback);
+                }
+            }
+            prev = Some(st.id().1);
+        }
+    }
+    loop {
+        let mut progress = false;
+        for (_, queue) in queues.iter_mut() {
+            loop {
+                let (client, clock, len, missing) = match queue.front() {
+                    None => break,
+                    Some(st) => {
+                        let (c, k) = st.id();
+                        let dep =
+                            |d: Option<Id>| d.map(|(dc, dk)| dk >= s.state(dc)).unwrap_or(false);
+                        let missing = match st {
+                            DStruct::Gc(..) => false,
+                            DStruct::Item {
+                                origin, ro, parent, ..
+                            } => {
+                                dep(*origin)
+                                    || dep(*ro)
+                                    || match parent {
+                                        DParent::Id(pid) => dep(Some(*pid)),
+                                        _ => false,
+                                    }
+                            }
+                        };
+                        (c, k, st.len(), missing)
+                    }
+                };
+                let state = s.state(client);
+                if clock + len <= state {
+                    queue.pop_front();
+                    continue;
+                }
+                if missing {
+                    break;
+                }
+                if clock != state {
+                    // a hole before it, or a partial overlap
+                    return Err(Fallback);
+                }
+                let st = queue.pop_front().unwrap();
+                s.integrate_struct(st)?;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    if queues.iter().any(|(_, q)| !q.is_empty()) {
+        return Err(Fallback);
+    }
+
+    // Update.apply_ds
+    let known = by_client(&s.noted);
+    for (client, ranges) in ds {
+        let state = s.state(client);
+        let ranges = subtract(
+            &merge_ranges(ranges),
+            known.get(&client).map(|v| v.as_slice()).unwrap_or(&[]),
+        );
+        for (clock, len) in ranges {
+            let end = clock + len;
+            if clock >= state || state < end {
+                return Err(Fallback);
+            }
+            if s.find_start((client, clock)).is_none() {
+                continue;
+            }
+            let mut sid = s.clean_start((client, clock))?;
+            loop {
+                let k = s.items[sid].id.1;
+                if k >= end {
+                    break;
+                }
+                if k + s.items[sid].len > end {
+                    s.split(sid, end - k)?;
+                }
+                let it = &s.items[sid];
+                if !(it.deleted || matches!(it.content, C::Gc) || it.parent.is_none()) {
+                    s.delete(sid)?;
+                }
+                let next = (client, k + s.items[sid].len);
+                match s.by_id(next) {
+                    Some(n) => sid = n,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    // Txn.commit: gc, then merge everything (every struct is new)
+    if !skip_gc {
+        for (c, ranges) in by_client(&s.tds) {
+            for (k, l) in ranges {
+                s.gc_range(c, k, k + l);
+            }
+        }
+    }
+    let mut cs: Vec<u64> = s.owner.keys().copied().collect();
+    cs.sort_unstable();
+    for c in cs {
+        let mut k = s.state(c);
+        while k > 0 {
+            match s.find_start((c, k - 1)) {
+                Some(i) => {
+                    let start = s.items[i].id.1;
+                    s.try_merge_left(i);
+                    k = start;
+                }
+                None => k -= 1,
+            }
+        }
+    }
+    output(env, bin, &s)
+}
+
+// ------------------------------------------------------------------ terms
+
+#[inline]
+fn bin_term<'a>(env: Env<'a>, b: &[u8]) -> Term<'a> {
+    Term::from(NewBinary::from_slice(env, b))
+}
+
+#[inline]
+fn id_term<'a>(env: Env<'a>, (c, k): Id) -> Term<'a> {
+    make_tuple(env, &[c.encode(env), k.encode(env)])
+}
+
+fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
+    let nil = s.nil;
+    let opt_id = |i: Option<Id>| i.map(|x| id_term(env, x)).unwrap_or(nil);
+    let idx_id = |i: Option<usize>| i.map(|x| id_term(env, s.items[x].id)).unwrap_or(nil);
+    let root = atoms::root().encode(env);
+    let item_a = atoms::item().encode(env);
+    let bkey_terms: Vec<Term<'a>> = s
+        .branches
+        .iter()
+        .map(|b| match &b.key {
+            BKey::Root(n) => make_tuple(env, &[root, bin_term(env, n)]),
+            BKey::Item(id) => make_tuple(env, &[item_a, id_term(env, *id)]),
+        })
+        .collect();
+    let f = atoms::false_().encode(env);
+    let t = atoms::true_().encode(env);
+    let gc_t = make_tuple(env, &[atoms::gc().encode(env)]);
+    let del_t = make_tuple(env, &[atoms::deleted().encode(env)]);
+    let string_a = atoms::string().encode(env);
+
+    let mut keys = Vec::with_capacity(s.items.len());
+    let mut vals = Vec::with_capacity(s.items.len());
+    let mut buckets: FastMap<u64, BTreeMap<u64, Vec<u64>>> = FastMap::default();
+    for it in s.items.iter().filter(|it| it.alive) {
+        let content = match &it.content {
+            C::Gc => gc_t,
+            C::Deleted => del_t,
+            C::Str(S::Src(o, l)) => make_tuple(env, &[string_a, any::sub(env, bin, *o, *l)?]),
+            C::Str(S::Own(b)) => make_tuple(env, &[string_a, bin_term(env, b)]),
+            C::List(a, l) => make_tuple(
+                env,
+                &[
+                    if *a { atoms::any() } else { atoms::json() }.encode(env),
+                    l.encode(env),
+                ],
+            ),
+            C::Type(k, tg) => make_tuple(env, &[atoms::type_().encode(env), *k, *tg]),
+            C::Format(x) | C::Other(x) => *x,
+        };
+        // the item record of Yex.Pure.Item (field order shared with item.rs)
+        let id = id_term(env, it.id);
+        let v = [
+            item_a,
+            id,
+            it.len.encode(env),
+            idx_id(it.left),
+            idx_id(it.right),
+            opt_id(it.origin),
+            opt_id(it.ro),
+            it.parent.map(|p| bkey_terms[p as usize]).unwrap_or(nil),
+            it.ps.as_ref().map(|p| bin_term(env, p)).unwrap_or(nil),
+            content,
+            it.ulen.map(|u| u.encode(env)).unwrap_or(nil),
+            if it.deleted { t } else { f },
+            f,
+            nil,
+        ];
+        keys.push(id);
+        vals.push(make_tuple(env, &v));
+        buckets
+            .entry(it.id.0)
+            .or_default()
+            .entry(it.id.1 >> 6)
+            .or_default()
+            .push(it.id.1);
+    }
+    let items = Term::map_from_term_arrays(env, &keys, &vals).map_err(|_| Fallback)?;
+
+    let index: Vec<Term<'a>> = buckets
+        .into_iter()
+        .map(|(c, bs)| {
+            let (bk, bv): (Vec<Term<'a>>, Vec<Term<'a>>) = bs
+                .into_iter()
+                .map(|(b, mut ks)| {
+                    ks.sort_unstable_by(|a, b| b.cmp(a));
+                    (b.encode(env), ks.encode(env))
+                })
+                .unzip();
+            let m = Term::map_from_term_arrays(env, &bk, &bv).unwrap();
+            make_tuple(env, &[c.encode(env), m])
+        })
+        .collect();
+
+    let (svk, svv): (Vec<Term<'a>>, Vec<Term<'a>>) =
+        s.sv.iter()
+            .map(|(c, k)| (c.encode(env), k.encode(env)))
+            .unzip();
+    let sv = Term::map_from_term_arrays(env, &svk, &svv).map_err(|_| Fallback)?;
+
+    let bkeys_atoms: Vec<Term<'a>> = [
+        atoms::ilen(),
+        atoms::item(),
+        atoms::kind(),
+        atoms::len(),
+        atoms::map(),
+        atoms::start(),
+        atoms::tag(),
+    ]
+    .iter()
+    .map(|a| a.encode(env))
+    .collect();
+    let mut bk = Vec::new();
+    let mut bv = Vec::new();
+    for (bi, b) in s.branches.iter().enumerate().filter(|(_, b)| b.alive) {
+        let (mk, mv): (Vec<Term<'a>>, Vec<Term<'a>>) = b
+            .map
+            .iter()
+            .map(|(ps, i)| (bin_term(env, ps), id_term(env, s.items[*i].id)))
+            .unzip();
+        let v = [
+            b.ilen.encode(env),
+            opt_id(b.item),
+            b.kind,
+            b.len.encode(env),
+            Term::map_from_term_arrays(env, &mk, &mv).map_err(|_| Fallback)?,
+            idx_id(b.start),
+            b.tag,
+        ];
+        bk.push(bkey_terms[bi]);
+        bv.push(Term::map_from_term_arrays(env, &bkeys_atoms, &v).map_err(|_| Fallback)?);
+    }
+    let branches = Term::map_from_term_arrays(env, &bk, &bv).map_err(|_| Fallback)?;
+
+    let (dk, dv): (Vec<Term<'a>>, Vec<Term<'a>>) = by_client(&s.noted)
+        .into_iter()
+        .map(|(c, r)| {
+            let l: Vec<Term<'a>> = r
+                .iter()
+                .map(|(k, l)| make_tuple(env, &[k.encode(env), l.encode(env)]))
+                .collect();
+            (c.encode(env), l.encode(env))
+        })
+        .unzip();
+    let dsx = Term::map_from_term_arrays(env, &dk, &dv).map_err(|_| Fallback)?;
+
+    Ok(make_tuple(
+        env,
+        &[items, index.encode(env), sv, branches, dsx],
+    ))
+}
