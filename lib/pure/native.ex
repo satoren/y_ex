@@ -96,12 +96,20 @@ defmodule Yex.Pure.Native do
 
   def load_v2(bin, roots, utf16, skip_gc), do: load_update_v2(bin, roots, utf16, skip_gc)
 
+  @doc "Concatenated live strings of the text list starting at `start`."
+  def text_string(items, start) when map_size(items) > @dirty_encode_items,
+    do: text_string_dirty(items, start)
+
+  def text_string(items, start), do: text_string_nif(items, start)
+
   if @enabled do
     def load_update_v1(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v1_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v2(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v2_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def encode_ds(_ds, _pend, _v2), do: :erlang.nif_error(:nif_not_loaded)
+    def text_string_nif(_items, _start), do: :erlang.nif_error(:nif_not_loaded)
+    def text_string_dirty(_items, _start), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1(_bin), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1_dirty(_bin), do: :erlang.nif_error(:nif_not_loaded)
     def encode_structs_v1(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
@@ -118,6 +126,8 @@ defmodule Yex.Pure.Native do
     def load_update_v2(_b, _r, _u, _g), do: :fallback
     def load_update_v2_dirty(_b, _r, _u, _g), do: :fallback
     def encode_ds(_ds, _pend, _v2), do: :fallback
+    def text_string_nif(_items, _start), do: :fallback
+    def text_string_dirty(_items, _start), do: :fallback
     def decode_update_v1(_bin), do: :fallback
     def decode_update_v1_dirty(_bin), do: :fallback
     def encode_structs_v1(_items, _index, _clients), do: :fallback

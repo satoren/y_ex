@@ -34,8 +34,19 @@ defmodule Yex.Pure.Text do
   end
 
   def to_string(s, bid) do
-    b = Store.branch(s, bid)
-    collect_str(s, b && b.start, []) |> IO.iodata_to_binary() |> Content.to_utf8()
+    start =
+      case Store.branch(s, bid) do
+        nil -> nil
+        b -> b.start
+      end
+
+    raw =
+      case Yex.Pure.Native.text_string(s.items, start) do
+        {:ok, bin} -> bin
+        :fallback -> collect_str(s, start, []) |> IO.iodata_to_binary()
+      end
+
+    Content.to_utf8(raw)
   end
 
   @doc "Like to_string/2, also returning the store with the string cached."

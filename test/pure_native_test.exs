@@ -161,6 +161,28 @@ defmodule Yex.Pure.NativeTest do
     check(doc)
   end
 
+  test "text_string reads the live strings in list order" do
+    s = Yex.LocalDoc.new().store
+    {s, bid} = Store.get_or_create_root(s, "t", :text)
+    txn = fn s, f -> s |> Yex.Pure.Txn.begin(nil, make_ref()) |> f.() |> Yex.Pure.Txn.commit() end
+    s = txn.(s, &Yex.Pure.Text.insert(&1, bid, 0, "héllo 😀 world"))
+    s = txn.(s, &Yex.Pure.Text.insert(&1, bid, 3, "XY"))
+    s = txn.(s, &Yex.Pure.Text.delete(&1, bid, 1, 2))
+    s = txn.(s, &Yex.Pure.Text.format(&1, bid, 0, 4, %{"b" => true}))
+
+    walk = fn walk, id, acc ->
+      case id && Store.item(s, id) do
+        nil -> acc
+        {:item, _, _, _, r, _, _, _, _, {:string, u}, _, false, _, _} -> walk.(walk, r, acc <> u)
+        it -> walk.(walk, elem(it, 4), acc)
+      end
+    end
+
+    expected = walk.(walk, Store.branch(s, bid).start, "")
+    assert {:ok, ^expected} = Native.text_string(s.items, Store.branch(s, bid).start)
+    assert Yex.Pure.Text.to_string(s, bid) == Yex.Pure.Content.to_utf8(expected)
+  end
+
   test "array and map values of every lib0 type" do
     doc = Doc.new()
     a = Doc.get_array(doc, "a")
