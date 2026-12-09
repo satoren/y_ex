@@ -317,6 +317,9 @@ defmodule Yex.Pure.UpdateV2 do
   defp write_content(e, {:any, l}, _),
     do: Enum.reduce(l, push(e, :len, length(l)), fn v, e -> rest(e, Lib0.any(v)) end)
 
+  defp write_content(e, {:any_chunks, _, _} = c, o),
+    do: write_content(e, {:any, Content.values(c)}, o)
+
   defp write_content(e, {:doc, guid, opts}, _), do: e |> push(:str, guid) |> rest(Lib0.any(opts))
   defp write_content(_e, {:move, _}, _), do: throw(:move_not_supported_in_v2)
 

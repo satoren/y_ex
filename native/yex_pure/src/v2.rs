@@ -790,6 +790,13 @@ fn write_content<'a>(
                 e.str(&j);
             }
         }
+    } else if atoms::any_chunks() == ctag && arity == 3 {
+        let vals = any::chunk_values(c[1])?;
+        let skip = (offset as usize).min(vals.len());
+        e.len.push((vals.len() - skip) as u64);
+        for el in &vals[skip..] {
+            any::write(&mut e.rest, *el)?;
+        }
     } else if offset > 0 {
         return Err(Fallback);
     } else if atoms::binary() == ctag && arity == 2 {

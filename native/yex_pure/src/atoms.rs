@@ -14,6 +14,7 @@ rustler::atoms! {
     parent_sub,
     content,
     item,
+    any_chunks,
     gc,
     skip,
     root,

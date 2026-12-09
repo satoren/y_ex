@@ -222,3 +222,15 @@ fn f32_exact(f: f64) -> bool {
     let g = f as f32;
     g.is_finite() && (g as f64) == f
 }
+
+/// The values of `{:any_chunks, chunks, n}` in order (`chunks` holds lists, newest first).
+pub fn chunk_values<'a>(chunks: Term<'a>) -> R<Vec<Term<'a>>> {
+    let lists: Vec<Term<'a>> = chunks.decode().map_err(|_| Fallback)?;
+    let mut out = Vec::new();
+    for l in lists.into_iter().rev() {
+        for v in l.into_list_iterator().map_err(|_| Fallback)? {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}

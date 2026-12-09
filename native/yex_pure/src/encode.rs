@@ -310,7 +310,7 @@ fn write_item<'a>(
 pub fn content_ref<'a>(_env: Env<'a>, t: Term<'a>) -> R<u8> {
     Ok(if atoms::string() == t {
         4
-    } else if atoms::any() == t {
+    } else if atoms::any() == t || atoms::any_chunks() == t {
         8
     } else if atoms::deleted() == t {
         1
@@ -378,6 +378,13 @@ fn write_content<'a>(
                 json::encode_top(&mut j, el)?;
                 writer::var_bytes(out, &j);
             }
+        }
+    } else if atoms::any_chunks() == ctag && arity == 3 {
+        let vals = any::chunk_values(c[1])?;
+        let skip = (offset as usize).min(vals.len());
+        writer::var_uint(out, (vals.len() - skip) as u64);
+        for el in &vals[skip..] {
+            any::write(out, *el)?;
         }
     } else if offset > 0 {
         return Err(Fallback);

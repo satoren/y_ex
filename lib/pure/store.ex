@@ -567,10 +567,11 @@ defmodule Yex.Pure.Store do
             right_origin: ^right
           ) = l
       }
-      when elem(lc, 0) == elem(content, 0) and elem(lc, 0) in [:string, :any] ->
+      when elem(lc, 0) in [:string, :any, :any_chunks] ->
         stop = k + len
 
-        if Map.get(s.sv, c, 0) == stop and parent_alive?(s, bid) do
+        if Map.get(s.sv, c, 0) == stop and Content.mergeable?(lc, content) and
+             parent_alive?(s, bid) do
           plen = Content.len(content)
           pulen = Content.ulen(content)
           part = itm(content: content, len: plen, ulen: pulen)

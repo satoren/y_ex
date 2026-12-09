@@ -460,6 +460,7 @@ defmodule Yex.Pure.Types do
   def item_value(s, doc, it) do
     case itm(it, :content) do
       {:any, l} -> out_any(List.last(l))
+      {:any_chunks, [l | _], _} -> out_any(List.last(l))
       {:json, l} -> out_any(List.last(l))
       _ -> out_value(s, doc, it, itm(it, :len) - 1)
     end
