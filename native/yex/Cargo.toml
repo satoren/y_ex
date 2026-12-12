@@ -13,7 +13,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-flexbuffers = "25.0.0"
+flexbuffers = "26.0.0"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rustler = "0.39.0"
 scoped_thread_local = "1.0.0"
