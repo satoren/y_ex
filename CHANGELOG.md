@@ -23,6 +23,10 @@ the commit history.
 
 ### Fixed
 
+- `StickyIndex.decode/2`, `decode_v1/2` and `decode_v2/2` set `assoc` to
+  `:after` whatever the encoded index held, so a `:before` index came back
+  with `assoc: :after` and `StickyIndex.assoc/1` returned `0`. They now keep
+  the encoded association.
 - The `Yex.StickyIndex` docs described the v1 encoding as FlexBuffers and the
   v2 encoding as JSON; both are the Yjs binary encodings. The `reference` type
   is now `binary()`.

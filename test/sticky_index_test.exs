@@ -227,6 +227,30 @@ defmodule Yex.StickyIndexTest do
     end)
   end
 
+  test "decode keeps the :before association for every encoding" do
+    doc = Doc.new()
+    txt = Doc.get_text(doc, "text")
+
+    pos =
+      Doc.transaction(doc, fn ->
+        Text.insert(txt, 0, "hello")
+        StickyIndex.new(txt, 2, :before)
+      end)
+
+    for {encode, decode} <- [
+          {&StickyIndex.encode/1, &StickyIndex.decode/2},
+          {&StickyIndex.encode_v1/1, &StickyIndex.decode_v1/2},
+          {&StickyIndex.encode_v2/1, &StickyIndex.decode_v2/2}
+        ] do
+      {:ok, binary} = encode.(pos)
+      decoded = decode.(doc, binary)
+
+      assert decoded.assoc == :before
+      assert StickyIndex.assoc(decoded) == -1
+      assert {:ok, %{index: 2, assoc: :before}} = StickyIndex.get_offset(decoded)
+    end
+  end
+
   test "encode and decode with modifications" do
     doc = Doc.new()
     txt = Doc.get_text(doc, "text")

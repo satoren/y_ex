@@ -201,8 +201,8 @@ fn sticky_index_decode_v1(
 
     Ok(NifStickyIndex {
         doc,
+        assoc: sticky_index_ref.assoc.into(),
         reference: StickyIndexRef::new(sticky_index_ref),
-        assoc: NifAssoc::After,
     })
 }
 
@@ -224,7 +224,7 @@ fn sticky_index_decode_v2(
 
     Ok(NifStickyIndex {
         doc,
+        assoc: sticky_index_ref.assoc.into(),
         reference: StickyIndexRef::new(sticky_index_ref),
-        assoc: NifAssoc::After,
     })
 }
