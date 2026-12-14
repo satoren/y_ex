@@ -1,5 +1,4 @@
 use rustler::{Atom, Decoder, Encoder, Env, NifResult, NifStruct, NifUnitEnum, ResourceArc, Term};
-use serde::{Deserialize as _, Serialize as _};
 use yrs::updates::encoder::Encode;
 use yrs::{Assoc, IndexedSequence, StickyIndex};
 
@@ -14,21 +13,18 @@ impl StickyIndexRef {
     }
 }
 
+// The `reference` field of `%Yex.StickyIndex{}` holds the yrs v1 binary encoding.
 impl Encoder for StickyIndexRef {
     fn encode<'b>(&self, env: Env<'b>) -> Term<'b> {
-        let mut s = flexbuffers::FlexbufferSerializer::new();
-
-        self.0.serialize(&mut s).expect("encode failed");
-        SliceIntoBinary::new(s.view()).encode(env)
+        SliceIntoBinary::new(self.0.encode_v1().as_slice()).encode(env)
     }
 }
 impl<'a> Decoder<'a> for StickyIndexRef {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         let bin = term.decode_as_binary()?;
-        let r =
-            flexbuffers::Reader::get_root(bin.as_slice()).map_err(|_e| rustler::Error::BadArg)?;
-        let hook = StickyIndex::deserialize(r).map_err(|_e| rustler::Error::BadArg)?;
-        Ok(StickyIndexRef::new(hook))
+        let index =
+            crate::wire::sticky_index_v1(bin.as_slice()).map_err(|_e| rustler::Error::BadArg)?;
+        Ok(StickyIndexRef::new(index))
     }
 }
 
@@ -187,7 +183,7 @@ fn sticky_index_assoc(sticky_index: NifStickyIndex) -> NifResult<i32> {
     Ok(assoc_value)
 }
 
-// Version 1: Flexbuffer format (default)
+// Version 1: yrs v1 binary encoding (default)
 #[rustler::nif]
 fn sticky_index_encode_v1(env: Env<'_>, sticky_index: NifStickyIndex) -> NifResult<Term<'_>> {
     let binary = sticky_index.reference.0.encode_v1();
@@ -210,7 +206,7 @@ fn sticky_index_decode_v1(
     })
 }
 
-// Version 2: JSON format
+// Version 2: yrs v2 binary encoding
 #[rustler::nif]
 fn sticky_index_encode_v2(env: Env<'_>, sticky_index: NifStickyIndex) -> NifResult<Term<'_>> {
     let binary = sticky_index.reference.0.encode_v2();
