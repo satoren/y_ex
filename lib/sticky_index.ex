@@ -44,7 +44,7 @@ defmodule Yex.StickyIndex do
 
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: reference(),
+          reference: binary(),
           assoc: :before | :after
         }
 
@@ -89,7 +89,7 @@ defmodule Yex.StickyIndex do
   end
 
   @doc """
-  Encodes a StickyIndex to binary format using flexbuffer encoding (v1 - default).
+  Encodes a StickyIndex to binary format using the Yjs v1 encoding (default).
 
   This provides a compact binary representation suitable for storage or transmission.
   The encoded binary can be decoded using `decode/2` or `decode_v1/2`.
@@ -100,7 +100,7 @@ defmodule Yex.StickyIndex do
   end
 
   @doc """
-  Encodes a StickyIndex to binary flexbuffer format (v1).
+  Encodes a StickyIndex to binary format using the Yjs v1 encoding.
   """
   @spec encode_v1(t) :: {:ok, binary()} | {:error, term()}
   def encode_v1(%__MODULE__{doc: doc} = sticky_index) do
@@ -108,10 +108,9 @@ defmodule Yex.StickyIndex do
   end
 
   @doc """
-  Encodes a StickyIndex to JSON string format (v2).
+  Encodes a StickyIndex to binary format using the Yjs v2 encoding.
 
-  This provides a JSON string representation of the StickyIndex suitable for
-  interoperability with other systems.
+  For a JSON representation, use `to_json/1`.
   """
   @spec encode_v2(t) :: {:ok, binary()} | {:error, term()}
   def encode_v2(%__MODULE__{doc: doc} = sticky_index) do
@@ -132,7 +131,7 @@ defmodule Yex.StickyIndex do
   end
 
   @doc """
-  Decodes a StickyIndex from binary flexbuffer format (v1).
+  Decodes a StickyIndex from the Yjs v1 binary encoding.
 
   Returns `{:error, {:encoding_exception, message}}` when `binary` cannot be decoded.
   """
@@ -142,7 +141,7 @@ defmodule Yex.StickyIndex do
   end
 
   @doc """
-  Decodes a StickyIndex from JSON string format (v2).
+  Decodes a StickyIndex from the Yjs v2 binary encoding.
 
   This reverses the encoding done by `encode_v2/1`. The Doc is required to associate
   the decoded StickyIndex with its document context.

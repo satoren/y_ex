@@ -12,6 +12,25 @@ the commit history.
 
 ## [Unreleased]
 
+### Changed
+
+- The `reference` field of `%Yex.StickyIndex{}` now holds the Yjs v1 binary
+  encoding instead of a FlexBuffers encoding, and the `flexbuffers` and `serde`
+  crates are no longer dependencies. `StickyIndex.encode/1`, `encode_v1/1`,
+  `encode_v2/1` and their decoders are unchanged. A `%Yex.StickyIndex{}` struct
+  saved as an Erlang term by an earlier version can no longer be used; store
+  the output of `StickyIndex.encode/1` instead.
+
+### Fixed
+
+- `StickyIndex.decode/2`, `decode_v1/2` and `decode_v2/2` set `assoc` to
+  `:after` whatever the encoded index held, so a `:before` index came back
+  with `assoc: :after` and `StickyIndex.assoc/1` returned `0`. They now keep
+  the encoded association.
+- The `Yex.StickyIndex` docs described the v1 encoding as FlexBuffers and the
+  v2 encoding as JSON; both are the Yjs binary encodings. The `reference` type
+  is now `binary()`.
+
 ## [0.14.0] - 2026-12-03
 
 ### Breaking
