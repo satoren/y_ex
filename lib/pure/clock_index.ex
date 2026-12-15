@@ -1,0 +1,125 @@
+defmodule Yex.Pure.ClockIndex do
+  @moduledoc false
+  # Ordered set of the struct start clocks of one client, tuned for how a CRDT
+  # store grows: starts arrive mostly in ascending order and the main query is
+  # "which struct contains this clock" (the largest start <= clock).
+  #
+  # Starts are grouped in buckets of 64 clocks: a map from bucket to its starts
+  # (descending list), plus a gb_tree of the non-empty buckets for predecessor
+  # search. Appending a start is a list prepend; the tree changes only when a
+  # bucket becomes non-empty or empty, so it sees far fewer rebalances than a
+  # tree holding every start.
+
+  import Bitwise
+
+  @shift 6
+
+  @type t :: {:gb_trees.tree(), %{non_neg_integer() => [non_neg_integer()]}}
+
+  def new, do: {:gb_trees.empty(), %{}}
+
+  def empty?({_tree, buckets}), do: map_size(buckets) == 0
+
+  @doc "Adds a start known to be absent."
+  def insert({tree, buckets}, k) do
+    b = k >>> @shift
+
+    case buckets do
+      %{^b => list} -> {tree, Map.put(buckets, b, insert_desc(list, k))}
+      _ -> {:gb_trees.insert(-b, true, tree), Map.put(buckets, b, [k])}
+    end
+  end
+
+  defp insert_desc([h | _] = l, k) when k > h, do: [k | l]
+  defp insert_desc([k | _] = l, k), do: l
+  defp insert_desc([h | t], k), do: [h | insert_desc(t, k)]
+  defp insert_desc([], k), do: [k]
+
+  def delete({tree, buckets} = idx, k) do
+    b = k >>> @shift
+
+    case buckets do
+      %{^b => list} ->
+        case List.delete(list, k) do
+          [] -> {:gb_trees.delete_any(-b, tree), Map.delete(buckets, b)}
+          l -> {tree, Map.put(buckets, b, l)}
+        end
+
+      _ ->
+        idx
+    end
+  end
+
+  @doc "Largest start <= k, or nil."
+  def floor({tree, buckets}, k) do
+    b = k >>> @shift
+
+    found =
+      case buckets do
+        %{^b => list} -> first_le(list, k)
+        _ -> nil
+      end
+
+    found || prev_bucket_max(tree, buckets, b)
+  end
+
+  defp first_le([h | _], k) when h <= k, do: h
+  defp first_le([_ | t], k), do: first_le(t, k)
+  defp first_le([], _k), do: nil
+
+  defp prev_bucket_max(_tree, _buckets, 0), do: nil
+
+  defp prev_bucket_max(tree, buckets, b) do
+    case :gb_trees.next(:gb_trees.iterator_from(-(b - 1), tree)) do
+      {negb, _, _} -> hd(Map.fetch!(buckets, -negb))
+      :none -> nil
+    end
+  end
+
+  @doc "Smallest start, or nil."
+  def min({tree, buckets}) do
+    if :gb_trees.is_empty(tree) do
+      nil
+    else
+      {negb, _} = :gb_trees.largest(tree)
+      List.last(Map.fetch!(buckets, -negb))
+    end
+  end
+
+  @doc """
+  Folds over the starts in descending order, beginning with the largest start
+  <= `upper` (`nil` = from the largest). `fun` returns {:cont, acc} | {:halt, acc}.
+  """
+  def fold_desc({tree, buckets}, upper, acc, fun) do
+    iter =
+      if upper == nil,
+        do: :gb_trees.iterator(tree),
+        else: :gb_trees.iterator_from(-(upper >>> @shift), tree)
+
+    walk(:gb_trees.next(iter), buckets, upper, acc, fun)
+  end
+
+  defp walk(:none, _buckets, _upper, acc, _fun), do: acc
+
+  defp walk({negb, _, iter}, buckets, upper, acc, fun) do
+    list = Map.fetch!(buckets, -negb)
+    list = if upper == nil, do: list, else: Enum.drop_while(list, &(&1 > upper))
+
+    case fold_list(list, acc, fun) do
+      {:halt, acc} -> acc
+      {:cont, acc} -> walk(:gb_trees.next(iter), buckets, nil, acc, fun)
+    end
+  end
+
+  defp fold_list([], acc, _fun), do: {:cont, acc}
+
+  defp fold_list([k | t], acc, fun) do
+    case fun.(k, acc) do
+      {:cont, acc} -> fold_list(t, acc, fun)
+      halt -> halt
+    end
+  end
+
+  @doc "All starts, ascending."
+  def to_list(idx), do: fold_desc(idx, nil, [], fn k, acc -> {:cont, [k | acc]} end)
+end

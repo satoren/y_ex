@@ -1377,7 +1377,7 @@ defmodule Yex.UndoManagerTest do
       refute UndoManager.can_undo?(undo_manager)
     end
 
-    test "creating a manager while another process opens transactions raises instead of panicking" do
+    test "creating a manager while another process opens transactions succeeds" do
       doc = Doc.new()
       text = Doc.get_text(doc, "text")
       Text.insert(text, 0, String.duplicate("a", 10_000))
@@ -1412,10 +1412,9 @@ defmodule Yex.UndoManagerTest do
       reader_ref = Process.monitor(reader)
       Process.exit(reader, :kill)
       assert_receive {:DOWN, ^reader_ref, :process, ^reader, :killed}, 5_000
-      assert Enum.all?(results, &(match?({:ok, _}, &1) or &1 == :busy))
-      # The reader only opens read transactions, which do not block the read that resolves
-      # the scope, so every :busy came from the observer registration in `attach`.
-      assert :busy in results
+      # The document process runs one request at a time, so creating a manager never
+      # races the reader's transactions.
+      assert Enum.all?(results, &match?({:ok, _}, &1))
 
       {:ok, undo_manager} = UndoManager.new(doc, text)
       Text.insert(text, 0, "b")
