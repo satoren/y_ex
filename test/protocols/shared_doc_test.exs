@@ -977,6 +977,18 @@ defmodule Yex.Sync.SharedDocTest do
       end
     end
 
+    defmodule TimedFlushPersistence do
+      @behaviour Yex.Sync.SharedDoc.PersistenceBehaviour
+
+      def bind(test_pid, _doc_name, _doc), do: test_pid
+
+      def flush(test_pid, _doc_name, doc) do
+        flushed_at = System.monotonic_time()
+        send(test_pid, {:flushed, Doc.get_array(doc, "array") |> Array.to_json(), flushed_at})
+        test_pid
+      end
+    end
+
     defmodule FailingFlushPersistence do
       @behaviour Yex.Sync.SharedDoc.PersistenceBehaviour
 
@@ -1050,19 +1062,32 @@ defmodule Yex.Sync.SharedDocTest do
     end
 
     test "flushes a change once flush_interval has passed" do
-      pid = start_flushing(100)
+      {:ok, pid} =
+        SharedDoc.start_link(
+          doc_name: random_docname(),
+          persistence: {TimedFlushPersistence, self()},
+          flush_interval: 100
+        )
+
+      :ok = SharedDoc.observe(pid)
+      sent_at = System.monotonic_time()
       push(pid, "a")
 
-      refute_receive {:flushed, _}, 50
-      assert_receive {:flushed, ["a"]}, 500
+      assert_receive {:flushed, ["a"], flushed_at}, 1_000
+      assert System.convert_time_unit(flushed_at - sent_at, :native, :millisecond) >= 100
     end
 
     test "flushes the changes of an interval together" do
       pid = start_flushing(100)
+
+      # Suspend SharedDoc while queuing both casts so they land in the same
+      # flush interval even if the test process is paused between pushes.
+      :sys.suspend(pid)
       push(pid, "a")
       push(pid, "b")
+      :sys.resume(pid)
 
-      assert_receive {:flushed, data}, 500
+      assert_receive {:flushed, data}, 1_000
       assert Enum.sort(data) == ["a", "b"]
       refute_receive {:flushed, _}, 200
     end
