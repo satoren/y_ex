@@ -468,13 +468,20 @@ defmodule Yex.DocServer.Worker do
 
       {_throttle, {added, updated, removed, pending_origin}} ->
         {added, updated, removed} = merge_awareness_event(added, updated, removed, change)
-        next_origin = if pending_origin in [:none, origin], do: origin, else: :mixed
+
+        next_origin =
+          case pending_origin do
+            :empty -> {:single, origin}
+            {:single, ^origin} -> {:single, origin}
+            _ -> :mixed
+          end
+
         Process.put(@awareness_pending, {added, updated, removed, next_origin})
         {:noreply, state}
 
       {throttle, nil} ->
         Process.send_after(self(), @awareness_flush, throttle)
-        empty = {MapSet.new(), MapSet.new(), MapSet.new(), :none}
+        empty = {MapSet.new(), MapSet.new(), MapSet.new(), :empty}
         Process.put(@awareness_pending, empty)
         module.handle_awareness_update(state.awareness, change, origin, state)
     end
@@ -496,7 +503,12 @@ defmodule Yex.DocServer.Worker do
         removed: MapSet.to_list(removed)
       }
 
-      resolved_origin = if origin in [:mixed, :none], do: nil, else: origin
+      resolved_origin =
+        case origin do
+          {:single, single_origin} -> single_origin
+          _ -> nil
+        end
+
       module.handle_awareness_update(state.awareness, event, resolved_origin, state)
     else
       {:noreply, state}
@@ -520,11 +532,11 @@ defmodule Yex.DocServer.Worker do
     end)
   end
 
-  defp track_awareness_origin(origin, %{added: added, removed: removed}) do
+  defp track_awareness_origin(origin, %{added: added, updated: updated, removed: removed}) do
     origin_clients =
       Process.get(@awareness_origin_clients, %{})
       |> prune_removed_clients(removed)
-      |> add_origin_clients(origin, added)
+      |> add_origin_clients(origin, added ++ updated)
 
     Process.put(@awareness_origin_clients, origin_clients)
     sync_awareness_monitors(origin_clients)

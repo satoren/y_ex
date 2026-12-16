@@ -1432,5 +1432,70 @@ defmodule Yex.DocServerTest do
       assert Map.has_key?(states, id1)
       refute Map.has_key?(states, id2)
     end
+
+    test "awareness_throttle does not collide with :none or :mixed origins" do
+      {:ok, pid} =
+        DocServerAwarenessLifecycleModule.start_link(
+          assigns: %{test_process: self()},
+          awareness_throttle: 100
+        )
+
+      {:ok, aw1} = Yex.Awareness.new(Doc.new())
+      {:ok, aw2} = Yex.Awareness.new(Doc.new())
+      id1 = Yex.Awareness.client_id(aw1)
+      id2 = Yex.Awareness.client_id(aw2)
+
+      while_suspended(pid, fn ->
+        send_cursor(pid, aw1, "1", :none)
+        send_cursor(pid, aw1, "2", :none)
+      end)
+
+      assert_receive {:awareness_update, %{added: [^id1]}, :none, _}
+      assert_receive {:awareness_update, %{updated: [^id1]}, :none, _}, 500
+
+      while_suspended(pid, fn ->
+        send_cursor(pid, aw1, "3", :mixed)
+        send_cursor(pid, aw1, "4", :mixed)
+      end)
+
+      assert_receive {:awareness_update, %{updated: [^id1]}, :mixed, _}
+      assert_receive {:awareness_update, %{updated: [^id1]}, :mixed, _}, 500
+
+      while_suspended(pid, fn ->
+        send_cursor(pid, aw1, "5", :none)
+        send_cursor(pid, aw1, "6", :none)
+        send_cursor(pid, aw2, "a", :client_a)
+      end)
+
+      assert_receive {:awareness_update, %{updated: [^id1]}, :none, _}
+      assert_receive {:awareness_update, %{added: [^id2], updated: [^id1]}, nil, _}, 500
+    end
+
+    test "remove_awareness_by_origin/2 still removes clients restored after a prior removal" do
+      {:ok, pid} =
+        DocServerAwarenessLifecycleModule.start_link(assigns: %{test_process: self()})
+
+      {:ok, aw} = Yex.Awareness.new(Doc.new())
+      id = Yex.Awareness.client_id(aw)
+
+      send_cursor(pid, aw, "1", :client_a)
+      assert_receive {:awareness_update, %{added: [^id]}, :client_a, _}
+
+      :ok = GenServer.call(pid, {:remove_origin, :client_a})
+      assert_receive {:awareness_update, %{removed: [^id]}, nil, states}, 500
+      refute Map.has_key?(states, id)
+
+      # Advance past the removal clock so yrs restores the client (emitting `updated`, not `added`)
+      send_cursor(pid, aw, "2", :client_a)
+      send_cursor(pid, aw, "3", :client_a)
+
+      assert_receive {:awareness_update, %{updated: [^id]}, :client_a,
+                      %{^id => %{"cursor" => "3"}}},
+                     500
+
+      :ok = GenServer.call(pid, {:remove_origin, :client_a})
+      assert_receive {:awareness_update, %{removed: [^id]}, nil, states2}, 500
+      refute Map.has_key?(states2, id)
+    end
   end
 end
