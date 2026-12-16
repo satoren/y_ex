@@ -17,6 +17,7 @@ defmodule Yex.Sync.SharedDoc do
   @auto_exit_check {__MODULE__, :auto_exit_check}
   @delayed_auto_exit {__MODULE__, :delayed_auto_exit}
   @awareness_flush {__MODULE__, :awareness_flush}
+  @flush {__MODULE__, :flush}
 
   @typedoc """
   Launch Parameters
@@ -27,6 +28,7 @@ defmodule Yex.Sync.SharedDoc do
     * `:auto_exit_timeout` - With `:auto_exit`, how long (in milliseconds) to wait for the first observer after start before terminating. Defaults to 5000. `:infinity` disables this check.
     * `:auto_exit_delay` - With `:auto_exit`, how long (in milliseconds) to wait after the last observer left before terminating. An observer joining in the meantime cancels it, which avoids reloading the document when a client reconnects. Defaults to 0: terminate immediately.
     * `:awareness_throttle` - Window (in milliseconds) in which awareness updates are batched. The first update is broadcast immediately; the clients updated during the following window are then broadcast together in a single message. This bounds the number of messages when clients move their cursor quickly. Defaults to 0: every update is broadcast immediately.
+    * `:flush_interval` - With a persistence implementing `c:PersistenceBehaviour.flush/3`, how long (in milliseconds) a change to the document waits before `flush/3` is called. The changes made in the meantime are flushed together, and nothing is flushed while the document does not change. Changes still pending are flushed when the SharedDoc stops; pass `trap_exit: true` so this also runs on a supervisor's shutdown (within the child's `:shutdown` timeout). Defaults to `nil`: `flush/3` is never called.
     * `:trap_exit` - Trap exit signals, so that `terminate/2`, and with it the persistence's `unbind/3`, also runs when the SharedDoc is shut down by its supervisor, for example when the application stops. Without it, the shutdown kills the process and `unbind/3` is not called. Exits of linked processes keep their usual effect: a normal exit is ignored, any other stops the SharedDoc with the same reason. However, a SharedDoc started with `start_link` then also stops when its parent process exits normally. Defaults to `false`.
     * `:doc_option` - Options for the document.
 
@@ -38,6 +40,7 @@ defmodule Yex.Sync.SharedDoc do
           | {:auto_exit_timeout, timeout()}
           | {:auto_exit_delay, non_neg_integer()}
           | {:awareness_throttle, non_neg_integer()}
+          | {:flush_interval, pos_integer() | nil}
           | {:trap_exit, boolean()}
           | {:doc_option, Yex.Doc.Options.t()}
 
@@ -170,6 +173,8 @@ defmodule Yex.Sync.SharedDoc do
           delayed_auto_exit: nil,
           awareness_throttle: Keyword.get(option, :awareness_throttle, 0),
           awareness_pending: nil,
+          flush_interval: Keyword.get(option, :flush_interval),
+          flush_scheduled: false,
           observer_process: %{},
           origin_client_map: %{}
         }
@@ -307,6 +312,31 @@ defmodule Yex.Sync.SharedDoc do
     {:noreply, assign(state, :awareness_pending, nil)}
   end
 
+  # A failing flush, say a storage outage, must not stop the document: it is
+  # logged and retried after another interval.
+  def handle_info(@flush, state) do
+    case safe_flush(state) do
+      {:ok, persistence_state} ->
+        {:noreply, assign(state, %{persistence_state: persistence_state, flush_scheduled: false})}
+
+      :error ->
+        Process.send_after(self(), @flush, state.assigns.flush_interval)
+        {:noreply, state}
+    end
+  end
+
+  defp safe_flush(%{assigns: assigns} = state) do
+    {:ok, assigns.persistence.flush(assigns.persistence_state, assigns.doc_name, state.doc)}
+  catch
+    kind, reason ->
+      Logger.error(
+        "Failed to flush #{inspect(assigns.doc_name)}: " <>
+          Exception.format(kind, reason, __STACKTRACE__)
+      )
+
+      :error
+  end
+
   # An exit already pending is kept: a duplicate departure does not restart it.
   defp delay_auto_exit(%{assigns: %{delayed_auto_exit: ref}} = state) when ref != nil, do: state
 
@@ -413,6 +443,8 @@ defmodule Yex.Sync.SharedDoc do
         state
       end
 
+    state = schedule_flush(state)
+
     with {:ok, s} <- Sync.get_update(update),
          {:ok, message} <- Sync.message_encode({:sync, s}) do
       broadcast_to_users(message, origin, state)
@@ -424,10 +456,33 @@ defmodule Yex.Sync.SharedDoc do
     {:noreply, state}
   end
 
+  # Flushes once per interval at most, and only after a change.
+  defp schedule_flush(%{assigns: %{flush_interval: interval, flush_scheduled: false}} = state)
+       when is_integer(interval) and interval > 0 do
+    if function_exported?(state.assigns.persistence, :flush, 3) do
+      Process.send_after(self(), @flush, interval)
+      assign(state, :flush_scheduled, true)
+    else
+      state
+    end
+  end
+
+  defp schedule_flush(state), do: state
+
   @impl true
   def terminate(_reason, %{assigns: assigns} = state) do
+    # Changes still waiting for their flush are not lost on exit. A failing
+    # flush must not prevent unbind/3.
+    assigns =
+      with true <- assigns.flush_scheduled,
+           {:ok, persistence_state} <- safe_flush(state) do
+        %{assigns | persistence_state: persistence_state}
+      else
+        _ -> assigns
+      end
+
     if function_exported?(assigns.persistence, :unbind, 3) do
-      state.assigns.persistence.unbind(assigns.persistence_state, assigns.doc_name, state.doc)
+      assigns.persistence.unbind(assigns.persistence_state, assigns.doc_name, state.doc)
     end
 
     :ok
@@ -499,6 +554,41 @@ defmodule Yex.Sync.SharedDoc do
                 doc :: Doc.t()
               ) :: term()
 
-    @optional_callbacks update_v1: 4, unbind: 3
+    @doc """
+    Invoked periodically while the document changes, with the `:flush_interval`
+    launch parameter: at most once per interval, and only if the document
+    changed since the previous call.
+
+    Use it to save the document regularly instead of only at `unbind/3`. Changes
+    still waiting for their flush when the SharedDoc stops are flushed before
+    `unbind/3`, which is still invoked on exit. To also run that final flush
+    when the SharedDoc is shut down by its supervisor, start SharedDoc with
+    `trap_exit: true`, and make sure the child's `:shutdown` timeout (5000ms by
+    default) leaves enough time for both `flush/3` and `unbind/3`.
+
+    A periodic flush that raises, throws or exits is logged and retried after
+    another interval; the SharedDoc keeps running. The final flush, when the
+    SharedDoc stops, is not retried: its failure is logged and `unbind/3` is
+    invoked with the state from before that flush.
+
+    `flush/3` runs in the SharedDoc process, so a process it links to keeps the
+    effect of a link: if it crashes, the SharedDoc stops, even when `flush/3`
+    caught the error. To have such failures retried, run the work with
+    `Task.Supervisor.async_nolink/3` rather than `Task.async/1`.
+
+    ## Examples save the state to the filesystem
+        def flush(state, doc_name, doc) do
+          path = "path/to/" <> doc_name
+
+          # Written aside then renamed: a process killed mid-write, say past
+          # the shutdown timeout, leaves the previous save intact.
+          File.write!(path <> ".tmp", Yex.encode_state_as_update!(doc))
+          File.rename!(path <> ".tmp", path)
+          state
+        end
+    """
+    @callback flush(state :: term(), doc_name :: String.t(), doc :: Doc.t()) :: term()
+
+    @optional_callbacks update_v1: 4, unbind: 3, flush: 3
   end
 end
