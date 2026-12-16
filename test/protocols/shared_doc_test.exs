@@ -964,4 +964,260 @@ defmodule Yex.Sync.SharedDocTest do
       assert next_notification() == :unbind
     end
   end
+
+  describe "observe/2 read_only and awareness options" do
+    test "read_only: true receives updates and syncs, allows awareness, and drops incoming edits" do
+      {:ok, pid} = SharedDoc.start_link(doc_name: random_docname(), auto_exit: false)
+      test_pid = self()
+
+      writer =
+        Task.async(fn ->
+          SharedDoc.observe(pid)
+          send(test_pid, :writer_ready)
+
+          receive do
+            :write ->
+              doc = Doc.new()
+              Doc.get_array(doc, "array") |> Array.insert(0, "from_writer")
+              {:ok, update} = Yex.encode_state_as_update(doc)
+
+              SharedDoc.send_yjs_message(
+                pid,
+                Sync.message_encode!({:sync, {:sync_update, update}})
+              )
+
+              :ok
+          end
+        end)
+
+      assert_receive :writer_ready
+
+      # Observe as read-only (awareness enabled by default)
+      :ok = SharedDoc.observe(pid, read_only: true)
+
+      # Attempt to write via both sync_step2 and sync_update
+      local_doc = Doc.new()
+      Doc.get_array(local_doc, "array") |> Array.insert(0, "from_reader")
+      {:ok, blocked_update} = Yex.encode_state_as_update(local_doc)
+
+      :ok =
+        SharedDoc.send_yjs_message(
+          pid,
+          Sync.message_encode!({:sync, {:sync_step2, blocked_update}})
+        )
+
+      :ok =
+        SharedDoc.send_yjs_message(
+          pid,
+          Sync.message_encode!({:sync, {:sync_update, blocked_update}})
+        )
+
+      # Reader can still publish awareness
+      {:ok, reader_awareness} = Awareness.new(Doc.new())
+      Awareness.set_local_state(reader_awareness, %{"name" => "reader"})
+      {:ok, awareness_update} = Awareness.encode_update(reader_awareness)
+
+      :ok = SharedDoc.send_yjs_message(pid, Sync.message_encode!({:awareness, awareness_update}))
+
+      # Writer writes and reader receives the document update
+      send(writer.pid, :write)
+      Task.await(writer)
+
+      assert_receive {:yjs, reply, ^pid}
+      assert {:ok, {:sync, {:sync_update, _}}} = Sync.message_decode(reply)
+
+      assert SharedDoc.get_doc(pid) |> Doc.get_array("array") |> Array.to_json() == [
+               "from_writer"
+             ]
+
+      # Awareness from reader was accepted
+      assert {:ok, [<<1>> <> _]} = SharedDoc.process_message_v1(pid, <<3>>, self())
+    end
+
+    test "awareness: false receives document updates, omits awareness on sync and query, and drops awareness in both directions" do
+      {:ok, pid} = SharedDoc.start_link(doc_name: random_docname(), auto_exit: false)
+      test_pid = self()
+
+      # Start an awareness-enabled editor that publishes its awareness
+      editor =
+        Task.async(fn ->
+          SharedDoc.observe(pid)
+          {:ok, aw} = Awareness.new(Doc.new())
+          Awareness.set_local_state(aw, %{"name" => "editor"})
+          {:ok, aw_update} = Awareness.encode_update(aw)
+          SharedDoc.send_yjs_message(pid, Sync.message_encode!({:awareness, aw_update}))
+          _ = :sys.get_state(pid)
+          send(test_pid, :editor_awareness_set)
+
+          receive do
+            :send_more ->
+              Awareness.set_local_state(aw, %{"name" => "editor_moved"})
+              {:ok, moved} = Awareness.encode_update(aw)
+              SharedDoc.send_yjs_message(pid, Sync.message_encode!({:awareness, moved}))
+
+              doc = Doc.new()
+              Doc.get_array(doc, "array") |> Array.insert(0, "visible")
+              {:ok, diff} = Yex.encode_state_as_update(doc)
+              SharedDoc.send_yjs_message(pid, Sync.message_encode!({:sync, {:sync_update, diff}}))
+              _ = :sys.get_state(pid)
+              send(test_pid, :editor_done)
+
+              receive do
+                :stop -> :ok
+              end
+          end
+        end)
+
+      assert_receive :editor_awareness_set
+
+      # Public observer without awareness
+      :ok = SharedDoc.observe(pid, read_only: true, awareness: false)
+
+      # start_sync returns step2 and step1, never awareness
+      {:ok, step1} = Sync.get_sync_step1(Doc.new())
+      :ok = SharedDoc.start_sync(pid, Sync.message_encode!({:sync, step1}))
+
+      assert_receive {:yjs, <<0, 1>> <> _, ^pid}
+      assert_receive {:yjs, <<0, 0>> <> _, ^pid}
+      refute_received {:yjs, <<1>> <> _, ^pid}
+
+      # query_awareness returns nothing
+      :ok = SharedDoc.send_yjs_message(pid, <<3>>)
+      refute_received {:yjs, <<1>> <> _, ^pid}
+
+      # Incoming awareness from awareness: false observer is dropped
+      {:ok, public_aw} = Awareness.new(Doc.new())
+      Awareness.set_local_state(public_aw, %{"name" => "public"})
+      {:ok, public_aw_update} = Awareness.encode_update(public_aw)
+      :ok = SharedDoc.send_yjs_message(pid, Sync.message_encode!({:awareness, public_aw_update}))
+
+      # Live awareness broadcast from editor is skipped; document update is delivered
+      send(editor.pid, :send_more)
+      assert_receive :editor_done
+
+      assert_receive {:yjs, <<0, 2>> <> _, ^pid}
+      refute_received {:yjs, <<1>> <> _, ^pid}
+
+      # Only the editor's awareness exists on the server
+      assert {:ok, [<<1>> <> _ = aw_msg]} =
+               SharedDoc.process_message_v1(pid, <<3>>, editor.pid)
+
+      {:ok, {:awareness, raw_aw}} = Sync.message_decode(aw_msg)
+      {:ok, check_aw} = Awareness.new(Doc.new())
+      Awareness.apply_update(check_aw, raw_aw)
+      states = Awareness.get_states(check_aw) |> Map.values()
+      assert states == [%{"name" => "editor_moved"}]
+
+      send(editor.pid, :stop)
+      Task.await(editor)
+    end
+
+    test "re-calling observe/2 updates permissions in place and clears awareness when disabled" do
+      {:ok, pid} = SharedDoc.start_link(doc_name: random_docname(), auto_exit: false)
+      test_pid = self()
+
+      # Peer observing awareness to verify removal notification
+      peer =
+        Task.async(fn ->
+          SharedDoc.observe(pid)
+          send(test_pid, :peer_ready)
+
+          receive do
+            {:yjs, <<1>> <> _ = first_aw, ^pid} ->
+              send(test_pid, {:peer_aw, :added, first_aw})
+
+              receive do
+                {:yjs, <<1>> <> _ = second_aw, ^pid} ->
+                  send(test_pid, {:peer_aw, :removed, second_aw})
+              end
+          end
+        end)
+
+      assert_receive :peer_ready
+
+      # Start as full writer with awareness
+      :ok = SharedDoc.observe(pid)
+      initial_ref = :sys.get_state(pid).assigns.observer_process[self()].monitor_ref
+
+      doc1 = Doc.new()
+      Doc.get_array(doc1, "array") |> Array.insert(0, "initial")
+      {:ok, u1} = Yex.encode_state_as_update(doc1)
+      :ok = SharedDoc.send_yjs_message(pid, Sync.message_encode!({:sync, {:sync_update, u1}}))
+
+      {:ok, aw} = Awareness.new(Doc.new())
+      Awareness.set_local_state(aw, %{"name" => "alice"})
+      {:ok, aw_update} = Awareness.encode_update(aw)
+      :ok = SharedDoc.send_yjs_message(pid, Sync.message_encode!({:awareness, aw_update}))
+
+      assert_receive {:peer_aw, :added, _}
+
+      # Downgrade in place to read_only: true, awareness: false
+      :ok = SharedDoc.observe(pid, read_only: true, awareness: false)
+
+      # Peer receives awareness removal for alice
+      assert_receive {:peer_aw, :removed, _}
+      Task.await(peer)
+
+      # Subsequent edit from downgraded client is dropped
+      doc2 = Doc.new()
+      Doc.get_array(doc2, "array") |> Array.insert(0, "after_downgrade")
+      {:ok, u2} = Yex.encode_state_as_update(doc2)
+      :ok = SharedDoc.send_yjs_message(pid, Sync.message_encode!({:sync, {:sync_update, u2}}))
+      _ = :sys.get_state(pid)
+
+      assert SharedDoc.get_doc(pid) |> Doc.get_array("array") |> Array.to_json() == ["initial"]
+
+      # Wait for SharedDoc to process peer's :DOWN, then verify monitor reuse for self()
+      wait_until(fn ->
+        not Map.has_key?(:sys.get_state(pid).assigns.observer_process, peer.pid)
+      end)
+
+      observers = :sys.get_state(pid).assigns.observer_process
+      assert map_size(observers) == 1
+      assert observers[self()].monitor_ref == initial_ref
+    end
+
+    test "disabling awareness again after re-enabling clears restored awareness client" do
+      {:ok, pid} = SharedDoc.start_link(doc_name: random_docname(), auto_exit: false)
+      :ok = SharedDoc.observe(pid)
+
+      {:ok, aw} = Awareness.new(Doc.new())
+      client_id = Awareness.client_id(aw)
+
+      send_aw = fn name ->
+        Awareness.set_local_state(aw, %{"name" => name})
+        {:ok, update} = Awareness.encode_update(aw, [client_id])
+        :ok = SharedDoc.send_yjs_message(pid, Sync.message_encode!({:awareness, update}))
+      end
+
+      send_aw.("alice")
+
+      wait_until(fn ->
+        Map.has_key?(Awareness.get_states(:sys.get_state(pid).awareness), client_id)
+      end)
+
+      # First disable removes the client
+      :ok = SharedDoc.observe(pid, awareness: false)
+
+      wait_until(fn ->
+        not Map.has_key?(Awareness.get_states(:sys.get_state(pid).awareness), client_id)
+      end)
+
+      # Re-enable and publish past the removal clock (yrs emits `updated`, not `added`)
+      :ok = SharedDoc.observe(pid, awareness: true)
+      send_aw.("alice-2")
+      send_aw.("alice-3")
+
+      wait_until(fn ->
+        Awareness.get_states(:sys.get_state(pid).awareness)[client_id] == %{"name" => "alice-3"}
+      end)
+
+      # Second disable still removes the restored client
+      :ok = SharedDoc.observe(pid, awareness: false)
+
+      wait_until(fn ->
+        not Map.has_key?(Awareness.get_states(:sys.get_state(pid).awareness), client_id)
+      end)
+    end
+  end
 end

@@ -41,24 +41,47 @@ defmodule Yex.Sync.SharedDoc do
           | {:trap_exit, boolean()}
           | {:doc_option, Yex.Doc.Options.t()}
 
+  @typedoc """
+  Options for `observe/2`.
+
+    * `:read_only` - when `true`, document updates (`sync_step2` and
+      `sync_update`) sent by this process are ignored; the process still
+      receives document updates and syncs via `sync_step1`. Defaults to `false`.
+    * `:awareness` - when `false`, this process neither receives awareness
+      updates (live or in `sync_step1` / `query_awareness` replies) nor can
+      it publish awareness updates. Defaults to `true`.
+
+  """
+  @type observe_option :: {:read_only, boolean()} | {:awareness, boolean()}
+  @type observe_options :: [observe_option()]
+
   @doc """
   Send a message to the SharedDoc process.
-  message mus be represented in the Yjs protocol default format.
+  message must be represented in the Yjs protocol default format.
   type supports sync and awareness.
+
+  Accepts optional `Yex.DocServer.message_options()` (`:read_only`,
+  `:awareness`), combined with any options registered via `observe/2`
+  (the stricter setting wins).
   """
-  @spec send_yjs_message(GenServer.server(), binary()) :: :ok | {:error, term()}
-  def send_yjs_message(server, message) when is_binary(message) do
-    process_message_v1(server, message, self())
+  @spec send_yjs_message(GenServer.server(), binary(), Yex.DocServer.message_options()) ::
+          :ok | {:error, term()}
+  def send_yjs_message(server, message, opts \\ []) when is_binary(message) do
+    process_message_v1(server, message, self(), opts)
     |> handle_process_message_result(server)
   end
 
   @doc """
   Start the initial state exchange.
 
+  Accepts optional `Yex.DocServer.message_options()` (`:read_only`,
+  `:awareness`), combined with any options registered via `observe/2`
+  (the stricter setting wins).
   """
-  @spec start_sync(GenServer.server(), binary()) :: :ok | {:error, term()}
-  def start_sync(server, step1_message) do
-    process_message_v1(server, step1_message, self())
+  @spec start_sync(GenServer.server(), binary(), Yex.DocServer.message_options()) ::
+          :ok | {:error, term()}
+  def start_sync(server, step1_message, opts \\ []) do
+    process_message_v1(server, step1_message, self(), opts)
     |> handle_process_message_result(server)
   end
 
@@ -78,10 +101,16 @@ defmodule Yex.Sync.SharedDoc do
 
   @doc """
   Receive doc update notifications in the calling process.
+
+  Calling `observe/2` again for a process that is already observing updates its
+  options in place (for example, downgrading a writer to `read_only: true` or
+  disabling awareness, which also clears any awareness states previously
+  published by that process). Unspecified options reset to their defaults
+  (`read_only: false`, `awareness: true`).
   """
-  @spec observe(GenServer.server()) :: :ok
-  def observe(server) do
-    GenServer.call(server, {:observe, self()})
+  @spec observe(GenServer.server(), observe_options()) :: :ok
+  def observe(server, opts \\ []) do
+    GenServer.call(server, {:observe, self(), opts})
   end
 
   @doc """
@@ -188,14 +217,44 @@ defmodule Yex.Sync.SharedDoc do
   end
 
   @impl true
-  def handle_call({:observe, client}, _from, state) do
-    observer_process =
-      Map.put_new_lazy(state.assigns.observer_process, client, fn -> Process.monitor(client) end)
+  def message_options(origin, state) do
+    case Map.get(state.assigns.observer_process, origin) do
+      %{read_only: read_only, awareness: awareness} ->
+        [read_only: read_only, awareness: awareness]
+
+      nil ->
+        []
+    end
+  end
+
+  @impl true
+  def handle_call({:observe, client}, from, state),
+    do: handle_call({:observe, client, []}, from, state)
+
+  def handle_call({:observe, client, opts}, _from, state) do
+    read_only = Keyword.get(opts, :read_only, false)
+    awareness = Keyword.get(opts, :awareness, true)
+
+    ref =
+      case Map.get(state.assigns.observer_process, client) do
+        %{monitor_ref: existing_ref} -> existing_ref
+        nil -> Process.monitor(client)
+      end
+
+    entry = %{monitor_ref: ref, read_only: read_only, awareness: awareness}
+    observer_process = Map.put(state.assigns.observer_process, client, entry)
 
     state =
       state
       |> assign(:observer_process, observer_process)
       |> assign(:delayed_auto_exit, nil)
+
+    state =
+      if awareness do
+        state
+      else
+        remove_awareness_clients_by_origin(state, client)
+      end
 
     {:reply, :ok, state}
   end
@@ -244,10 +303,10 @@ defmodule Yex.Sync.SharedDoc do
   end
 
   defp do_remove_observer_process(client, state) do
-    {ref, observer_process} = Map.pop(state.assigns.observer_process, client)
+    {entry, observer_process} = Map.pop(state.assigns.observer_process, client)
 
-    if ref != nil do
-      Process.demonitor(ref)
+    if entry != nil do
+      Process.demonitor(entry.monitor_ref, [:flush])
     end
 
     assign(state, :observer_process, observer_process)
@@ -255,9 +314,14 @@ defmodule Yex.Sync.SharedDoc do
   end
 
   defp remove_awareness_clients_by_origin(state, origin) do
-    Awareness.remove_states(state.awareness, Map.get(state.assigns.origin_client_map, origin, []))
+    case Map.pop(state.assigns.origin_client_map, origin) do
+      {nil, _map} ->
+        state
 
-    assign(state, :origin_client_map, Map.delete(state.assigns.origin_client_map, origin))
+      {clients, origin_client_map} ->
+        Awareness.remove_states(state.awareness, clients)
+        assign(state, :origin_client_map, origin_client_map)
+    end
   end
 
   @impl true
@@ -364,7 +428,7 @@ defmodule Yex.Sync.SharedDoc do
   defp broadcast_awareness(awareness, clients, origin, state) do
     with {:ok, update} <- Awareness.encode_update(awareness, clients),
          {:ok, message} <- Sync.message_encode({:awareness, update}) do
-      broadcast_to_users(message, origin, state)
+      broadcast_awareness_to_users(message, origin, state)
     else
       error -> Logger.warning("Failed to broadcast awareness update: #{inspect(error)}")
     end
@@ -381,14 +445,15 @@ defmodule Yex.Sync.SharedDoc do
   defp update_origin_client_map(
          state,
          origin,
-         %{removed: removed, added: added, updated: _updated}
+         %{removed: removed, added: added, updated: updated}
        ) do
     # state.assigns.origin_client_map
     removed = MapSet.new(removed)
+    active = Enum.reject(Enum.uniq(added ++ updated), &MapSet.member?(removed, &1))
 
     origin_client_map =
-      Map.update(state.assigns.origin_client_map, origin, added, fn prev ->
-        (added ++ prev)
+      Map.update(state.assigns.origin_client_map, origin, active, fn prev ->
+        (active ++ prev)
         |> Enum.uniq()
         |> Enum.reject(&MapSet.member?(removed, &1))
       end)
@@ -435,8 +500,16 @@ defmodule Yex.Sync.SharedDoc do
 
   defp broadcast_to_users(message, origin, state) do
     state.assigns.observer_process
-    |> Enum.filter(fn {pid, _} -> pid != origin end)
-    |> Enum.each(fn {pid, _} ->
+    |> Enum.filter(fn {pid, _entry} -> pid != origin end)
+    |> Enum.each(fn {pid, _entry} ->
+      send(pid, {:yjs, message, self()})
+    end)
+  end
+
+  defp broadcast_awareness_to_users(message, origin, state) do
+    state.assigns.observer_process
+    |> Enum.filter(fn {pid, %{awareness: awareness}} -> awareness and pid != origin end)
+    |> Enum.each(fn {pid, _entry} ->
       send(pid, {:yjs, message, self()})
     end)
   end
