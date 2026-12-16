@@ -34,6 +34,21 @@ defmodule Yex.DocServer do
   @type option :: {:doc_option, Yex.Doc.Options.t()} | {:assigns, map()} | {term(), term()}
   @type options :: [option()]
 
+  @typedoc """
+  Per-message handling options for `c:process_message_v1/4` and
+  `c:message_options/2`.
+
+    * `:read_only` - when `true`, document updates (`sync_step2` and
+      `sync_update`) are ignored while `sync_step1` and awareness messages
+      are still processed. Defaults to `false`.
+    * `:awareness` - when `false`, awareness updates and `query_awareness`
+      are ignored, and awareness state is omitted from `sync_step1` replies.
+      Defaults to `true`.
+
+  """
+  @type message_option :: {:read_only, boolean()} | {:awareness, boolean()}
+  @type message_options :: [message_option()]
+
   @doc """
   Starts a `DocServer` process linked to the current process.
   """
@@ -53,14 +68,47 @@ defmodule Yex.DocServer do
             ) :: {:ok, pid()} | {:error, term()}
 
   @doc """
-  Interprets and processes v1 encode message.
+  Interprets and processes a v1 encoded message.
 
+  See `c:process_message_v1/4` for supported options.
   """
   @callback process_message_v1(
               server :: GenServer.server(),
               message :: binary(),
               origin :: term()
             ) :: :ok | {:ok, replies :: list(binary())} | {:error, term()}
+
+  @doc """
+  Interprets and processes a v1 encoded message with options.
+
+  ## Options
+
+    * `:read_only` - when `true`, `sync_step2` and `sync_update` messages are
+      dropped without modifying the document. Defaults to `false`.
+    * `:awareness` - when `false`, `awareness` and `query_awareness` messages
+      are ignored, and awareness state is omitted from `sync_step1` replies.
+      Defaults to `true`.
+
+  If the server module also implements `c:message_options/2`, the stricter
+  setting wins (`read_only: true` or `awareness: false`).
+  """
+  @callback process_message_v1(
+              server :: GenServer.server(),
+              message :: binary(),
+              origin :: term(),
+              opts :: message_options()
+            ) :: :ok | {:ok, replies :: list(binary())} | {:error, term()}
+
+  @doc """
+  Returns message-handling options for `origin`, enforced on the server side
+  before applying a message or encoding a reply.
+
+  Use this when permissions live in the server's state (for example, when a
+  client's role can be downgraded dynamically without a race window). When
+  combined with options passed to `c:process_message_v1/4`, the stricter
+  setting wins (`read_only: true` or `awareness: false`).
+  """
+  @callback message_options(origin :: term(), state :: State.t()) :: message_options()
 
   @doc """
   Handle document updates in v1 encoding format.
@@ -165,7 +213,8 @@ defmodule Yex.DocServer do
                       terminate: 2,
                       handle_update_v1: 4,
                       handle_awareness_change: 4,
-                      handle_awareness_update: 4
+                      handle_awareness_update: 4,
+                      message_options: 2
 
   defmacro __using__(opts \\ []) do
     quote do
@@ -195,10 +244,15 @@ defmodule Yex.DocServer do
         GenServer.start(Yex.DocServer.Worker, [{:module, __MODULE__} | arg], opt)
       end
 
-      @spec process_message_v1(GenServer.server(), binary(), term()) ::
+      @spec process_message_v1(
+              GenServer.server(),
+              binary(),
+              term(),
+              Yex.DocServer.message_options()
+            ) ::
               :ok | {:ok, [binary()]} | {:error, term()}
-      def process_message_v1(server, message, origin \\ nil) do
-        Yex.DocServer.Worker.process_message_v1(server, message, origin)
+      def process_message_v1(server, message, origin \\ nil, opts \\ []) do
+        Yex.DocServer.Worker.process_message_v1(server, message, origin, opts)
       end
 
       defoverridable child_spec: 1
