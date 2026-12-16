@@ -31,8 +31,43 @@ defmodule Yex.DocServer do
   """
   alias Yex.DocServer.State
 
-  @type option :: {:doc_option, Yex.Doc.Options.t()} | {:assigns, map()} | {term(), term()}
+  @typedoc """
+  Launch options for `Yex.DocServer`.
+
+    * `:doc_option` - options for creating the `Yex.Doc`.
+    * `:assigns` - initial assigns map on `Yex.DocServer.State`.
+    * `:awareness_throttle` - window in milliseconds during which
+      `c:handle_awareness_update/4` calls are batched. The first update invokes
+      the callback immediately; subsequent updates within the window are merged
+      and delivered in a single callback when the window closes (with `origin`
+      preserved if all updates in the window came from the same origin, or
+      `nil` if mixed). Defaults to `0` (no throttling).
+    * `:monitor_awareness_origins` - when `true`, any `pid` `origin` that adds
+      awareness client states is monitored automatically; when that process
+      exits, its awareness states are removed via `Yex.Awareness.remove_states/2`
+      and the internal `:DOWN` message is consumed without reaching
+      `c:handle_info/2`. Defaults to `false`.
+
+  """
+  @type option ::
+          {:doc_option, Yex.Doc.Options.t()}
+          | {:assigns, map()}
+          | {:awareness_throttle, non_neg_integer()}
+          | {:monitor_awareness_origins, boolean()}
+          | {term(), term()}
   @type options :: [option()]
+
+  @doc """
+  Removes all awareness states currently associated with `origin` in the
+  running `Yex.DocServer` process.
+
+  Must be called from inside a `Yex.DocServer` callback. If `origin` was
+  monitored via `:monitor_awareness_origins`, it is also demonitored.
+  """
+  @spec remove_awareness_by_origin(State.t(), term()) :: :ok
+  def remove_awareness_by_origin(%State{} = state, origin) do
+    Yex.DocServer.Worker.remove_awareness_by_origin(state, origin)
+  end
 
   @doc """
   Starts a `DocServer` process linked to the current process.

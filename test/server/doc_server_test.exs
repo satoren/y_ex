@@ -1250,4 +1250,187 @@ defmodule Yex.DocServerTest do
       assert_received {:conn, :usable}
     end
   end
+
+  defmodule DocServerAwarenessLifecycleModule do
+    use Yex.DocServer
+
+    @impl true
+    def init(_arg, state), do: {:ok, state}
+
+    @impl true
+    def handle_awareness_update(awareness, event, origin, state) do
+      send(
+        state.assigns.test_process,
+        {:awareness_update, event, origin, Yex.Awareness.get_states(awareness)}
+      )
+
+      {:noreply, state}
+    end
+
+    @impl true
+    def handle_call({:monitor_pid, target}, _from, state) do
+      ref = Process.monitor(target)
+      {:reply, ref, state}
+    end
+
+    def handle_call({:remove_origin, origin}, _from, state) do
+      Yex.DocServer.remove_awareness_by_origin(state, origin)
+      {:reply, :ok, state}
+    end
+
+    @impl true
+    def handle_info({:DOWN, ref, :process, pid, reason}, state) do
+      send(state.assigns.test_process, {:user_down, ref, pid, reason})
+      {:noreply, state}
+    end
+
+    def handle_info(_msg, state), do: {:noreply, state}
+  end
+
+  describe "awareness_throttle and monitor_awareness_origins on Yex.DocServer" do
+    defp send_cursor(server, awareness, cursor, origin) do
+      Yex.Awareness.set_local_state(awareness, %{"cursor" => cursor})
+      {:ok, update} = Yex.Awareness.encode_update(awareness, [Yex.Awareness.client_id(awareness)])
+
+      DocServerAwarenessLifecycleModule.process_message_v1(
+        server,
+        Sync.message_encode!({:awareness, update}),
+        origin
+      )
+    end
+
+    defp while_suspended(pid, fun) do
+      :sys.suspend(pid)
+
+      try do
+        fun.()
+      after
+        :sys.resume(pid)
+      end
+    end
+
+    test "awareness_throttle delivers the first update immediately and batches subsequent updates in the window" do
+      {:ok, pid} =
+        DocServerAwarenessLifecycleModule.start_link(
+          assigns: %{test_process: self()},
+          awareness_throttle: 100
+        )
+
+      {:ok, aw1} = Yex.Awareness.new(Doc.new())
+      id1 = Yex.Awareness.client_id(aw1)
+
+      while_suspended(pid, fn ->
+        send_cursor(pid, aw1, "1", :client_a)
+        send_cursor(pid, aw1, "2", :client_a)
+        send_cursor(pid, aw1, "3", :client_a)
+      end)
+
+      # First update arrives immediately with its origin
+      assert_receive {:awareness_update, %{added: [^id1]}, :client_a,
+                      %{^id1 => %{"cursor" => "1"}}}
+
+      # Remaining updates in the window are batched into a single callback preserving the single origin
+      assert_receive {:awareness_update, %{updated: [^id1]}, :client_a,
+                      %{^id1 => %{"cursor" => "3"}}},
+                     500
+
+      refute_receive {:awareness_update, _, _, _}, 50
+    end
+
+    test "awareness_throttle sets origin to nil when multiple origins update within the same window" do
+      {:ok, pid} =
+        DocServerAwarenessLifecycleModule.start_link(
+          assigns: %{test_process: self()},
+          awareness_throttle: 100
+        )
+
+      {:ok, aw1} = Yex.Awareness.new(Doc.new())
+      {:ok, aw2} = Yex.Awareness.new(Doc.new())
+      id1 = Yex.Awareness.client_id(aw1)
+      id2 = Yex.Awareness.client_id(aw2)
+
+      while_suspended(pid, fn ->
+        send_cursor(pid, aw1, "1", :client_a)
+        send_cursor(pid, aw1, "2", :client_a)
+        send_cursor(pid, aw2, "a", :client_b)
+      end)
+
+      assert_receive {:awareness_update, %{added: [^id1]}, :client_a, _}
+      assert_receive {:awareness_update, %{added: [^id2], updated: [^id1]}, nil, states}, 500
+      assert states[id1] == %{"cursor" => "2"}
+      assert states[id2] == %{"cursor" => "a"}
+    end
+
+    test "monitor_awareness_origins removes awareness when an origin pid exits and consumes the internal :DOWN" do
+      {:ok, pid} =
+        DocServerAwarenessLifecycleModule.start_link(
+          assigns: %{test_process: self()},
+          monitor_awareness_origins: true
+        )
+
+      test_pid = self()
+
+      client =
+        spawn(fn ->
+          {:ok, aw} = Yex.Awareness.new(Doc.new())
+          client_id = Yex.Awareness.client_id(aw)
+          send_cursor(pid, aw, "active", self())
+          send(test_pid, {:client_id, client_id})
+
+          receive do
+            :exit -> :ok
+          end
+        end)
+
+      assert_receive {:client_id, client_id}
+
+      assert_receive {:awareness_update, %{added: [^client_id]}, ^client,
+                      %{^client_id => %{"cursor" => "active"}}}
+
+      # Also monitor a separate process via the module itself to verify user :DOWN is not swallowed
+      other =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      user_ref = GenServer.call(pid, {:monitor_pid, other})
+
+      send(client, :exit)
+
+      assert_receive {:awareness_update, %{removed: [^client_id]}, nil, states}, 500
+      refute Map.has_key?(states, client_id)
+      refute_received {:user_down, _, ^client, _}
+
+      send(other, :stop)
+      assert_receive {:user_down, ^user_ref, ^other, :normal}
+    end
+
+    test "remove_awareness_by_origin/2 cleans up tracked clients even after mixed-origin throttling" do
+      {:ok, pid} =
+        DocServerAwarenessLifecycleModule.start_link(
+          assigns: %{test_process: self()},
+          awareness_throttle: 100
+        )
+
+      {:ok, aw1} = Yex.Awareness.new(Doc.new())
+      {:ok, aw2} = Yex.Awareness.new(Doc.new())
+      id1 = Yex.Awareness.client_id(aw1)
+      id2 = Yex.Awareness.client_id(aw2)
+
+      while_suspended(pid, fn ->
+        send_cursor(pid, aw1, "1", :client_a)
+        send_cursor(pid, aw2, "2", :client_b)
+      end)
+
+      assert_receive {:awareness_update, %{added: [^id1]}, :client_a, _}
+      assert_receive {:awareness_update, %{added: [^id2]}, :client_b, _}, 500
+
+      :ok = GenServer.call(pid, {:remove_origin, :client_b})
+      assert_receive {:awareness_update, %{removed: [^id2]}, nil, states}, 500
+      assert Map.has_key?(states, id1)
+      refute Map.has_key?(states, id2)
+    end
+  end
 end
