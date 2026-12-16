@@ -1137,6 +1137,7 @@ defmodule Yex.Sync.SharedDocTest do
 
       # Start as full writer with awareness
       :ok = SharedDoc.observe(pid)
+      initial_ref = :sys.get_state(pid).assigns.observer_process[self()].monitor_ref
 
       doc1 = Doc.new()
       Doc.get_array(doc1, "array") |> Array.insert(0, "initial")
@@ -1166,8 +1167,57 @@ defmodule Yex.Sync.SharedDocTest do
 
       assert SharedDoc.get_doc(pid) |> Doc.get_array("array") |> Array.to_json() == ["initial"]
 
-      # Still only one monitor for self()
-      assert map_size(:sys.get_state(pid).assigns.observer_process) == 1
+      # Wait for SharedDoc to process peer's :DOWN, then verify monitor reuse for self()
+      wait_until(fn ->
+        not Map.has_key?(:sys.get_state(pid).assigns.observer_process, peer.pid)
+      end)
+
+      observers = :sys.get_state(pid).assigns.observer_process
+      assert map_size(observers) == 1
+      assert observers[self()].monitor_ref == initial_ref
+    end
+
+    test "disabling awareness again after re-enabling clears restored awareness client" do
+      {:ok, pid} = SharedDoc.start_link(doc_name: random_docname(), auto_exit: false)
+      :ok = SharedDoc.observe(pid)
+
+      {:ok, aw} = Awareness.new(Doc.new())
+      client_id = Awareness.client_id(aw)
+
+      send_aw = fn name ->
+        Awareness.set_local_state(aw, %{"name" => name})
+        {:ok, update} = Awareness.encode_update(aw, [client_id])
+        :ok = SharedDoc.send_yjs_message(pid, Sync.message_encode!({:awareness, update}))
+      end
+
+      send_aw.("alice")
+
+      wait_until(fn ->
+        Map.has_key?(Awareness.get_states(:sys.get_state(pid).awareness), client_id)
+      end)
+
+      # First disable removes the client
+      :ok = SharedDoc.observe(pid, awareness: false)
+
+      wait_until(fn ->
+        not Map.has_key?(Awareness.get_states(:sys.get_state(pid).awareness), client_id)
+      end)
+
+      # Re-enable and publish past the removal clock (yrs emits `updated`, not `added`)
+      :ok = SharedDoc.observe(pid, awareness: true)
+      send_aw.("alice-2")
+      send_aw.("alice-3")
+
+      wait_until(fn ->
+        Awareness.get_states(:sys.get_state(pid).awareness)[client_id] == %{"name" => "alice-3"}
+      end)
+
+      # Second disable still removes the restored client
+      :ok = SharedDoc.observe(pid, awareness: false)
+
+      wait_until(fn ->
+        not Map.has_key?(Awareness.get_states(:sys.get_state(pid).awareness), client_id)
+      end)
     end
   end
 end

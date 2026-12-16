@@ -445,14 +445,15 @@ defmodule Yex.Sync.SharedDoc do
   defp update_origin_client_map(
          state,
          origin,
-         %{removed: removed, added: added, updated: _updated}
+         %{removed: removed, added: added, updated: updated}
        ) do
     # state.assigns.origin_client_map
     removed = MapSet.new(removed)
+    active = Enum.reject(Enum.uniq(added ++ updated), &MapSet.member?(removed, &1))
 
     origin_client_map =
-      Map.update(state.assigns.origin_client_map, origin, added, fn prev ->
-        (added ++ prev)
+      Map.update(state.assigns.origin_client_map, origin, active, fn prev ->
+        (active ++ prev)
         |> Enum.uniq()
         |> Enum.reject(&MapSet.member?(removed, &1))
       end)
