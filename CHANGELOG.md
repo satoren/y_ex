@@ -12,6 +12,12 @@ the commit history.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Yex.Text.as_prelim/1` and `Yex.XmlText.as_prelim/1` copy an embedded shared
+  type as a prelim, so the result can be inserted; before, inserting it raised
+  `:invalid_variant`. ([#396])
+
 ## [0.15.0] - 2026-12-14
 
 ### Breaking
@@ -738,4 +744,5 @@ Releases 0.3.2, 0.3.3 and 0.3.4 (2024-07-23) contain build fixes.
 [#384]: https://github.com/satoren/y_ex/pull/384
 [#385]: https://github.com/satoren/y_ex/pull/385
 [#392]: https://github.com/satoren/y_ex/pull/392
+[#396]: https://github.com/satoren/y_ex/pull/396
 [#401]: https://github.com/satoren/y_ex/pull/401
