@@ -20,45 +20,67 @@ defmodule Yex.DocServer.Worker do
   @undispatched {__MODULE__, :undispatched}
   @init_events {__MODULE__, :init_events}
 
+  # Process dictionary key caching whether the callback module implements message_options/2.
+  @has_message_options {__MODULE__, :has_message_options}
+
   # A timeout or :hibernate an event handler may return with its state.
   defguardp is_valid_extra(extra)
             when extra == :hibernate or extra == :infinity or
                    (is_integer(extra) and extra >= 0)
 
   @query_awareness_message <<3>>
-  def process_message_v1(server, @query_awareness_message, _origin) do
-    GenServer.call(server, @query_awareness_call)
+  def process_message_v1(server, message, origin, opts \\ [])
+
+  def process_message_v1(server, @query_awareness_message, origin, opts) do
+    if Keyword.get(opts, :awareness, true) do
+      GenServer.call(server, {@query_awareness_call, origin})
+    else
+      {:ok, []}
+    end
   end
 
   # MSG_SYNC (0) + MSG_SYNC_STEP_1 (0) — bypass message_decode NIF, pass sv_payload directly
-  def process_message_v1(server, <<0, 0, sv_payload::binary>>, _origin) do
-    GenServer.call(server, {@sync_step1_raw_call, sv_payload})
+  def process_message_v1(server, <<0, 0, sv_payload::binary>>, origin, opts) do
+    include_awareness = Keyword.get(opts, :awareness, true)
+    GenServer.call(server, {@sync_step1_raw_call, sv_payload, origin, include_awareness})
   end
 
   # MSG_SYNC (0) + MSG_SYNC_UPDATE (2) — bypass decode NIF and pass raw payload directly
-  def process_message_v1(server, <<0, 2, update_payload::binary>>, origin) do
-    GenServer.cast(server, {@sync_update_raw_cast, update_payload, origin})
+  def process_message_v1(server, <<0, 2, update_payload::binary>>, origin, opts) do
+    if Keyword.get(opts, :read_only, false) do
+      :ok
+    else
+      GenServer.cast(server, {@sync_update_raw_cast, update_payload, origin})
+    end
   end
 
-  def process_message_v1(server, message, origin) do
+  def process_message_v1(server, message, origin, opts) do
     case Yex.Nif.sync_message_decode_v1(message) do
       {:ok, message} ->
-        message_v1(server, message, origin)
+        message_v1(server, message, origin, opts)
 
       error ->
         error
     end
   end
 
-  defp message_v1(server, {:sync, {:sync_step2, encoded_diff}}, origin) do
-    GenServer.cast(server, {__MODULE__, :document_update, encoded_diff, origin})
+  defp message_v1(server, {:sync, {:sync_step2, encoded_diff}}, origin, opts) do
+    if Keyword.get(opts, :read_only, false) do
+      :ok
+    else
+      GenServer.cast(server, {__MODULE__, :document_update, encoded_diff, origin})
+    end
   end
 
-  defp message_v1(server, {:awareness, awareness}, origin) do
-    GenServer.cast(server, {__MODULE__, :awareness_update, awareness, origin})
+  defp message_v1(server, {:awareness, awareness}, origin, opts) do
+    if Keyword.get(opts, :awareness, true) do
+      GenServer.cast(server, {__MODULE__, :awareness_update, awareness, origin})
+    else
+      :ok
+    end
   end
 
-  defp message_v1(_server, _message, _origin) do
+  defp message_v1(_server, _message, _origin, _opts) do
     {:error, :unknown_message}
   end
 
@@ -80,6 +102,7 @@ defmodule Yex.DocServer.Worker do
     doc = if option, do: Doc.with_options(option), else: Doc.new()
 
     awareness = monitor_events(doc, module)
+    Process.put(@has_message_options, function_exported?(module, :message_options, 2))
 
     # The events of changes made in the module's init are handled right after it, before
     # any message, but in handle_continue/2: a handler stopping the worker there still runs
@@ -121,11 +144,11 @@ defmodule Yex.DocServer.Worker do
 
   # The worker's own read-only requests change nothing, so they have no events to handle.
   @impl true
-  def handle_call({@sync_step1_raw_call, _} = request, from, state),
+  def handle_call({@sync_step1_raw_call, _, _, _} = request, from, state),
     do: call(request, from, state)
 
-  def handle_call(@query_awareness_call, from, state),
-    do: call(@query_awareness_call, from, state)
+  def handle_call({@query_awareness_call, _} = request, from, state),
+    do: call(request, from, state)
 
   def handle_call(request, from, state) do
     case call(request, from, state) do
@@ -175,28 +198,42 @@ defmodule Yex.DocServer.Worker do
     end
   end
 
-  defp call({@sync_step1_raw_call, sv_payload}, _from, %{doc: doc, awareness: awareness} = state) do
+  defp call(
+         {@sync_step1_raw_call, sv_payload, origin, include_awareness},
+         _from,
+         %{doc: doc, awareness: awareness} = state
+       ) do
+    effective_awareness =
+      if include_awareness and awareness_enabled?(origin, state), do: awareness, else: nil
+
     reply =
       case Yex.Nif.encode_sync_step1_response_v1(
              doc,
              nil,
              sv_payload,
-             awareness,
+             effective_awareness,
              Yex.Nif.dirty_encode_items()
            ) do
-        :dirty -> Yex.Nif.encode_sync_step1_response_v1_dirty(doc, nil, sv_payload, awareness)
-        result -> result
+        :dirty ->
+          Yex.Nif.encode_sync_step1_response_v1_dirty(doc, nil, sv_payload, effective_awareness)
+
+        result ->
+          result
       end
 
     {:reply, reply, state}
   end
 
-  defp call(@query_awareness_call, _from, %{awareness: nil} = state) do
+  defp call({@query_awareness_call, _origin}, _from, %{awareness: nil} = state) do
     {:reply, {:ok, []}, state}
   end
 
-  defp call(@query_awareness_call, _from, %{awareness: awareness} = state) do
-    {:reply, Yex.Nif.encode_awareness_reply_v1(awareness), state}
+  defp call({@query_awareness_call, origin}, _from, %{awareness: awareness} = state) do
+    if awareness_enabled?(origin, state) do
+      {:reply, Yex.Nif.encode_awareness_reply_v1(awareness), state}
+    else
+      {:reply, {:ok, []}, state}
+    end
   end
 
   defp call({Yex.Doc, :run, fun}, _from, state) do
@@ -207,7 +244,39 @@ defmodule Yex.DocServer.Worker do
     module.handle_call(request, from, state)
   end
 
-  defp cast({@sync_update_raw_cast, update_payload, origin}, %{doc: doc} = state) do
+  defp cast({@sync_update_raw_cast, update_payload, origin}, state) do
+    unless read_only?(origin, state) do
+      apply_sync_update_raw(update_payload, origin, state)
+    end
+
+    {:noreply, state}
+  end
+
+  defp cast({__MODULE__, :document_update, update, origin}, state) do
+    unless read_only?(origin, state) do
+      apply_document_update(update, origin, state)
+    end
+
+    {:noreply, state}
+  end
+
+  defp cast({__MODULE__, :awareness_update, _message, _origin}, %{awareness: nil} = state) do
+    {:noreply, state}
+  end
+
+  defp cast({__MODULE__, :awareness_update, message, origin}, %{awareness: awareness} = state) do
+    if awareness_enabled?(origin, state) do
+      Awareness.apply_update(awareness, message, origin)
+    end
+
+    {:noreply, state}
+  end
+
+  defp cast(request, %{module: module} = state) do
+    module.handle_cast(request, state)
+  end
+
+  defp apply_sync_update_raw(update_payload, origin, %{doc: doc} = state) do
     Doc.transaction(doc, origin, fn ->
       result =
         if byte_size(update_payload) > Yex.Nif.dirty_cutoff(),
@@ -223,11 +292,9 @@ defmodule Yex.DocServer.Worker do
           :ok
       end
     end)
-
-    {:noreply, state}
   end
 
-  defp cast({__MODULE__, :document_update, update, origin}, %{doc: doc} = state) do
+  defp apply_document_update(update, origin, %{doc: doc} = state) do
     Doc.transaction(doc, origin, fn ->
       case Yex.apply_update(doc, update) do
         :ok ->
@@ -238,22 +305,21 @@ defmodule Yex.DocServer.Worker do
           :ok
       end
     end)
-
-    {:noreply, state}
   end
 
-  defp cast({__MODULE__, :awareness_update, _message, _origin}, %{awareness: nil} = state) do
-    {:noreply, state}
+  defp server_options(origin, %{module: module} = state) do
+    if Process.get(@has_message_options) do
+      module.message_options(origin, state)
+    else
+      []
+    end
   end
 
-  defp cast({__MODULE__, :awareness_update, message, origin}, %{awareness: awareness} = state) do
-    Awareness.apply_update(awareness, message, origin)
-    {:noreply, state}
-  end
+  defp read_only?(origin, state),
+    do: Keyword.get(server_options(origin, state), :read_only, false)
 
-  defp cast(request, %{module: module} = state) do
-    module.handle_cast(request, state)
-  end
+  defp awareness_enabled?(origin, state),
+    do: Keyword.get(server_options(origin, state), :awareness, true)
 
   defp log_update_failure(reason, origin, %{module: module, assigns: assigns}) do
     doc_name = Map.get(assigns, :doc_name)

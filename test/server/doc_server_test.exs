@@ -1250,4 +1250,233 @@ defmodule Yex.DocServerTest do
       assert_received {:conn, :usable}
     end
   end
+
+  defmodule DocServerMessageOptionsModule do
+    use Yex.DocServer
+
+    @impl true
+    def init(arg, state) do
+      {:ok, assign(state, :opts_by_origin, Keyword.get(arg, :opts_by_origin, %{}))}
+    end
+
+    @impl true
+    def message_options(origin, state) do
+      Map.get(state.assigns.opts_by_origin, origin, [])
+    end
+
+    @impl true
+    def handle_update_v1(_doc, update, origin, state) do
+      send(state.assigns.test_process, {:update_v1, origin, update})
+      {:noreply, state}
+    end
+
+    @impl true
+    def handle_awareness_update(_awareness, event, origin, state) do
+      send(state.assigns.test_process, {:awareness_update, origin, event})
+      {:noreply, state}
+    end
+
+    @impl true
+    def handle_call({:set_opts, origin, opts}, _from, state) do
+      {:reply, :ok,
+       assign(state, :opts_by_origin, Map.put(state.assigns.opts_by_origin, origin, opts))}
+    end
+  end
+
+  describe "process_message_v1/4 read_only and awareness options" do
+    test "read_only: true drops sync_step2 and sync_update while allowing sync_step1 and awareness" do
+      {:ok, pid} = DocServerTestModule.start_link(assigns: %{test_process: self()})
+
+      doc = Doc.new()
+      Doc.get_array(doc, "array") |> Array.insert(0, "blocked")
+      {:ok, update} = Yex.encode_state_as_update(doc)
+      {:ok, sv} = Yex.encode_state_vector(Doc.new())
+
+      assert :ok =
+               DocServerTestModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_step2, update}}),
+                 :reader,
+                 read_only: true
+               )
+
+      assert :ok =
+               DocServerTestModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_update, update}}),
+                 :reader,
+                 read_only: true
+               )
+
+      # sync_step1 still replies with step2, step1 and awareness
+      assert {:ok, [<<0, 1>> <> _, <<0, 0>> <> _, <<1>> <> _]} =
+               DocServerTestModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_step1, sv}}),
+                 :reader,
+                 read_only: true
+               )
+
+      # awareness update and query still work
+      {:ok, awareness} = Yex.Awareness.new(Doc.new())
+      Yex.Awareness.set_local_state(awareness, %{"name" => "reader"})
+      {:ok, awareness_update} = Yex.Awareness.encode_update(awareness)
+
+      assert :ok =
+               DocServerTestModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:awareness, awareness_update}),
+                 :reader,
+                 read_only: true
+               )
+
+      assert_receive {:awareness_change, _, _, :reader}
+
+      assert {:ok, [<<1>> <> _]} =
+               DocServerTestModule.process_message_v1(pid, <<3>>, :reader, read_only: true)
+
+      _ = :sys.get_state(pid)
+      refute_received {:doc_update, _, _, :reader}
+    end
+
+    test "awareness: false drops awareness updates, returns empty query reply, and omits awareness from sync_step1" do
+      {:ok, pid} = DocServerTestModule.start_link(assigns: %{test_process: self()})
+
+      # Seed awareness from another client so we verify it is not leaked
+      {:ok, other_awareness} = Yex.Awareness.new(Doc.new())
+      Yex.Awareness.set_local_state(other_awareness, %{"name" => "secret"})
+      {:ok, other_update} = Yex.Awareness.encode_update(other_awareness)
+
+      assert :ok =
+               DocServerTestModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:awareness, other_update}),
+                 :editor
+               )
+
+      assert_receive {:awareness_change, _, _, :editor}
+
+      # sync_step1 with awareness: false returns only step2 and step1 (no awareness binary)
+      {:ok, sv} = Yex.encode_state_vector(Doc.new())
+
+      assert {:ok, [<<0, 1>> <> _, <<0, 0>> <> _]} =
+               DocServerTestModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_step1, sv}}),
+                 :public,
+                 awareness: false
+               )
+
+      # query_awareness returns empty list
+      assert {:ok, []} =
+               DocServerTestModule.process_message_v1(pid, <<3>>, :public, awareness: false)
+
+      # incoming awareness update is dropped
+      {:ok, public_awareness} = Yex.Awareness.new(Doc.new())
+      Yex.Awareness.set_local_state(public_awareness, %{"name" => "public"})
+      {:ok, public_update} = Yex.Awareness.encode_update(public_awareness)
+
+      assert :ok =
+               DocServerTestModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:awareness, public_update}),
+                 :public,
+                 awareness: false
+               )
+
+      _ = :sys.get_state(pid)
+      refute_received {:awareness_change, _, _, :public}
+    end
+
+    test "message_options/2 enforces server-side read_only and awareness per origin and combines strictly with caller opts" do
+      {:ok, pid} =
+        DocServerMessageOptionsModule.start_link(
+          assigns: %{test_process: self()},
+          opts_by_origin: %{
+            reader: [read_only: true],
+            public: [read_only: true, awareness: false]
+          }
+        )
+
+      # Editor can write and publish awareness
+      doc = Doc.new()
+      Doc.get_array(doc, "array") |> Array.insert(0, "from_editor")
+      {:ok, update} = Yex.encode_state_as_update(doc)
+
+      assert :ok =
+               DocServerMessageOptionsModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_update, update}}),
+                 :editor
+               )
+
+      assert_receive {:update_v1, :editor, _}
+
+      {:ok, awareness} = Yex.Awareness.new(Doc.new())
+      Yex.Awareness.set_local_state(awareness, %{"name" => "editor"})
+      {:ok, awareness_update} = Yex.Awareness.encode_update(awareness)
+
+      assert :ok =
+               DocServerMessageOptionsModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:awareness, awareness_update}),
+                 :editor
+               )
+
+      assert_receive {:awareness_update, :editor, _}
+
+      # Server-side read_only drops both sync_step2 and sync_update even without caller opts
+      blocked_doc = Doc.new()
+      Doc.get_array(blocked_doc, "array") |> Array.insert(0, "blocked")
+      {:ok, blocked_update} = Yex.encode_state_as_update(blocked_doc)
+
+      assert :ok =
+               DocServerMessageOptionsModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_step2, blocked_update}}),
+                 :reader
+               )
+
+      assert :ok =
+               DocServerMessageOptionsModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_update, blocked_update}}),
+                 :reader
+               )
+
+      # Server-side awareness: false omits awareness from sync_step1, query_awareness, and updates
+      {:ok, sv} = Yex.encode_state_vector(Doc.new())
+
+      assert {:ok, [<<0, 1>> <> _, <<0, 0>> <> _]} =
+               DocServerMessageOptionsModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_step1, sv}}),
+                 :public
+               )
+
+      assert {:ok, []} = DocServerMessageOptionsModule.process_message_v1(pid, <<3>>, :public)
+
+      assert :ok =
+               DocServerMessageOptionsModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:awareness, awareness_update}),
+                 :public
+               )
+
+      # Dynamic downgrade of :editor to read_only: true takes effect immediately
+      :ok = GenServer.call(pid, {:set_opts, :editor, [read_only: true]})
+
+      assert :ok =
+               DocServerMessageOptionsModule.process_message_v1(
+                 pid,
+                 Sync.message_encode!({:sync, {:sync_update, blocked_update}}),
+                 :editor
+               )
+
+      _ = :sys.get_state(pid)
+      refute_received {:update_v1, :reader, _}
+      refute_received {:update_v1, :editor, _}
+      refute_received {:awareness_update, :public, _}
+    end
+  end
 end
