@@ -964,4 +964,278 @@ defmodule Yex.Sync.SharedDocTest do
       assert next_notification() == :unbind
     end
   end
+
+  describe "flush" do
+    defmodule FlushPersistence do
+      @behaviour Yex.Sync.SharedDoc.PersistenceBehaviour
+
+      def bind(test_pid, _doc_name, _doc), do: test_pid
+
+      def flush(test_pid, _doc_name, doc) do
+        send(test_pid, {:flushed, Doc.get_array(doc, "array") |> Array.to_json()})
+        test_pid
+      end
+    end
+
+    defmodule TimedFlushPersistence do
+      @behaviour Yex.Sync.SharedDoc.PersistenceBehaviour
+
+      def bind(test_pid, _doc_name, _doc), do: test_pid
+
+      def flush(test_pid, _doc_name, doc) do
+        flushed_at = System.monotonic_time()
+        send(test_pid, {:flushed, Doc.get_array(doc, "array") |> Array.to_json(), flushed_at})
+        test_pid
+      end
+    end
+
+    defmodule FailingFlushPersistence do
+      @behaviour Yex.Sync.SharedDoc.PersistenceBehaviour
+
+      def bind(arg, _doc_name, _doc), do: arg
+
+      def flush({test_pid, kind}, _doc_name, _doc) do
+        send(test_pid, :flush_called)
+
+        case kind do
+          :error -> raise "flush failed"
+          :throw -> throw(:flush_failed)
+          :exit -> exit(:flush_failed)
+        end
+      end
+
+      def unbind({test_pid, _kind}, _doc_name, _doc), do: send(test_pid, :unbound)
+    end
+
+    defmodule RecoveringFlushPersistence do
+      @behaviour Yex.Sync.SharedDoc.PersistenceBehaviour
+
+      def bind(arg, _doc_name, _doc), do: arg
+
+      def flush({test_pid, attempts} = state, _doc_name, doc) do
+        if :atomics.add_get(attempts, 1, 1) == 1 do
+          send(test_pid, :flush_failed)
+          raise "flush failed"
+        else
+          send(test_pid, {:flushed, Doc.get_array(doc, "array") |> Array.to_json()})
+          state
+        end
+      end
+    end
+
+    # Awaits a task that crashes, started linked or not.
+    defmodule CrashingTaskFlushPersistence do
+      @behaviour Yex.Sync.SharedDoc.PersistenceBehaviour
+
+      def bind(arg, _doc_name, _doc), do: arg
+
+      def flush({test_pid, start}, _doc_name, _doc) do
+        send(test_pid, :flush_called)
+
+        task =
+          case start do
+            :linked -> Task.async(fn -> raise "task failed" end)
+            {:nolink, sup} -> Task.Supervisor.async_nolink(sup, fn -> raise "task failed" end)
+          end
+
+        Task.await(task)
+      end
+    end
+
+    defp start_flushing(flush_interval) do
+      {:ok, pid} =
+        SharedDoc.start_link(
+          doc_name: random_docname(),
+          persistence: {FlushPersistence, self()},
+          flush_interval: flush_interval
+        )
+
+      :ok = SharedDoc.observe(pid)
+      pid
+    end
+
+    defp push(pid, value) do
+      doc = Doc.new()
+      Doc.get_array(doc, "array") |> Array.push(value)
+      update = Yex.encode_state_as_update!(doc)
+      SharedDoc.send_yjs_message(pid, Sync.message_encode!({:sync, {:sync_update, update}}))
+    end
+
+    test "flushes a change once flush_interval has passed" do
+      {:ok, pid} =
+        SharedDoc.start_link(
+          doc_name: random_docname(),
+          persistence: {TimedFlushPersistence, self()},
+          flush_interval: 100
+        )
+
+      :ok = SharedDoc.observe(pid)
+      sent_at = System.monotonic_time()
+      push(pid, "a")
+
+      assert_receive {:flushed, ["a"], flushed_at}, 1_000
+      assert System.convert_time_unit(flushed_at - sent_at, :native, :millisecond) >= 100
+    end
+
+    test "flushes the changes of an interval together" do
+      pid = start_flushing(100)
+
+      # Suspend SharedDoc while queuing both casts so they land in the same
+      # flush interval even if the test process is paused between pushes.
+      :sys.suspend(pid)
+      push(pid, "a")
+      push(pid, "b")
+      :sys.resume(pid)
+
+      assert_receive {:flushed, data}, 1_000
+      assert Enum.sort(data) == ["a", "b"]
+      refute_receive {:flushed, _}, 200
+    end
+
+    test "does not flush while the document does not change" do
+      _pid = start_flushing(10)
+
+      refute_receive {:flushed, _}, 100
+    end
+
+    test "flushes pending changes when it stops" do
+      pid = start_flushing(10_000)
+      ref = Process.monitor(pid)
+      push(pid, "a")
+      :ok = SharedDoc.unobserve(pid)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 500
+      assert_received {:flushed, ["a"]}
+    end
+
+    test "does not flush on stop without pending changes" do
+      pid = start_flushing(10)
+      ref = Process.monitor(pid)
+      push(pid, "a")
+      assert_receive {:flushed, ["a"]}, 500
+      :ok = SharedDoc.unobserve(pid)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 500
+      refute_received {:flushed, _}
+    end
+
+    @tag :capture_log
+    test "keeps running, retries, and flushes later changes after a failed flush" do
+      attempts = :atomics.new(1, [])
+
+      {:ok, pid} =
+        SharedDoc.start_link(
+          doc_name: random_docname(),
+          persistence: {RecoveringFlushPersistence, {self(), attempts}},
+          flush_interval: 10
+        )
+
+      :ok = SharedDoc.observe(pid)
+      push(pid, "a")
+
+      assert_receive :flush_failed, 500
+      assert_receive {:flushed, ["a"]}, 500
+      assert Process.alive?(pid)
+
+      push(pid, "b")
+      assert_receive {:flushed, data}, 500
+      assert Enum.sort(data) == ["a", "b"]
+    end
+
+    @tag :capture_log
+    test "retries when a flush awaits an unlinked task that crashes" do
+      sup = start_supervised!(Task.Supervisor)
+
+      {:ok, pid} =
+        SharedDoc.start(
+          doc_name: random_docname(),
+          persistence: {CrashingTaskFlushPersistence, {self(), {:nolink, sup}}},
+          flush_interval: 10
+        )
+
+      :ok = SharedDoc.observe(pid)
+      push(pid, "a")
+
+      assert_receive :flush_called, 500
+      assert_receive :flush_called, 500
+      assert Process.alive?(pid)
+
+      # Stops it before the test ends, so that its retries do not log in later tests.
+      Process.exit(pid, :kill)
+    end
+
+    for trap_exit <- [false, true] do
+      @tag :capture_log
+      test "stops when a flush awaits a linked task that crashes (trap_exit: #{trap_exit})" do
+        {:ok, pid} =
+          SharedDoc.start(
+            doc_name: random_docname(),
+            persistence: {CrashingTaskFlushPersistence, {self(), :linked}},
+            flush_interval: 10,
+            trap_exit: unquote(trap_exit)
+          )
+
+        ref = Process.monitor(pid)
+        :ok = SharedDoc.observe(pid)
+        push(pid, "a")
+
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 500
+      end
+    end
+
+    for kind <- [:error, :throw, :exit] do
+      @tag :capture_log
+      test "unbind is still called when the final flush fails with #{kind}" do
+        {:ok, pid} =
+          SharedDoc.start(
+            doc_name: random_docname(),
+            persistence: {FailingFlushPersistence, {self(), unquote(kind)}},
+            flush_interval: 10_000
+          )
+
+        ref = Process.monitor(pid)
+        :ok = SharedDoc.observe(pid)
+        push(pid, "a")
+        :ok = SharedDoc.unobserve(pid)
+
+        assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 500
+        assert_received :flush_called
+        assert_received :unbound
+      end
+    end
+
+    test "flushes pending changes when its supervisor shuts it down with trap_exit: true" do
+      test_pid = self()
+      {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
+
+      {:ok, pid} =
+        DynamicSupervisor.start_child(
+          sup,
+          {SharedDoc,
+           [
+             doc_name: random_docname(),
+             persistence: {FlushPersistence, test_pid},
+             flush_interval: 10_000,
+             auto_exit: false,
+             trap_exit: true
+           ]}
+        )
+
+      push(pid, "a")
+      _ = :sys.get_state(pid)
+      :ok = DynamicSupervisor.terminate_child(sup, pid)
+
+      assert_received {:flushed, ["a"]}
+    end
+
+    test "never flushes without flush_interval" do
+      {:ok, pid} =
+        SharedDoc.start_link(doc_name: random_docname(), persistence: {FlushPersistence, self()})
+
+      :ok = SharedDoc.observe(pid)
+      push(pid, "a")
+
+      refute_receive {:flushed, _}, 100
+    end
+  end
 end
