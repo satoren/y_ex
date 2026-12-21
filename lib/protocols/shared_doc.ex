@@ -16,7 +16,6 @@ defmodule Yex.Sync.SharedDoc do
   @default_auto_exit_timeout 5_000
   @auto_exit_check {__MODULE__, :auto_exit_check}
   @delayed_auto_exit {__MODULE__, :delayed_auto_exit}
-  @awareness_flush {__MODULE__, :awareness_flush}
 
   @typedoc """
   Launch Parameters
@@ -168,10 +167,7 @@ defmodule Yex.Sync.SharedDoc do
           auto_exit: auto_exit,
           auto_exit_delay: Keyword.get(option, :auto_exit_delay, 0),
           delayed_auto_exit: nil,
-          awareness_throttle: Keyword.get(option, :awareness_throttle, 0),
-          awareness_pending: nil,
-          observer_process: %{},
-          origin_client_map: %{}
+          observer_process: %{}
         }
       )
 
@@ -247,17 +243,11 @@ defmodule Yex.Sync.SharedDoc do
     {ref, observer_process} = Map.pop(state.assigns.observer_process, client)
 
     if ref != nil do
-      Process.demonitor(ref)
+      Process.demonitor(ref, [:flush])
     end
 
+    Yex.DocServer.remove_awareness_by_origin(state, client)
     assign(state, :observer_process, observer_process)
-    |> remove_awareness_clients_by_origin(client)
-  end
-
-  defp remove_awareness_clients_by_origin(state, origin) do
-    Awareness.remove_states(state.awareness, Map.get(state.assigns.origin_client_map, origin, []))
-
-    assign(state, :origin_client_map, Map.delete(state.assigns.origin_client_map, origin))
   end
 
   @impl true
@@ -296,17 +286,6 @@ defmodule Yex.Sync.SharedDoc do
   # Nothing returns a callback timeout: a stray `:timeout` message is ignored.
   def handle_info(:timeout, state), do: {:noreply, state}
 
-  # End of an awareness window: broadcasts the clients updated during it, in a
-  # single message. Updates from different origins are sent to every observer.
-  def handle_info(@awareness_flush, %{assigns: %{awareness_pending: {clients, origin}}} = state) do
-    if MapSet.size(clients) > 0 do
-      origin = if origin in [:mixed, :none], do: nil, else: origin
-      broadcast_awareness(state.awareness, MapSet.to_list(clients), origin, state)
-    end
-
-    {:noreply, assign(state, :awareness_pending, nil)}
-  end
-
   # An exit already pending is kept: a duplicate departure does not restart it.
   defp delay_auto_exit(%{assigns: %{delayed_auto_exit: ref}} = state) when ref != nil, do: state
 
@@ -331,34 +310,12 @@ defmodule Yex.Sync.SharedDoc do
   @impl true
   def handle_awareness_update(
         awareness,
-        %{removed: removed, added: added, updated: updated} = event,
+        %{removed: removed, added: added, updated: updated},
         origin,
         state
       ) do
-    updated_clients = added ++ updated ++ removed
-    state = update_origin_client_map(state, origin, event)
-
-    case state.assigns do
-      %{awareness_throttle: 0} ->
-        broadcast_awareness(awareness, updated_clients, origin, state)
-        {:noreply, state}
-
-      # A window is open: the update waits for its end.
-      %{awareness_pending: {clients, pending_origin}} ->
-        pending = {
-          MapSet.union(clients, MapSet.new(updated_clients)),
-          if(pending_origin in [:none, origin], do: origin, else: :mixed)
-        }
-
-        {:noreply, assign(state, :awareness_pending, pending)}
-
-      %{awareness_throttle: throttle} ->
-        broadcast_awareness(awareness, updated_clients, origin, state)
-        Process.send_after(self(), @awareness_flush, throttle)
-        # The window starts empty: the update above was already broadcast, so
-        # its origin does not count.
-        {:noreply, assign(state, :awareness_pending, {MapSet.new(), :none})}
-    end
+    broadcast_awareness(awareness, added ++ updated ++ removed, origin, state)
+    {:noreply, state}
   end
 
   defp broadcast_awareness(awareness, clients, origin, state) do
@@ -368,32 +325,6 @@ defmodule Yex.Sync.SharedDoc do
     else
       error -> Logger.warning("Failed to broadcast awareness update: #{inspect(error)}")
     end
-  end
-
-  defp update_origin_client_map(
-         state,
-         nil,
-         _event
-       ) do
-    state
-  end
-
-  defp update_origin_client_map(
-         state,
-         origin,
-         %{removed: removed, added: added, updated: _updated}
-       ) do
-    # state.assigns.origin_client_map
-    removed = MapSet.new(removed)
-
-    origin_client_map =
-      Map.update(state.assigns.origin_client_map, origin, added, fn prev ->
-        (added ++ prev)
-        |> Enum.uniq()
-        |> Enum.reject(&MapSet.member?(removed, &1))
-      end)
-
-    assign(state, :origin_client_map, origin_client_map)
   end
 
   @impl true

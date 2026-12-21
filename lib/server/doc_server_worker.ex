@@ -19,6 +19,12 @@ defmodule Yex.DocServer.Worker do
   # terminate/2 to handle before those still in the buffer.
   @undispatched {__MODULE__, :undispatched}
   @init_events {__MODULE__, :init_events}
+  @awareness_flush {__MODULE__, :awareness_flush}
+  @awareness_throttle {__MODULE__, :awareness_throttle}
+  @awareness_pending {__MODULE__, :awareness_pending}
+  @monitor_awareness_origins {__MODULE__, :monitor_awareness_origins}
+  @awareness_origin_clients {__MODULE__, :awareness_origin_clients}
+  @awareness_origin_monitors {__MODULE__, :awareness_origin_monitors}
 
   # A timeout or :hibernate an event handler may return with its state.
   defguardp is_valid_extra(extra)
@@ -80,6 +86,7 @@ defmodule Yex.DocServer.Worker do
     doc = if option, do: Doc.with_options(option), else: Doc.new()
 
     awareness = monitor_events(doc, module)
+    init_awareness_tracking(arg)
 
     # The events of changes made in the module's init are handled right after it, before
     # any message, but in handle_continue/2: a handler stopping the worker there still runs
@@ -157,6 +164,19 @@ defmodule Yex.DocServer.Worker do
     if buffer == Process.get(@buffer),
       do: settle({:noreply, state}),
       else: msg |> module.handle_info(state) |> settle()
+  end
+
+  def handle_info(@awareness_flush, state) do
+    flush_pending_awareness(state) |> settle()
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, _reason} = msg, %{module: module} = state) do
+    if consume_awareness_monitor(pid, ref) do
+      remove_tracked_awareness(state, pid)
+      settle({:noreply, state})
+    else
+      msg |> module.handle_info(state) |> settle()
+    end
   end
 
   def handle_info(msg, %{module: module} = state),
@@ -414,10 +434,206 @@ defmodule Yex.DocServer.Worker do
   end
 
   defp handle_event({:awareness_change, change, origin, __MODULE__}, %{module: module} = state) do
+    track_awareness_origin(origin, change)
     module.handle_awareness_change(state.awareness, change, origin, state)
   end
 
-  defp handle_event({:awareness_update, change, origin, __MODULE__}, %{module: module} = state) do
-    module.handle_awareness_update(state.awareness, change, origin, state)
+  defp handle_event({:awareness_update, change, origin, __MODULE__}, state) do
+    track_awareness_origin(origin, change)
+    dispatch_awareness_update(change, origin, state)
+  end
+
+  ## Awareness origin tracking & throttling
+
+  @doc false
+  def remove_awareness_by_origin(%{awareness: nil}, _origin), do: :ok
+
+  def remove_awareness_by_origin(state, origin) do
+    demonitor_awareness_origin(origin)
+    remove_tracked_awareness(state, origin)
+  end
+
+  defp init_awareness_tracking(arg) do
+    Process.put(@awareness_throttle, Keyword.get(arg, :awareness_throttle, 0))
+    Process.put(@awareness_pending, nil)
+    Process.put(@monitor_awareness_origins, Keyword.get(arg, :monitor_awareness_origins, false))
+    Process.put(@awareness_origin_clients, %{})
+    Process.put(@awareness_origin_monitors, %{})
+  end
+
+  defp dispatch_awareness_update(change, origin, %{module: module} = state) do
+    case {Process.get(@awareness_throttle, 0), Process.get(@awareness_pending)} do
+      {0, _} ->
+        module.handle_awareness_update(state.awareness, change, origin, state)
+
+      {_throttle, {added, updated, removed, pending_origin}} ->
+        {added, updated, removed} = merge_awareness_event(added, updated, removed, change)
+
+        next_origin =
+          case pending_origin do
+            :empty -> {:single, origin}
+            {:single, ^origin} -> {:single, origin}
+            _ -> :mixed
+          end
+
+        Process.put(@awareness_pending, {added, updated, removed, next_origin})
+        {:noreply, state}
+
+      {throttle, nil} ->
+        Process.send_after(self(), @awareness_flush, throttle)
+        empty = {MapSet.new(), MapSet.new(), MapSet.new(), :empty}
+        Process.put(@awareness_pending, empty)
+        module.handle_awareness_update(state.awareness, change, origin, state)
+    end
+  end
+
+  defp flush_pending_awareness(state) do
+    pending = Process.get(@awareness_pending)
+    Process.put(@awareness_pending, nil)
+    dispatch_pending_awareness(pending, state)
+  end
+
+  defp dispatch_pending_awareness(nil, state), do: {:noreply, state}
+
+  defp dispatch_pending_awareness({added, updated, removed, origin}, %{module: module} = state) do
+    if MapSet.size(added) > 0 or MapSet.size(updated) > 0 or MapSet.size(removed) > 0 do
+      event = %{
+        added: MapSet.to_list(added),
+        updated: MapSet.to_list(updated),
+        removed: MapSet.to_list(removed)
+      }
+
+      resolved_origin =
+        case origin do
+          {:single, single_origin} -> single_origin
+          _ -> nil
+        end
+
+      module.handle_awareness_update(state.awareness, event, resolved_origin, state)
+    else
+      {:noreply, state}
+    end
+  end
+
+  defp merge_awareness_event(added, updated, removed, %{added: a, updated: u, removed: r}) do
+    {added, updated, removed} =
+      Enum.reduce(a, {added, updated, removed}, fn id, {ad, up, rm} ->
+        {MapSet.put(ad, id), MapSet.delete(up, id), MapSet.delete(rm, id)}
+      end)
+
+    {added, updated, removed} =
+      Enum.reduce(u, {added, updated, removed}, fn id, {ad, up, rm} ->
+        up = if MapSet.member?(ad, id), do: up, else: MapSet.put(up, id)
+        {ad, up, MapSet.delete(rm, id)}
+      end)
+
+    Enum.reduce(r, {added, updated, removed}, fn id, {ad, up, rm} ->
+      {MapSet.delete(ad, id), MapSet.delete(up, id), MapSet.put(rm, id)}
+    end)
+  end
+
+  defp track_awareness_origin(origin, %{added: added, updated: updated, removed: removed}) do
+    origin_clients =
+      Process.get(@awareness_origin_clients, %{})
+      |> prune_removed_clients(removed)
+      |> add_origin_clients(origin, added ++ updated)
+
+    Process.put(@awareness_origin_clients, origin_clients)
+    sync_awareness_monitors(origin_clients)
+  end
+
+  defp prune_removed_clients(origin_clients, []), do: origin_clients
+
+  defp prune_removed_clients(origin_clients, removed) do
+    removed_set = MapSet.new(removed)
+
+    Enum.reduce(origin_clients, %{}, fn {origin, clients}, acc ->
+      case Enum.reject(clients, &MapSet.member?(removed_set, &1)) do
+        [] -> acc
+        remaining -> Map.put(acc, origin, remaining)
+      end
+    end)
+  end
+
+  defp add_origin_clients(origin_clients, nil, _added), do: origin_clients
+  defp add_origin_clients(origin_clients, _origin, []), do: origin_clients
+
+  defp add_origin_clients(origin_clients, origin, added) do
+    Map.update(origin_clients, origin, Enum.uniq(added), fn prev ->
+      Enum.uniq(added ++ prev)
+    end)
+  end
+
+  defp sync_awareness_monitors(origin_clients) do
+    if Process.get(@monitor_awareness_origins, false) do
+      Process.get(@awareness_origin_monitors, %{})
+      |> drop_stale_monitors(origin_clients)
+      |> ensure_origin_monitors(origin_clients)
+      |> then(&Process.put(@awareness_origin_monitors, &1))
+    end
+  end
+
+  defp drop_stale_monitors(monitors, origin_clients) do
+    Enum.reduce(monitors, %{}, fn {pid, ref}, acc ->
+      if Map.has_key?(origin_clients, pid) do
+        Map.put(acc, pid, ref)
+      else
+        Process.demonitor(ref, [:flush])
+        acc
+      end
+    end)
+  end
+
+  defp ensure_origin_monitors(monitors, origin_clients) do
+    Enum.reduce(origin_clients, monitors, fn
+      {pid, _clients}, acc when is_pid(pid) ->
+        Map.put_new_lazy(acc, pid, fn -> Process.monitor(pid) end)
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp consume_awareness_monitor(pid, ref) do
+    monitors = Process.get(@awareness_origin_monitors, %{})
+
+    case Map.get(monitors, pid) do
+      ^ref ->
+        Process.put(@awareness_origin_monitors, Map.delete(monitors, pid))
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  defp demonitor_awareness_origin(origin) do
+    monitors = Process.get(@awareness_origin_monitors, %{})
+
+    case Map.pop(monitors, origin) do
+      {nil, _} ->
+        :ok
+
+      {ref, remaining} ->
+        Process.demonitor(ref, [:flush])
+        Process.put(@awareness_origin_monitors, remaining)
+        :ok
+    end
+  end
+
+  defp remove_tracked_awareness(%{awareness: nil}, _origin), do: :ok
+
+  defp remove_tracked_awareness(%{awareness: awareness}, origin) do
+    origin_clients = Process.get(@awareness_origin_clients, %{})
+
+    case Map.pop(origin_clients, origin) do
+      {nil, _} ->
+        :ok
+
+      {clients, remaining} ->
+        Process.put(@awareness_origin_clients, remaining)
+        Awareness.remove_states(awareness, clients)
+        :ok
+    end
   end
 end
