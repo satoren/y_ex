@@ -38,6 +38,8 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp read_var_int_signed(<<>>), do: throw(:unexpected_end_of_buffer)
 
+  defp read_rest(_, _, shift) when shift >= 70, do: throw(:invalid_var_int)
+
   defp read_rest(<<b, rest::binary>>, acc, shift) do
     acc = acc ||| (b &&& 127) <<< shift
     if (b &&& 0x80) == 0, do: {acc, rest}, else: read_rest(rest, acc, shift + 7)
@@ -401,6 +403,12 @@ defmodule Yex.Pure.UpdateV2 do
 
   # ================================================================== decoder
 
+  # The columns are run-length encoded, so a few bytes can describe billions of structs.
+  # A payload may decode to this many elements (structs and JSON values), the default
+  # limit of yrs.
+  @element_limit 100_000
+  @elements_per_byte 16
+
   defp new_dec(bin) do
     {_feature, r} = Lib0.read_var_uint(bin)
     {kc, r} = Lib0.read_var_buf(r)
@@ -424,9 +432,16 @@ defmodule Yex.Pure.UpdateV2 do
       type_ref: dec_uint(tr),
       len: dec_uint(ln),
       keys: %{},
-      rest: r
+      rest: r,
+      elements: @element_limit + @elements_per_byte * byte_size(bin)
     }
   end
+
+  # takes `n` elements off the budget
+  defp consume(%{elements: left} = d, n) when n <= left, do: %{d | elements: left - n}
+
+  defp consume(_d, _n),
+    do: throw("payload exceeds the limit of elements allowed to be decoded")
 
   for col <- [:key_clock, :client, :left, :right, :info, :parent, :type_ref, :len] do
     defp rd(%{unquote(col) => c} = d, unquote(col)) do
@@ -453,12 +468,14 @@ defmodule Yex.Pure.UpdateV2 do
   defp rd_left(d) do
     {c, d} = rd(d, :client)
     {k, d} = rd(d, :left)
+    if k < 0, do: throw(:unexpected_value)
     {{c, k}, d}
   end
 
   defp rd_right(d) do
     {c, d} = rd(d, :client)
     {k, d} = rd(d, :right)
+    if k < 0, do: throw(:unexpected_value)
     {{c, k}, d}
   end
 
@@ -496,20 +513,20 @@ defmodule Yex.Pure.UpdateV2 do
   defp read_structs(d, 0, _c, clock, acc), do: {Enum.reverse(acc), d, clock}
 
   defp read_structs(d, n, client, clock, acc) do
-    {info, d} = rd(d, :info)
+    {info, d} = d |> consume(1) |> rd(:info)
 
     case info &&& 0x1F do
       0 ->
         {len, d} = rd(d, :len)
 
-        read_structs(d, n - 1, client, clock + len, [
+        read_structs(d, n - 1, client, Lib0.clock_end(clock, len), [
           %{kind: :gc, id: {client, clock}, len: len} | acc
         ])
 
       10 ->
         {len, d} = rd_rest(d, &Lib0.read_var_uint/1)
 
-        read_structs(d, n - 1, client, clock + len, [
+        read_structs(d, n - 1, client, Lib0.clock_end(clock, len), [
           %{kind: :skip, id: {client, clock}, len: len} | acc
         ])
 
@@ -547,7 +564,7 @@ defmodule Yex.Pure.UpdateV2 do
           content: content
         }
 
-        read_structs(d, n - 1, client, clock + len, [st | acc])
+        read_structs(d, n - 1, client, Lib0.clock_end(clock, len), [st | acc])
     end
   end
 
@@ -558,6 +575,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp read_content(d, 2) do
     {n, d} = rd(d, :len)
+    d = consume(d, n)
 
     {l, d} =
       Enum.map_reduce(1..n//1, d, fn _, d ->
@@ -637,7 +655,7 @@ defmodule Yex.Pure.UpdateV2 do
           {len1, r} = Lib0.read_var_uint(r)
           k = cur + diff
           len = len1 + 1
-          {[{k, len} | l], r, k + len}
+          {[{k, len} | l], r, Lib0.clock_end(k, len)}
         end)
 
       {Map.update(acc, client, Enum.reverse(ranges), &(&1 ++ Enum.reverse(ranges))), r}

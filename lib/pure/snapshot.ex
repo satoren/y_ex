@@ -51,7 +51,7 @@ defmodule Yex.Pure.Snapshot do
             {b, r} = Lib0.read_var_uint(r)
             {start, len} = if v2, do: {pos + a, b + 1}, else: {a, b}
             acc = if len > 0, do: [{start, len} | acc], else: acc
-            {acc, r, start + len}
+            {acc, r, Lib0.clock_end(start, len)}
           end)
 
         ds =
