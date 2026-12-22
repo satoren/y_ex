@@ -3,7 +3,7 @@
 use crate::any::{self, sub};
 use crate::atoms;
 use crate::json;
-use crate::reader::{utf16_len, Reader};
+use crate::reader::{clock_end, utf16_len, Reader};
 use crate::{Fallback, R};
 use rustler::types::tuple::make_tuple;
 use rustler::{Binary, Encoder, Env, Term};
@@ -45,7 +45,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
         for _ in 0..num {
             let (st, len) = read_struct(env, bin, &mut r, client, clock)?;
             list.push(st);
-            clock = clock.checked_add(len).ok_or(Fallback)?;
+            clock = clock_end(clock, len)?;
         }
     }
     let ckeys: Vec<Term<'a>> = order.iter().map(|c| c.encode(env)).collect();
@@ -258,6 +258,7 @@ fn read_ds<'a>(env: Env<'a>, r: &mut Reader) -> R<Term<'a>> {
         for _ in 0..m {
             let k = r.var_uint()?;
             let l = r.var_uint()?;
+            clock_end(k, l)?;
             if l > 0 {
                 ranges.push(make_tuple(env, &[k.encode(env), l.encode(env)]));
             }

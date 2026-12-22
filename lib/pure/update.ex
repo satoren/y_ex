@@ -51,14 +51,14 @@ defmodule Yex.Pure.Update do
       0 ->
         {len, r} = Lib0.read_var_uint(r)
 
-        read_structs(r, n - 1, client, clock + len, [
+        read_structs(r, n - 1, client, Lib0.clock_end(clock, len), [
           %{kind: :gc, id: {client, clock}, len: len} | acc
         ])
 
       10 ->
         {len, r} = Lib0.read_var_uint(r)
 
-        read_structs(r, n - 1, client, clock + len, [
+        read_structs(r, n - 1, client, Lib0.clock_end(clock, len), [
           %{kind: :skip, id: {client, clock}, len: len} | acc
         ])
 
@@ -98,7 +98,7 @@ defmodule Yex.Pure.Update do
           content: content
         }
 
-        read_structs(r, n - 1, client, clock + len, [st | acc])
+        read_structs(r, n - 1, client, Lib0.clock_end(clock, len), [st | acc])
     end
   end
 
@@ -121,6 +121,7 @@ defmodule Yex.Pure.Update do
         Lib0.read_n(r, m, fn b ->
           {k, b} = Lib0.read_var_uint(b)
           {l, b} = Lib0.read_var_uint(b)
+          _ = Lib0.clock_end(k, l)
           {{k, l}, b}
         end)
 

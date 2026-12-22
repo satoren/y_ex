@@ -84,6 +84,19 @@ impl<'b> Reader<'b> {
     }
 }
 
+/// Clocks are u32 in yrs: a struct or delete range must not reach past that.
+#[inline]
+pub fn clock_end(clock: u64, len: u64) -> R<u64> {
+    match clock.checked_add(len) {
+        Some(end) if end <= u32::MAX as u64 => Ok(end),
+        _ => Err(Fallback),
+    }
+}
+
+/// Arrays and maps may nest this deep in `Any` and JSON values. The code reading and
+/// writing them is recursive, and overflowing the stack of a NIF kills the whole VM.
+pub const MAX_DEPTH: u32 = 512;
+
 /// UTF-16 length of valid UTF-8.
 #[inline]
 pub fn utf16_len(s: &[u8]) -> u64 {

@@ -5,6 +5,7 @@
 //! falls back to Elixir.
 
 use crate::atoms;
+use crate::reader::MAX_DEPTH;
 use crate::{Fallback, R};
 use rustler::{Binary, Encoder, Env, OwnedBinary, Term, TermType};
 
@@ -52,11 +53,12 @@ impl<'s, 'a> Parser<'s, 'a> {
     }
 
     fn value(&mut self, depth: u32) -> R<Term<'a>> {
-        if depth > 512 {
+        let env = self.env;
+        let c = self.peek()?;
+        if matches!(c, b'{' | b'[') && depth >= MAX_DEPTH {
             return Err(Fallback);
         }
-        let env = self.env;
-        match self.peek()? {
+        match c {
             b'{' => {
                 self.i += 1;
                 let mut raw: Vec<Vec<u8>> = Vec::new();
@@ -282,7 +284,7 @@ pub fn encode_top(out: &mut Vec<u8>, t: Term) -> R<()> {
 }
 
 fn encode(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
-    if depth > 512 {
+    if depth > MAX_DEPTH {
         return Err(Fallback);
     }
     let env = t.get_env();

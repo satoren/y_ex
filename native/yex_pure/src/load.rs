@@ -12,7 +12,7 @@ use crate::atoms;
 use crate::decode::wrap;
 use crate::encode::byte_at16;
 use crate::json;
-use crate::reader::{utf16_len, Reader};
+use crate::reader::{clock_end, utf16_len, Reader, MAX_DEPTH};
 use crate::{Fallback, R};
 use rustler::types::binary::NewBinary;
 use rustler::types::tuple::make_tuple;
@@ -217,7 +217,13 @@ struct Br<'a> {
     kind: Term<'a>,
     tag: Term<'a>,
     item: Option<Id>,
+    // shared types around this one
+    depth: u32,
 }
+
+/// Clocks `load` accepts in an update: this many, and more for every byte of it.
+const MAX_CLOCKS: u64 = 4_000_000;
+const CLOCKS_PER_BYTE: u64 = 64;
 
 struct St<'a, 's> {
     src: &'s [u8],
@@ -303,7 +309,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                     }
                 }
             };
-            clock = clock.checked_add(st.len()).ok_or(Fallback)?;
+            clock = clock_end(clock, st.len())?;
             clients[pos].1.push(st);
         }
     }
@@ -316,8 +322,8 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
         for _ in 0..m {
             let k = r.var_uint()?;
             let l = r.var_uint()?;
+            clock_end(k, l)?;
             if l > 0 {
-                k.checked_add(l).ok_or(Fallback)?;
                 ranges.push((k, l));
             }
         }
@@ -349,6 +355,7 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
             }
         };
         for _ in 0..num {
+            d.consume(1)?;
             let info = d.info.read()? as u8;
             let st = match info & 0x1F {
                 0 => DStruct::Gc((client, clock), d.len.read()?),
@@ -391,6 +398,7 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                         1 => (C::Deleted, d.len.read()?),
                         2 => {
                             let n = d.len.read()?;
+                            d.consume(n)?;
                             let mut items = Vec::with_capacity((n as usize).min(4096));
                             for _ in 0..n {
                                 let (o, l) = d.str_range()?;
@@ -430,7 +438,7 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                                 2 => atoms::text(),
                                 3 => {
                                     let t = d.key()?;
-                                    clock = clock.checked_add(1).ok_or(Fallback)?;
+                                    clock = clock_end(clock, 1)?;
                                     clients[pos].1.push(DStruct::Item {
                                         id: (client, clock - 1),
                                         len: 1,
@@ -471,7 +479,7 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                     }
                 }
             };
-            clock = clock.checked_add(st.len()).ok_or(Fallback)?;
+            clock = clock_end(clock, st.len())?;
             clients[pos].1.push(st);
         }
     }
@@ -486,7 +494,7 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
         for _ in 0..m {
             let k = cur.checked_add(r.var_uint()?).ok_or(Fallback)?;
             let l = r.var_uint()?.checked_add(1).ok_or(Fallback)?;
-            cur = k.checked_add(l).ok_or(Fallback)?;
+            cur = clock_end(k, l)?;
             ranges.push((k, l));
         }
         match ds.iter_mut().find(|(c, _)| *c == client) {
@@ -719,7 +727,14 @@ impl<'a, 's> St<'a, 's> {
         Ok(i)
     }
 
-    fn add_branch(&mut self, key: BKey, kind: Term<'a>, tag: Term<'a>, item: Option<Id>) -> u32 {
+    fn add_branch(
+        &mut self,
+        key: BKey,
+        kind: Term<'a>,
+        tag: Term<'a>,
+        item: Option<Id>,
+        depth: u32,
+    ) -> u32 {
         if let Some(&b) = self.bkeys.get(&key) {
             return b;
         }
@@ -735,6 +750,7 @@ impl<'a, 's> St<'a, 's> {
             kind,
             tag,
             item,
+            depth,
         });
         b
     }
@@ -821,7 +837,7 @@ impl<'a, 's> St<'a, 's> {
                 },
                 DParent::Root(name) => {
                     let (u, n) = (self.undefined, self.nil);
-                    (Some(self.add_branch(BKey::Root(name), u, n, None)), dps)
+                    (Some(self.add_branch(BKey::Root(name), u, n, None, 0)), dps)
                 }
             }
         };
@@ -938,7 +954,15 @@ impl<'a, 's> St<'a, 's> {
             self.delete(it_left.unwrap())?;
         }
         if let Some((kind, tag)) = content_type {
-            self.add_branch(BKey::Item((c, k)), kind, tag, Some((c, k)));
+            // delete/1 and gc_item/2 recurse into nested types: deep ones are left to Elixir
+            let depth = match self.items[i].parent {
+                Some(p) => self.branches[p as usize].depth + 1,
+                None => 0,
+            };
+            if depth > MAX_DEPTH {
+                return Err(Fallback);
+            }
+            self.add_branch(BKey::Item((c, k)), kind, tag, Some((c, k)), depth);
         } else if is_deleted_content {
             self.tds.push((c, k, len));
             self.note(c, k, len);
@@ -1311,6 +1335,12 @@ fn load<'a>(
     skip_gc: bool,
 ) -> R<Term<'a>> {
     let (clients, ds) = decoded;
+    // `St::owner` holds an entry per clock, but a GC or deleted struct covers any number of
+    // clocks in a few bytes: leave updates with implausibly many of them to Elixir
+    let clocks = clients.iter().flat_map(|(_, q)| q).map(|st| st.len());
+    if clocks.fold(0u64, u64::saturating_add) > MAX_CLOCKS + CLOCKS_PER_BYTE * bin.len() as u64 {
+        return Err(Fallback);
+    }
     let mut s = St {
         src: bin.as_slice(),
         items: Vec::new(),
@@ -1325,7 +1355,7 @@ fn load<'a>(
         nil: atoms::nil().encode(env),
     };
     for (name, kind, tag) in roots {
-        s.add_branch(BKey::Root(name.as_slice().to_vec()), *kind, *tag, None);
+        s.add_branch(BKey::Root(name.as_slice().to_vec()), *kind, *tag, None, 0);
     }
 
     // Update.apply: integrate clients in ascending order until nothing moves

@@ -85,6 +85,19 @@ defmodule Yex.Pure.Lib0 do
 
   # ---- decoding ----  (all decoders take a binary and return {value, rest})
 
+  # Limits on untrusted input, the same ones yrs applies.
+  #
+  # Clocks are u32 in yrs: a struct or delete range must not reach past this.
+  @max_clock 0xFFFFFFFF
+  # Arrays and maps may nest this deep in an `Any` (or JSON) value.
+  @max_depth 512
+
+  def max_depth, do: @max_depth
+
+  @doc "The clock after `len` units from `clock`. Throws when it leaves the u32 range."
+  def clock_end(clock, len) when clock + len <= @max_clock, do: clock + len
+  def clock_end(_clock, _len), do: throw(:unexpected_value)
+
   def read_u8(<<b, rest::binary>>), do: {b, rest}
   def read_u8(<<>>), do: throw({:end_of_buffer, 1})
 
@@ -95,6 +108,10 @@ defmodule Yex.Pure.Lib0 do
     do: {a ||| b <<< 7 ||| c <<< 14, rest}
 
   def read_var_uint(bin), do: read_var_uint(bin, 0, 0)
+
+  # 10 bytes hold any 64 bit integer; without a limit a long run of continuation bytes
+  # would build an ever growing integer
+  defp read_var_uint(_, _, shift) when shift >= 70, do: throw(:invalid_var_int)
 
   defp read_var_uint(<<1::1, v::7, rest::binary>>, acc, shift),
     do: read_var_uint(rest, acc ||| v <<< shift, shift + 7)
@@ -127,41 +144,46 @@ defmodule Yex.Pure.Lib0 do
 
   def read_var_buf(bin), do: read_var_string(bin)
 
-  def read_any(<<127, rest::binary>>), do: {:undefined, rest}
-  def read_any(<<126, rest::binary>>), do: {nil, rest}
-  def read_any(<<125, rest::binary>>), do: read_var_int(rest)
-  def read_any(<<124, f::float-32, rest::binary>>), do: {f, rest}
-  def read_any(<<123, f::float-64, rest::binary>>), do: {f, rest}
-  def read_any(<<122, n::signed-64, rest::binary>>), do: {n, rest}
-  def read_any(<<121, rest::binary>>), do: {false, rest}
-  def read_any(<<120, rest::binary>>), do: {true, rest}
-  def read_any(<<119, rest::binary>>), do: read_var_string(rest)
+  def read_any(bin), do: read_any(bin, 0)
 
-  def read_any(<<118, rest::binary>>) do
+  defp read_any(<<127, rest::binary>>, _), do: {:undefined, rest}
+  defp read_any(<<126, rest::binary>>, _), do: {nil, rest}
+  defp read_any(<<125, rest::binary>>, _), do: read_var_int(rest)
+  defp read_any(<<124, f::float-32, rest::binary>>, _), do: {f, rest}
+  defp read_any(<<123, f::float-64, rest::binary>>, _), do: {f, rest}
+  defp read_any(<<122, n::signed-64, rest::binary>>, _), do: {n, rest}
+  defp read_any(<<121, rest::binary>>, _), do: {false, rest}
+  defp read_any(<<120, rest::binary>>, _), do: {true, rest}
+  defp read_any(<<119, rest::binary>>, _), do: read_var_string(rest)
+
+  defp read_any(<<tag, _::binary>>, depth) when tag in 117..118 and depth >= @max_depth,
+    do: throw(:unexpected_value)
+
+  defp read_any(<<118, rest::binary>>, depth) do
     {len, rest} = read_var_uint(rest)
 
     {pairs, rest} =
-      Enum.reduce(List.duplicate(nil, len), {[], rest}, fn _, {acc, r} ->
+      read_n(rest, len, fn r ->
         {k, r} = read_var_string(r)
-        {v, r} = read_any(r)
-        {[{k, v} | acc], r}
+        {v, r} = read_any(r, depth + 1)
+        {{k, v}, r}
       end)
 
-    {Map.new(pairs), rest}
+    {pairs |> Enum.reverse() |> Map.new(), rest}
   end
 
-  def read_any(<<117, rest::binary>>) do
+  defp read_any(<<117, rest::binary>>, depth) do
     {len, rest} = read_var_uint(rest)
-    read_n(rest, len, &read_any/1)
+    read_n(rest, len, &read_any(&1, depth + 1))
   end
 
-  def read_any(<<116, rest::binary>>) do
+  defp read_any(<<116, rest::binary>>, _) do
     {b, rest} = read_var_buf(rest)
     {{:buffer, b}, rest}
   end
 
-  def read_any(<<>>), do: throw({:end_of_buffer, 1})
-  def read_any(_), do: throw(:unexpected_value)
+  defp read_any(<<>>, _), do: throw({:end_of_buffer, 1})
+  defp read_any(_, _), do: throw(:unexpected_value)
 
   def read_n(bin, n, fun), do: read_n(bin, n, fun, [])
   defp read_n(bin, 0, _fun, acc), do: {Enum.reverse(acc), bin}

@@ -7,7 +7,7 @@ use crate::decode::wrap;
 use crate::encode::{byte_at16, client_structs, content_ref};
 use crate::item;
 use crate::json;
-use crate::reader::{utf16_len, Reader};
+use crate::reader::{clock_end, utf16_len, Reader};
 use crate::writer;
 use crate::{Fallback, R};
 use rustler::types::tuple::{get_tuple, make_tuple};
@@ -119,6 +119,12 @@ impl<'b> DiffRle<'b> {
     }
 }
 
+/// The columns are run-length encoded, so a few bytes can describe billions of structs.
+/// A payload may decode to this many elements (structs and JSON values), as in
+/// `Yex.Pure.UpdateV2`.
+const ELEMENT_LIMIT: u64 = 100_000;
+const ELEMENTS_PER_BYTE: u64 = 16;
+
 pub(crate) struct Dec<'a, 'b> {
     env: Env<'a>,
     bin: &'b Binary<'a>,
@@ -136,6 +142,7 @@ pub(crate) struct Dec<'a, 'b> {
     pub(crate) len: UintRle<'b>,
     pub(crate) rest: Reader<'b>,
     pub(crate) keys: Vec<Term<'a>>,
+    elements: u64,
 }
 
 fn column<'b>(buf: &'b [u8], r: &mut Reader) -> R<Reader<'b>> {
@@ -219,7 +226,14 @@ impl<'a, 'b> Dec<'a, 'b> {
             },
             rest: r,
             keys: Vec::new(),
+            elements: ELEMENT_LIMIT + ELEMENTS_PER_BYTE * buf.len() as u64,
         })
+    }
+
+    /// Takes `n` elements off the budget.
+    pub(crate) fn consume(&mut self, n: u64) -> R<()> {
+        self.elements = self.elements.checked_sub(n).ok_or(Fallback)?;
+        Ok(())
     }
 
     /// Next string off the string column as (offset, byte length) in `bin`.
@@ -308,6 +322,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
             Vec::new()
         });
         for _ in 0..num {
+            d.consume(1)?;
             let info = d.info.read()? as u8;
             let id = make_tuple(env, &[client.encode(env), clock.encode(env)]);
             let (st, len) = match info & 0x1F {
@@ -356,7 +371,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
                 }
             };
             by_client.get_mut(&client).unwrap().push(st);
-            clock = clock.checked_add(len).ok_or(Fallback)?;
+            clock = clock_end(clock, len)?;
         }
     }
     let ckeys: Vec<Term<'a>> = order.iter().map(|c| c.encode(env)).collect();
@@ -388,7 +403,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
             let k = cur.checked_add(diff).ok_or(Fallback)?;
             let len = len1.checked_add(1).ok_or(Fallback)?;
             list.push(make_tuple(env, &[k.encode(env), len.encode(env)]));
-            cur = k.checked_add(len).ok_or(Fallback)?;
+            cur = clock_end(k, len)?;
         }
     }
     let dkeys: Vec<Term<'a>> = order.iter().map(|c| c.encode(env)).collect();
@@ -417,6 +432,7 @@ fn read_content<'a>(d: &mut Dec<'a, '_>, cref: u8) -> R<(Term<'a>, u64)> {
         }
         2 => {
             let n = d.len.read()?;
+            d.consume(n)?;
             let mut items = Vec::with_capacity((n as usize).min(4096));
             for _ in 0..n {
                 let (_, s) = d.str()?;

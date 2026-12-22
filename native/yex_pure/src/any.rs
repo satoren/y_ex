@@ -1,7 +1,7 @@
 //! lib0 `Any` values, mirroring `Yex.Pure.Lib0.read_any/1` and `Lib0.any/1`.
 
 use crate::atoms;
-use crate::reader::Reader;
+use crate::reader::{Reader, MAX_DEPTH};
 use crate::writer;
 use crate::{Fallback, R};
 use rustler::types::tuple::make_tuple;
@@ -9,7 +9,14 @@ use rustler::{Binary, Encoder, Env, Term, TermType};
 
 /// Decodes one value. Strings and buffers are sub-binaries of `bin`.
 pub fn read<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader) -> R<Term<'a>> {
+    read_nested(env, bin, r, 0)
+}
+
+fn read_nested<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, depth: u32) -> R<Term<'a>> {
     let tag = r.u8()?;
+    if matches!(tag, 117 | 118) && depth >= MAX_DEPTH {
+        return Err(Fallback);
+    }
     Ok(match tag {
         127 => atoms::undefined().encode(env),
         126 => atoms::nil().encode(env),
@@ -47,7 +54,7 @@ pub fn read<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader) -> R<Term<'a>> {
             let mut vals: Vec<Term<'a>> = Vec::with_capacity(n.min(1024));
             for _ in 0..n {
                 let (o, l) = r.var_bytes()?;
-                let v = read(env, bin, r)?;
+                let v = read_nested(env, bin, r, depth + 1)?;
                 // the first occurrence of a key wins, as in the Elixir decoder
                 let kb = &r.buf[o..o + l];
                 if raw_keys.iter().any(|&(ko, kl)| &r.buf[ko..ko + kl] == kb) {
@@ -63,7 +70,7 @@ pub fn read<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader) -> R<Term<'a>> {
             let n = r.var_uint()? as usize;
             let mut items: Vec<Term<'a>> = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
-                items.push(read(env, bin, r)?);
+                items.push(read_nested(env, bin, r, depth + 1)?);
             }
             items.encode(env)
         }
@@ -83,6 +90,14 @@ pub fn sub<'a>(env: Env<'a>, bin: &Binary<'a>, o: usize, l: usize) -> R<Term<'a>
 // ------------------------------------------------------------------ encoding
 
 pub fn write(out: &mut Vec<u8>, t: Term) -> R<()> {
+    write_nested(out, t, 0)
+}
+
+/// Deeper values can only come from local edits; Elixir encodes those.
+fn write_nested(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
+    if depth > MAX_DEPTH {
+        return Err(Fallback);
+    }
     match t.get_type() {
         TermType::Atom => {
             if t == atoms::nil().encode(t.get_env()) {
@@ -129,7 +144,7 @@ pub fn write(out: &mut Vec<u8>, t: Term) -> R<()> {
             out.push(117);
             writer::var_uint(out, n as u64);
             for el in t.into_list_iterator().map_err(|_| Fallback)? {
-                write(out, el)?;
+                write_nested(out, el, depth + 1)?;
             }
         }
         TermType::Map => {
@@ -155,7 +170,7 @@ pub fn write(out: &mut Vec<u8>, t: Term) -> R<()> {
             writer::var_uint(out, size as u64);
             for (k, v) in rustler::types::map::MapIterator::new(t).ok_or(Fallback)? {
                 key_string(out, k)?;
-                write(out, v)?;
+                write_nested(out, v, depth + 1)?;
             }
         }
         _ => return Err(Fallback),

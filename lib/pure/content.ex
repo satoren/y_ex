@@ -329,8 +329,25 @@ defmodule Yex.Pure.Content do
   defp to_json_term(v), do: v
 
   def json_decode(s) do
+    v = parse_json(s)
+
+    # n nested values take at least 2n bytes, so short strings need no check
+    if byte_size(s) > 2 * Lib0.max_depth() and too_deep?(v, Lib0.max_depth()),
+      do: throw(:unexpected_value),
+      else: v
+  end
+
+  defp parse_json(s) do
     JSON.decode!(s)
   rescue
     _ -> nil
   end
+
+  defp too_deep?(v, 0), do: is_list(v) or is_map(v)
+  defp too_deep?(v, left) when is_list(v), do: Enum.any?(v, &too_deep?(&1, left - 1))
+
+  defp too_deep?(v, left) when is_map(v),
+    do: Enum.any?(v, fn {_, x} -> too_deep?(x, left - 1) end)
+
+  defp too_deep?(_, _), do: false
 end
