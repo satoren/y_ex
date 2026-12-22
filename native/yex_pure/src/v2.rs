@@ -281,17 +281,18 @@ impl<'a, 'b> Dec<'a, 'b> {
     }
 }
 
+/// `known`: as for decode_update_v1, the receiver's own encoded (v2) delete set.
 #[rustler::nif]
-fn decode_update_v2<'a>(env: Env<'a>, bin: Binary<'a>) -> Term<'a> {
-    wrap(env, decode(env, &bin))
+fn decode_update_v2<'a>(env: Env<'a>, bin: Binary<'a>, known: Binary<'a>) -> Term<'a> {
+    wrap(env, decode(env, &bin, known.as_slice()))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn decode_update_v2_dirty<'a>(env: Env<'a>, bin: Binary<'a>) -> Term<'a> {
-    wrap(env, decode(env, &bin))
+fn decode_update_v2_dirty<'a>(env: Env<'a>, bin: Binary<'a>, known: Binary<'a>) -> Term<'a> {
+    wrap(env, decode(env, &bin, known.as_slice()))
 }
 
-fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
+fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
     let mut d = Dec::new(env, bin)?;
     let nil = atoms::nil().encode(env);
 
@@ -362,7 +363,13 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
     let cvals: Vec<Term<'a>> = order.iter().map(|c| by_client[c].encode(env)).collect();
     let clients = Term::map_from_term_arrays(env, &ckeys, &cvals).map_err(|_| Fallback)?;
 
-    // delete set
+    // delete set (skipped when it is the receiver's own, see decode_update_v1)
+    if !known.is_empty() && d.rest.buf[d.rest.pos..].starts_with(known) {
+        d.rest.pos += known.len();
+        let pos = d.rest.pos;
+        let rest = sub(env, bin, pos, bin.len() - pos)?;
+        return Ok(make_tuple(env, &[clients, Term::map_new(env), rest]));
+    }
     let r = &mut d.rest;
     let n = r.var_uint()?;
     let mut order: Vec<u64> = Vec::new();

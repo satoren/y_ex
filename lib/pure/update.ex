@@ -14,9 +14,13 @@ defmodule Yex.Pure.Update do
     {structs, ds, rest}
   end
 
-  @doc "Decodes an update into {structs_by_client, delete_set}. Throws on malformed input."
-  def decode(bin) do
-    case Native.decode_v1(bin) do
+  @doc """
+  Decodes an update into {structs_by_client, delete_set}. Throws on malformed input.
+  With `known` (the receiver's encoded delete set, see ds_bin/2) a delete set equal to
+  it comes back as `%{}`: applying it would change nothing.
+  """
+  def decode(bin, known \\ "") do
+    case Native.decode_v1(bin, known) do
       {:ok, decoded} -> decoded
       :fallback -> decode_elixir(bin)
     end
@@ -157,7 +161,13 @@ defmodule Yex.Pure.Update do
   end
 
   @doc "Delete set bytes of the whole store (v1, or v2 with `v2: true`)."
-  def store_ds_bin(%Store{dsx: {ds, pend}} = s, v2 \\ false) do
+  def store_ds_bin(s, v2 \\ false)
+
+  # the cache from ds_bin/2 holds while the delete set is the same term
+  def store_ds_bin(%Store{dsx: dsx, dsb: {dsx, b1, _}}, false) when b1 != nil, do: b1
+  def store_ds_bin(%Store{dsx: dsx, dsb: {dsx, _, b2}}, true) when b2 != nil, do: b2
+
+  def store_ds_bin(%Store{dsx: {ds, pend}} = s, v2) do
     case Native.encode_ds(ds, pend, v2) do
       {:ok, bin} ->
         bin
@@ -166,6 +176,24 @@ defmodule Yex.Pure.Update do
         ds = Store.ds_from_store(s)
         if v2, do: Yex.Pure.UpdateV2.encode_ds(ds), else: IO.iodata_to_binary(encode_ds(ds))
     end
+  end
+
+  @doc """
+  The store's encoded delete set (v1 or v2), and the store caching it. Every update
+  carries the sender's whole delete set, so a peer in sync sends and receives the same
+  bytes again and again: encode them once, and let decode/2 skip an equal one.
+  """
+  def ds_bin(%Store{dsx: dsx, dsb: dsb} = s, v2 \\ false) do
+    bin = store_ds_bin(s, v2)
+
+    {b1, b2} =
+      case dsb do
+        {^dsx, b1, b2} -> {b1, b2}
+        _ -> {nil, nil}
+      end
+
+    dsb = if v2, do: {dsx, b1, bin}, else: {dsx, bin, b2}
+    {bin, %{s | dsb: dsb}}
   end
 
   @doc false

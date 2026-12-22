@@ -22,11 +22,16 @@ defmodule Yex.Pure.Native do
   @dirty_update_bytes 131_072
   @dirty_encode_items 30_000
 
-  @doc "Decodes an update v1 like `Yex.Pure.Update.decode/1`: `{:ok, decoded}` or `:fallback`."
-  def decode_v1(bin) when byte_size(bin) > @dirty_update_bytes,
-    do: decoded(decode_update_v1_dirty(bin))
+  @doc """
+  Decodes an update v1 like `Yex.Pure.Update.decode/2`: `{:ok, decoded}` or `:fallback`. `known` is the receiver's own encoded delete set: a sender's
+  delete set equal to it is skipped and returned as `%{}` (it deletes nothing new).
+  """
+  def decode_v1(bin, known \\ "")
 
-  def decode_v1(bin), do: decoded(decode_update_v1(bin))
+  def decode_v1(bin, known) when byte_size(bin) > @dirty_update_bytes,
+    do: decoded(decode_update_v1_dirty(bin, known))
+
+  def decode_v1(bin, known), do: decoded(decode_update_v1(bin, known))
 
   @doc """
   Encodes the structs part of an update v1 from the store: `{:ok, binary}` or `:fallback`.
@@ -37,10 +42,13 @@ defmodule Yex.Pure.Native do
 
   def encode_structs(items, index, clients), do: encode_structs_v1(items, index, clients)
 
-  def decode_v2(bin) when byte_size(bin) > @dirty_update_bytes,
-    do: decoded(decode_update_v2_dirty(bin))
+  @doc "Decodes an update v2, with `known` as for decode_v1/2 (the v2 delete set)."
+  def decode_v2(bin, known \\ "")
 
-  def decode_v2(bin), do: decoded(decode_update_v2(bin))
+  def decode_v2(bin, known) when byte_size(bin) > @dirty_update_bytes,
+    do: decoded(decode_update_v2_dirty(bin, known))
+
+  def decode_v2(bin, known), do: decoded(decode_update_v2(bin, known))
 
   # The decoders return structs as tuples; map literals here are far cheaper
   # than building maps through the NIF API.
@@ -110,12 +118,12 @@ defmodule Yex.Pure.Native do
     def encode_ds(_ds, _pend, _v2), do: :erlang.nif_error(:nif_not_loaded)
     def text_string_nif(_items, _start), do: :erlang.nif_error(:nif_not_loaded)
     def text_string_dirty(_items, _start), do: :erlang.nif_error(:nif_not_loaded)
-    def decode_update_v1(_bin), do: :erlang.nif_error(:nif_not_loaded)
-    def decode_update_v1_dirty(_bin), do: :erlang.nif_error(:nif_not_loaded)
+    def decode_update_v1(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
+    def decode_update_v1_dirty(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
     def encode_structs_v1(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
     def encode_structs_v1_dirty(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
-    def decode_update_v2(_bin), do: :erlang.nif_error(:nif_not_loaded)
-    def decode_update_v2_dirty(_bin), do: :erlang.nif_error(:nif_not_loaded)
+    def decode_update_v2(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
+    def decode_update_v2_dirty(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
     def encode_store_v2_nif(_i, _x, _c, _d), do: :erlang.nif_error(:nif_not_loaded)
     def encode_store_v2_dirty(_i, _x, _c, _d), do: :erlang.nif_error(:nif_not_loaded)
     def encode_decoded_v2_nif(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
@@ -128,12 +136,12 @@ defmodule Yex.Pure.Native do
     def encode_ds(_ds, _pend, _v2), do: :fallback
     def text_string_nif(_items, _start), do: :fallback
     def text_string_dirty(_items, _start), do: :fallback
-    def decode_update_v1(_bin), do: :fallback
-    def decode_update_v1_dirty(_bin), do: :fallback
+    def decode_update_v1(_bin, _known), do: :fallback
+    def decode_update_v1_dirty(_bin, _known), do: :fallback
     def encode_structs_v1(_items, _index, _clients), do: :fallback
     def encode_structs_v1_dirty(_items, _index, _clients), do: :fallback
-    def decode_update_v2(_bin), do: :fallback
-    def decode_update_v2_dirty(_bin), do: :fallback
+    def decode_update_v2(_bin, _known), do: :fallback
+    def decode_update_v2_dirty(_bin, _known), do: :fallback
     def encode_store_v2_nif(_i, _x, _c, _d), do: :fallback
     def encode_store_v2_dirty(_i, _x, _c, _d), do: :fallback
     def encode_decoded_v2_nif(_c, _d), do: :fallback

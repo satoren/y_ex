@@ -28,6 +28,8 @@ defmodule Yex.Pure.Store do
             extra: %{},
             # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
             dsx: {%{}, []},
+            # {dsx, v1 binary | nil, v2 binary | nil}: dsx encoded, see Update.ds_bin/2
+            dsb: nil,
             # client => sorted [{clock, len}] holes left by structs integrated past a gap
             skips: %{},
             # search markers: bid => [{index, item_id, attrs}], see marker/3

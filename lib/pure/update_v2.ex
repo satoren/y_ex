@@ -512,8 +512,8 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   @doc "Decodes a v2 update into {structs_by_client, delete_set, rest}. Throws on bad input."
-  def decode(bin) do
-    case Native.decode_v2(bin) do
+  def decode(bin, known \\ "") do
+    case Native.decode_v2(bin, known) do
       {:ok, decoded} -> decoded
       :fallback -> decode_elixir(bin)
     end

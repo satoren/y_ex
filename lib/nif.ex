@@ -1018,9 +1018,12 @@ defmodule Yex.Nif do
   def encode_state_as_update_v1(doc, txn, sv, limit) do
     with {:ok, remote} <- decode_sv_arg(sv) do
       r(doc, txn, fn s ->
-        if exceeds?(s, limit),
-          do: {:dirty, s},
-          else: {{:ok, Update.encode_state_as_update(s, remote)}, s}
+        if exceeds?(s, limit) do
+          {:dirty, s}
+        else
+          {_, s} = Update.ds_bin(s)
+          {{:ok, Update.encode_state_as_update(s, remote)}, s}
+        end
       end)
     end
   end
@@ -1053,22 +1056,40 @@ defmodule Yex.Nif do
     do: encode_diff_and_state_vector_v1(doc, txn, sv, nil)
 
   def apply_update_v1(%Yex.Doc{reference: ref} = doc, nil, update) do
-    # Loading into an empty doc outside a transaction takes the native one-pass path.
-    loaded =
+    # One call: loading into an empty doc takes the native one-pass path; otherwise the
+    # update is decoded here, against the doc's own delete set (an equal one is skipped)
+    # and without copying the decoded terms into a message.
+    result =
       DocProc.raw(ref, fn s ->
         case Update.load_into_empty(s, update) do
           {:ok, s} -> {:ok, s}
-          :fallback -> {:fallback, s}
+          :fallback when s.txn != nil -> {:slow, s}
+          :fallback -> apply_v1_in_doc(s, update)
         end
       end)
 
-    case loaded do
-      :ok -> :ok
-      :fallback -> apply_update_v1_slow(doc, nil, update)
+    case result do
+      :slow -> apply_update_v1_slow(doc, nil, update)
+      other -> other
     end
   end
 
   def apply_update_v1(doc, txn, update), do: apply_update_v1_slow(doc, txn, update)
+
+  # what apply_update_v1_slow/3 does for a doc with no open transaction
+  defp apply_v1_in_doc(s, update) do
+    {known, s} = Update.ds_bin(s)
+
+    case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(Update.decode(update, known))} end) do
+      {:ok, {structs, ds, _rest}} ->
+        s = Yex.Pure.Txn.begin(s, nil, make_ref())
+        s = %{s | txn: %{s.txn | local: false}}
+        {:ok, s |> Update.apply(structs, ds) |> Yex.Pure.Txn.commit()}
+
+      err ->
+        {err, s}
+    end
+  end
 
   defp apply_update_v1_slow(doc, txn, update) do
     case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(Update.decode(update))} end) do
@@ -1224,9 +1245,12 @@ defmodule Yex.Nif do
   def encode_state_as_update_v2(doc, txn, sv, limit) do
     with {:ok, remote} <- decode_sv_v2_arg(sv) do
       r(doc, txn, fn s ->
-        if exceeds?(s, limit),
-          do: {:dirty, s},
-          else: {{:ok, UpdateV2.encode_state_as_update(s, remote)}, s}
+        if exceeds?(s, limit) do
+          {:dirty, s}
+        else
+          {_, s} = Update.ds_bin(s, true)
+          {{:ok, UpdateV2.encode_state_as_update(s, remote)}, s}
+        end
       end)
     end
   end
@@ -1235,21 +1259,39 @@ defmodule Yex.Nif do
     do: encode_state_as_update_v2(doc, txn, sv, nil)
 
   def apply_update_v2(%Yex.Doc{reference: ref} = doc, nil, update) do
-    loaded =
+    # one call, as apply_update_v1/3
+    result =
       DocProc.raw(ref, fn s ->
         case Update.load_into_empty(s, update, :v2) do
           {:ok, s} -> {:ok, s}
-          :fallback -> {:fallback, s}
+          :fallback when s.txn != nil -> {:slow, s}
+          :fallback -> apply_v2_in_doc(s, update)
         end
       end)
 
-    case loaded do
-      :ok -> :ok
-      :fallback -> apply_update_v2_slow(doc, nil, update)
+    case result do
+      :slow -> apply_update_v2_slow(doc, nil, update)
+      other -> other
     end
   end
 
   def apply_update_v2(doc, txn, update), do: apply_update_v2_slow(doc, txn, update)
+
+  defp apply_v2_in_doc(s, update) do
+    {known, s} = Update.ds_bin(s, true)
+
+    case guard_decode(fn ->
+           {:ok, Yex.Pure.Weak.check_update!(UpdateV2.decode(update, known))}
+         end) do
+      {:ok, {structs, ds, _rest}} ->
+        s = Yex.Pure.Txn.begin(s, nil, make_ref())
+        s = %{s | txn: %{s.txn | local: false}}
+        {:ok, s |> Update.apply(structs, ds) |> Yex.Pure.Txn.commit()}
+
+      err ->
+        {err, s}
+    end
+  end
 
   defp apply_update_v2_slow(doc, txn, update) do
     case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(UpdateV2.decode(update))} end) do

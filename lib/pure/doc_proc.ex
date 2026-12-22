@@ -69,12 +69,19 @@ defmodule Yex.Pure.DocProc do
   @impl true
   def handle_call(msg, {pid, _} = from, s) do
     Process.put(:yex_pure_caller, pid)
-    subs = Map.keys(s.subs)
-    ums = Map.keys(Yex.Pure.Undo.managers(s))
 
     case handle(msg, from, s) do
-      {:reply, r, s2, t} -> {:reply, r, track_owner(s2, pid, subs, ums), t}
+      {:reply, r, s2, t} -> {:reply, r, track_owner(s2, s, pid), t}
     end
+  end
+
+  # most calls register nothing: the maps are then the very same terms (compared in O(1))
+  defp track_owner(s2, s, pid) do
+    ums = Yex.Pure.Undo.managers(s)
+
+    if s2.subs == s.subs and Yex.Pure.Undo.managers(s2) == ums,
+      do: s2,
+      else: track_owner(s2, pid, Map.keys(s.subs), Map.keys(ums))
   end
 
   # NIF subscriptions and undo managers were freed with the last term referencing them,
@@ -147,7 +154,7 @@ defmodule Yex.Pure.DocProc do
         true ->
           # a read changes nothing but may leave caches behind
           {r, s2} = fun.(s)
-          {r, %{s | strs: s2.strs}}
+          {r, %{s | strs: s2.strs, dsb: s2.dsb}}
       end
     end)
   end

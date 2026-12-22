@@ -9,14 +9,17 @@ use rustler::types::tuple::make_tuple;
 use rustler::{Binary, Encoder, Env, Term};
 use std::collections::HashMap;
 
+/// `known`: the receiver's own encoded delete set (or empty). A sender's delete set
+/// that is byte for byte the same deletes nothing new, so it is skipped undecoded
+/// and returned as an empty map.
 #[rustler::nif]
-fn decode_update_v1<'a>(env: Env<'a>, bin: Binary<'a>) -> Term<'a> {
-    wrap(env, decode(env, &bin))
+fn decode_update_v1<'a>(env: Env<'a>, bin: Binary<'a>, known: Binary<'a>) -> Term<'a> {
+    wrap(env, decode(env, &bin, known.as_slice()))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn decode_update_v1_dirty<'a>(env: Env<'a>, bin: Binary<'a>) -> Term<'a> {
-    wrap(env, decode(env, &bin))
+fn decode_update_v1_dirty<'a>(env: Env<'a>, bin: Binary<'a>, known: Binary<'a>) -> Term<'a> {
+    wrap(env, decode(env, &bin, known.as_slice()))
 }
 
 pub fn wrap<'a>(env: Env<'a>, r: R<Term<'a>>) -> Term<'a> {
@@ -26,7 +29,7 @@ pub fn wrap<'a>(env: Env<'a>, r: R<Term<'a>>) -> Term<'a> {
     }
 }
 
-fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
+fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
     let mut r = Reader::new(bin.as_slice());
     let n = r.var_uint()?;
     let mut order: Vec<u64> = Vec::new();
@@ -49,7 +52,13 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Term<'a>> {
     let cvals: Vec<Term<'a>> = order.iter().map(|c| by_client[c].encode(env)).collect();
     let clients = Term::map_from_term_arrays(env, &ckeys, &cvals).map_err(|_| Fallback)?;
 
-    let ds = read_ds(env, &mut r)?;
+    // the encoding is self-delimiting: a prefix equal to `known` is the whole delete set
+    let ds = if !known.is_empty() && bin.as_slice()[r.pos..].starts_with(known) {
+        r.pos += known.len();
+        Term::map_new(env)
+    } else {
+        read_ds(env, &mut r)?
+    };
     let pos = r.pos;
     let rest = sub(env, bin, pos, bin.len() - pos)?;
     Ok(make_tuple(env, &[clients, ds, rest]))

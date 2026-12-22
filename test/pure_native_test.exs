@@ -189,6 +189,73 @@ defmodule Yex.Pure.NativeTest do
     assert length(Array.to_list(a)) == 596
   end
 
+  test "an update's delete set equal to the receiver's own is skipped undecoded" do
+    d = Doc.new()
+    t = Doc.get_text(d, "t")
+    Text.insert(t, 0, "hello world")
+    Text.delete(t, 2, 3)
+    Text.delete(t, 6, 1)
+    {:ok, sv} = Yex.encode_state_vector(d)
+    {:ok, sv2} = Yex.encode_state_vector_v2(d)
+    Text.insert(t, 1, "x")
+    {:ok, u1} = Yex.encode_state_as_update(d, sv)
+    {:ok, u2} = Yex.encode_state_as_update_v2(d, sv2)
+
+    s = store(d)
+    {own1, s} = Update.ds_bin(s)
+    {own2, s} = Update.ds_bin(s, true)
+    assert {own1, own2} == {Update.store_ds_bin(s), Update.store_ds_bin(s, true)}
+
+    {structs, ds, rest} = Update.decode(u1)
+    assert ds != %{}
+    assert {^structs, ds0, ^rest} = Update.decode(u1, own1)
+    assert ds0 == %{}
+
+    {structs2, ds2, rest2} = UpdateV2.decode(u2)
+    assert ds2 == ds
+    assert {^structs2, ds20, ^rest2} = UpdateV2.decode(u2, own2)
+    assert ds20 == %{}
+
+    # another delete set is decoded in full
+    other = Doc.new()
+    Text.insert(Doc.get_text(other, "t"), 0, "abc")
+    Text.delete(Doc.get_text(other, "t"), 0, 1)
+    {other1, _} = Update.ds_bin(store(other))
+    assert {^structs, ^ds, ^rest} = Update.decode(u1, other1)
+  end
+
+  test "peers with different deletions converge through apply_update" do
+    a = Doc.with_options(%Yex.Doc.Options{client_id: 1})
+    b = Doc.with_options(%Yex.Doc.Options{client_id: 2})
+    Text.insert(Doc.get_text(a, "t"), 0, "abcdefghij")
+    {:ok, u} = Yex.encode_state_as_update(a)
+    :ok = Yex.apply_update(b, u)
+
+    for {da, db, v2} <- [{a, b, false}, {b, a, true}, {a, b, true}, {b, a, false}] do
+      Text.delete(Doc.get_text(da, "t"), 1, 1)
+      Text.delete(Doc.get_text(db, "t"), 3, 2)
+      {:ok, sva} = if(v2, do: Yex.encode_state_vector_v2(da), else: Yex.encode_state_vector(da))
+      {:ok, svb} = if(v2, do: Yex.encode_state_vector_v2(db), else: Yex.encode_state_vector(db))
+
+      if v2 do
+        {:ok, ua} = Yex.encode_state_as_update_v2(da, svb)
+        {:ok, ub} = Yex.encode_state_as_update_v2(db, sva)
+        :ok = Yex.apply_update_v2(db, ua)
+        :ok = Yex.apply_update_v2(da, ub)
+      else
+        {:ok, ua} = Yex.encode_state_as_update(da, svb)
+        {:ok, ub} = Yex.encode_state_as_update(db, sva)
+        :ok = Yex.apply_update(db, ua)
+        :ok = Yex.apply_update(da, ub)
+      end
+
+      assert Text.to_string(Doc.get_text(da, "t")) == Text.to_string(Doc.get_text(db, "t"))
+      assert Update.store_ds_bin(store(da)) == Update.store_ds_bin(store(db))
+    end
+
+    assert Text.to_string(Doc.get_text(a, "t")) == "a"
+  end
+
   test "text_string reads the live strings in list order" do
     s = Yex.LocalDoc.new().store
     {s, bid} = Store.get_or_create_root(s, "t", :text)
