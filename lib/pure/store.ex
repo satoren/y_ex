@@ -270,7 +270,8 @@ defmodule Yex.Pure.Store do
   end
 
   @doc """
-  The client's structs from `clock` on, with holes: `{:item, id, offset}` or `{:skip, clock, len}`.
+  The client's structs from `clock` on, with holes: `{:item, item, offset}` or `{:skip, clock, len}`.
+  The items come along so that encoding looks each one up only once.
   """
   def client_entries_from(s, c, clock) do
     ids =
@@ -292,18 +293,20 @@ defmodule Yex.Pure.Store do
           ids
       end
 
-    {entries, _} =
-      Enum.flat_map_reduce(ids, clock, fn {_, k} = id, pos ->
-        len = itm(Map.fetch!(s.items, id), :len)
+    entries(ids, s.items, clock)
+  end
 
-        cond do
-          k + len <= pos -> {[], pos}
-          k > pos -> {[{:skip, pos, k - pos}, {:item, id, 0}], k + len}
-          true -> {[{:item, id, pos - k}], k + len}
-        end
-      end)
+  defp entries([], _items, _pos), do: []
 
-    entries
+  defp entries([{_, k} = id | ids], items, pos) do
+    itm(len: len) = it = :erlang.map_get(id, items)
+    stop = k + len
+
+    cond do
+      stop <= pos -> entries(ids, items, pos)
+      k > pos -> [{:skip, pos, k - pos}, {:item, it, 0} | entries(ids, items, stop)]
+      true -> [{:item, it, pos - k} | entries(ids, items, stop)]
+    end
   end
 
   def item(s, id), do: Map.fetch!(s.items, id)

@@ -179,7 +179,7 @@ defmodule Yex.Pure.Update do
           Lib0.var_uint(c),
           Lib0.var_uint(clock),
           Enum.map(entries, fn
-            {:item, id, offset} -> write_item(s, Store.item(s, id), offset)
+            {:item, it, offset} -> write_item(s, it, offset)
             {:skip, _k, len} -> [<<10>>, Lib0.var_uint(len)]
           end)
         ]
