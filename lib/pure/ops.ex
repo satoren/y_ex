@@ -4,6 +4,7 @@ defmodule Yex.Pure.Ops do
   # `Yex.LocalDoc.*` (what the public modules there pass on) or, inside a document process,
   # of `Yex.Doc` (`%Yex.Map{}` ...). Nested types come out as the same family of handles.
 
+  import Yex.Pure.Item
   alias Yex.LocalDoc
   alias Yex.Pure.{Ref, Snapshot, Sticky, Store, Text, Txn, Types, Undo, Weak, Xml}
 
@@ -307,7 +308,7 @@ defmodule Yex.Pure.Ops do
   def xml_child_index(doc, type, node),
     do: look(doc, type, &index_of(Xml.child_items(&1, &2), id_of(node)))
 
-  defp index_of(items, bid), do: Enum.find_index(items, &({:item, &1.id} == bid))
+  defp index_of(items, bid), do: Enum.find_index(items, &({:item, itm(&1, :id)} == bid))
 
   def xml_descendants(%LocalDoc{handle: h} = doc, type) do
     look(doc, type, fn s, bid ->

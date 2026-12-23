@@ -8,6 +8,7 @@ defmodule Yex.Nif do
   # What works on a document is in `Yex.LocalDoc` and `Yex.Pure.Ops`; the functions here run it inside the
   # document's process and give nested types out as handles of the calling `%Yex.Doc{}`.
 
+  import Yex.Pure.Item
   alias Yex.LocalDoc
   alias Yex.Pure.{Decode, DocProc, Lib0, Ops, Ref, Store, Types, Update}
 
@@ -192,7 +193,7 @@ defmodule Yex.Nif do
 
           case Subdocs.subdocs(ps)[id] do
             %{pid: ^pid} = e ->
-              deleted = match?(%{deleted: true}, Store.get_item(ps, id))
+              deleted = match?(itm(deleted: true), Store.get_item(ps, id))
               ps = Yex.Pure.Txn.begin(ps, nil, make_ref())
               ps = Subdocs.replace_destroyed(ps, id, e)
               t = ps.txn
