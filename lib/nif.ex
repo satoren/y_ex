@@ -876,14 +876,14 @@ defmodule Yex.Nif do
 
   def sticky_index_decode_v1(doc, bin) do
     case Decode.guard(fn -> {:ok, Sticky.decode_v1(bin)} end) do
-      {:ok, st} -> %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: :after}
+      {:ok, sticky} -> sticky_struct(doc, sticky)
       err -> err
     end
   end
 
   def sticky_index_decode_v2(doc, bin) do
     case Decode.guard(fn -> {:ok, Sticky.decode_v2(bin)} end) do
-      {:ok, st} -> %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: :after}
+      {:ok, sticky} -> sticky_struct(doc, sticky)
       err -> err
     end
   end
@@ -892,13 +892,13 @@ defmodule Yex.Nif do
 
   def sticky_index_from_json(json, doc) do
     case Sticky.from_json(json) do
-      {:ok, {_, assoc} = st} ->
-        {:ok, %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: assoc}}
-
-      :error ->
-        {:error, :invalid_json}
+      {:ok, sticky} -> {:ok, sticky_struct(doc, sticky)}
+      :error -> {:error, :invalid_json}
     end
   end
+
+  defp sticky_struct(doc, {_scope, assoc} = sticky),
+    do: %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(sticky), assoc: assoc}
 
   def sticky_index_assoc(%Yex.StickyIndex{assoc: :before}), do: -1
   def sticky_index_assoc(%Yex.StickyIndex{assoc: :after}), do: 0
