@@ -114,16 +114,23 @@ defmodule Yex.Pure.DocProc do
   @impl true
   def handle_call(msg, {pid, _} = from, doc) do
     Process.put(:yex_pure_caller, pid)
-    subs = Map.keys(doc.store.subs)
-    ums = Map.keys(Yex.Pure.Undo.managers(doc.store))
 
     try do
       {r, doc2} = handle(msg, from, doc)
-      s = doc2.store |> flush() |> track_owner(pid, subs, ums)
+      s = doc2.store |> flush() |> track_owner(doc.store, pid)
       {:reply, {:ok, r}, %{doc2 | store: s}, @idle}
     catch
       kind, reason -> {:reply, {:raise, kind, reason, __STACKTRACE__}, doc, @idle}
     end
+  end
+
+  # most calls register nothing: the maps are then the very same terms (compared in O(1))
+  defp track_owner(s2, s, pid) do
+    ums = Yex.Pure.Undo.managers(s)
+
+    if s2.subs == s.subs and Yex.Pure.Undo.managers(s2) == ums,
+      do: s2,
+      else: track_owner(s2, pid, Map.keys(s.subs), Map.keys(ums))
   end
 
   # NIF subscriptions and undo managers were freed with the last term referencing them,

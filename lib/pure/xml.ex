@@ -1,6 +1,7 @@
 defmodule Yex.Pure.Xml do
   @moduledoc false
   # XmlFragment / XmlElement / XmlText on top of the list, map and text operations.
+  import Yex.Pure.Item
   alias Yex.Pure.{Store, Types, Text, Content}
 
   def xml_input(%Yex.XmlTextPrelim{} = p), do: {:prelim, :xml_text, p}
@@ -44,7 +45,7 @@ defmodule Yex.Pure.Xml do
     Types.list_items(s, bid) |> Enum.take_while(&xml_node?/1)
   end
 
-  def xml_node?(%{content: {:type, k, _}}) when k in [:xml_element, :xml_text, :xml_fragment],
+  def xml_node?(itm(content: {:type, k, _})) when k in [:xml_element, :xml_text, :xml_fragment],
     do: true
 
   def xml_node?(_), do: false
@@ -53,7 +54,7 @@ defmodule Yex.Pure.Xml do
   def tree_walk(s, bid) do
     child_items(s, bid)
     |> Enum.flat_map(fn it ->
-      cbid = {:item, it.id}
+      cbid = {:item, itm(it, :id)}
       b = Store.branch(s, cbid)
 
       if b && b.kind in [:xml_element, :xml_fragment] do
@@ -71,7 +72,7 @@ defmodule Yex.Pure.Xml do
     s
     |> tree_walk(bid)
     |> Enum.filter(fn it ->
-      case it.content do
+      case itm(it, :content) do
         {:type, :xml_element, t} when is_binary(t) -> String.upcase(t) == tag
         _ -> false
       end
@@ -110,16 +111,16 @@ defmodule Yex.Pure.Xml do
   defp inner_string(s, bid) do
     Types.list_items(s, bid)
     |> Enum.map(fn it ->
-      case it.content do
-        {:type, _, _} -> to_string(s, {:item, it.id})
+      case itm(it, :content) do
+        {:type, _, _} -> to_string(s, {:item, itm(it, :id)})
         c -> c |> Content.values() |> Enum.map(&any_string/1)
       end
     end)
   end
 
   defp value_string(s, it) do
-    case it.content do
-      {:type, _, _} -> to_string_any_type(s, {:item, it.id})
+    case itm(it, :content) do
+      {:type, _, _} -> to_string_any_type(s, {:item, itm(it, :id)})
       c -> c |> Content.values() |> List.last() |> any_string()
     end
   end
@@ -193,9 +194,9 @@ defmodule Yex.Pure.Xml do
       {:item, id} ->
         it = Store.item(s, id)
 
-        case it.parent && Store.branch(s, it.parent) do
+        case itm(it, :parent) && Store.branch(s, itm(it, :parent)) do
           %{kind: k} when k in [:xml_element, :xml_fragment, :xml_text] ->
-            Types.out_type(s, doc, it.parent)
+            Types.out_type(s, doc, itm(it, :parent))
 
           _ ->
             nil
@@ -205,7 +206,7 @@ defmodule Yex.Pure.Xml do
 
   def sibling(s, doc, {:item, id}, dir) do
     it = Store.item(s, id)
-    next_sibling(s, doc, Map.get(it, dir), dir)
+    next_sibling(s, doc, side(it, dir), dir)
   end
 
   def sibling(_s, _doc, _, _), do: nil
@@ -216,11 +217,11 @@ defmodule Yex.Pure.Xml do
     it = Store.item(s, id)
 
     case it do
-      %{deleted: false, content: {:type, _, _}} ->
+      itm(deleted: false, content: {:type, _, _}) ->
         if xml_node?(it), do: Types.out_value(s, doc, it), else: nil
 
       _ ->
-        next_sibling(s, doc, Map.get(it, dir), dir)
+        next_sibling(s, doc, side(it, dir), dir)
     end
   end
 end

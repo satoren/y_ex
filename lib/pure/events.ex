@@ -2,6 +2,7 @@ defmodule Yex.Pure.Events do
   @moduledoc false
   # Builds shared type events at commit (port of Yjs YEvent / YTextEvent) and posts
   # them for the observe / observe_deep subscriptions.
+  import Yex.Pure.Item
   alias Yex.Pure.{Store, Types, Text, Content, Ref, Txn}
 
   def emit(%{subs: subs} = s) when map_size(subs) == 0, do: s
@@ -74,7 +75,7 @@ defmodule Yex.Pure.Events do
 
       {:item, id} ->
         case Store.get_item(s, id) do
-          %{parent: p} when p != nil -> [bid | ancestors(s, p)]
+          itm(parent: p) when p != nil -> [bid | ancestors(s, p)]
           _ -> [bid]
         end
     end
@@ -90,13 +91,13 @@ defmodule Yex.Pure.Events do
     it = Store.item(s, id)
 
     seg =
-      if it.parent_sub != nil do
-        it.parent_sub
+      if itm(it, :parent_sub) != nil do
+        itm(it, :parent_sub)
       else
-        index_of(s, it.parent, id)
+        index_of(s, itm(it, :parent), id)
       end
 
-    path(s, from, it.parent, [seg | acc])
+    path(s, from, itm(it, :parent), [seg | acc])
   end
 
   defp index_of(s, parent, id) do
@@ -109,8 +110,8 @@ defmodule Yex.Pure.Events do
 
   defp count_until(s, cur, id, acc) do
     it = Store.item(s, cur)
-    acc = if not it.deleted and Store.countable?(it), do: acc + it.len, else: acc
-    count_until(s, it.right, id, acc)
+    acc = if not itm(it, :deleted) and Store.countable?(it), do: acc + itm(it, :len), else: acc
+    count_until(s, itm(it, :right), id, acc)
   end
 
   # ------------------------------------------------------------------ event construction
@@ -152,8 +153,8 @@ defmodule Yex.Pure.Events do
     end
   end
 
-  defp adds?(t, %{id: {c, k}}), do: k >= Map.get(t.before_state, c, 0)
-  defp deletes?(t, %{id: id}), do: Store.ds_contains?(t.ds, id)
+  defp adds?(t, itm(id: {c, k})), do: k >= Map.get(t.before_state, c, 0)
+  defp deletes?(t, itm(id: id)), do: Store.ds_contains?(t.ds, id)
 
   # Yjs YEvent.changes.delta
   def list_delta(s, t, doc, bid) do
@@ -181,11 +182,11 @@ defmodule Yex.Pure.Events do
 
     {ops, last} =
       cond do
-        it.deleted ->
+        itm(it, :deleted) ->
           if deletes?(t, it) and not adds?(t, it) do
             case last do
-              %{delete: n} -> {ops, %{delete: n + it.len}}
-              _ -> {push(ops, last), %{delete: it.len}}
+              %{delete: n} -> {ops, %{delete: n + itm(it, :len)}}
+              _ -> {push(ops, last), %{delete: itm(it, :len)}}
             end
           else
             {ops, last}
@@ -204,19 +205,19 @@ defmodule Yex.Pure.Events do
 
         true ->
           case last do
-            %{retain: n} -> {ops, %{retain: n + it.len}}
-            _ -> {push(ops, last), %{retain: it.len}}
+            %{retain: n} -> {ops, %{retain: n + itm(it, :len)}}
+            _ -> {push(ops, last), %{retain: itm(it, :len)}}
           end
       end
 
-    list_walk(s, t, doc, it.right, ops, last)
+    list_walk(s, t, doc, itm(it, :right), ops, last)
   end
 
   defp push(ops, nil), do: ops
   defp push(ops, op), do: [op | ops]
 
   defp item_values(s, doc, it) do
-    case it.content do
+    case itm(it, :content) do
       {:type, _, _} -> [Types.out_value(s, doc, it)]
       {:doc, _, _} -> [Types.out_value(s, doc, it)]
       c -> c |> Content.values() |> Enum.map(&Types.out_any/1)
@@ -237,7 +238,7 @@ defmodule Yex.Pure.Events do
 
           change =
             if adds?(t, it) do
-              prev = first_non_added_left(s, t, it.left)
+              prev = first_non_added_left(s, t, itm(it, :left))
 
               if deletes?(t, it) do
                 if prev != nil and deletes?(t, prev),
@@ -267,11 +268,11 @@ defmodule Yex.Pure.Events do
 
   defp first_non_added_left(s, t, id) do
     it = Store.item(s, id)
-    if adds?(t, it), do: first_non_added_left(s, t, it.left), else: it
+    if adds?(t, it), do: first_non_added_left(s, t, itm(it, :left)), else: it
   end
 
   defp last_value(s, doc, it) do
-    case it.content do
+    case itm(it, :content) do
       {:deleted} -> nil
       {:gc} -> nil
       _ -> Types.item_value(s, doc, it)
@@ -310,7 +311,7 @@ defmodule Yex.Pure.Events do
     it = Store.item(s, id)
 
     st =
-      case it.content do
+      case itm(it, :content) do
         c when elem(c, 0) in [:type, :embed] ->
           cond do
             adds?(t, it) ->
@@ -326,7 +327,7 @@ defmodule Yex.Pure.Events do
               st = if st.action != :delete, do: %{add_op(s, st) | action: :delete}, else: st
               %{st | delete: st.delete + 1}
 
-            not it.deleted ->
+            not itm(it, :deleted) ->
               st = if st.action != :retain, do: %{add_op(s, st) | action: :retain}, else: st
               %{st | retain: st.retain + 1}
 
@@ -348,7 +349,7 @@ defmodule Yex.Pure.Events do
               st = if st.action != :delete, do: %{add_op(s, st) | action: :delete}, else: st
               %{st | delete: st.delete + Text.index_len(s, it)}
 
-            not it.deleted ->
+            not itm(it, :deleted) ->
               st = if st.action != :retain, do: %{add_op(s, st) | action: :retain}, else: st
               %{st | retain: st.retain + Text.index_len(s, it)}
 
@@ -387,7 +388,7 @@ defmodule Yex.Pure.Events do
                   st
                 end
 
-              not it.deleted ->
+              not itm(it, :deleted) ->
                 st = %{st | old: Map.put(st.old, key, value)}
 
                 case Map.fetch(st.attrs, key) do
@@ -406,7 +407,7 @@ defmodule Yex.Pure.Events do
                 st
             end
 
-          if not it.deleted do
+          if not itm(it, :deleted) do
             st = if st.action == :insert, do: add_op(s, st), else: st
             cur = if value == nil, do: Map.delete(st.cur, key), else: Map.put(st.cur, key, value)
             %{st | cur: cur}
@@ -418,7 +419,7 @@ defmodule Yex.Pure.Events do
           st
       end
 
-    text_walk(s, t, doc, it.right, st)
+    text_walk(s, t, doc, itm(it, :right), st)
   end
 
   defp add_op(_s, %{action: nil} = st), do: st

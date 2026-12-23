@@ -12,6 +12,9 @@ defmodule Yex.Pure.Content do
   #   {:format, key, term}       ContentFormat
   #   {:type, kind, tag}         ContentType (branch lives in state.branches)
   #   {:any, [term]}             ContentAny
+  #   {:any_chunks, [[term]], n} ContentAny built by merges: its value lists newest
+  #                              first (appending to a list copies it, so merges
+  #                              collect chunks instead), n values in all
   #   {:doc, guid, opts}         ContentDoc
   #   {:move, bin}               ContentMove (opaque)
 
@@ -26,6 +29,7 @@ defmodule Yex.Pure.Content do
   def ref({:format, _, _}), do: 6
   def ref({:type, _, _}), do: 7
   def ref({:any, _}), do: 8
+  def ref({:any_chunks, _, _}), do: 8
   def ref({:doc, _, _}), do: 9
   def ref({:move, _}), do: 11
 
@@ -36,6 +40,7 @@ defmodule Yex.Pure.Content do
 
   def len({:string, s}), do: len16(s)
   def len({:any, l}), do: length(l)
+  def len({:any_chunks, _, n}), do: n
   def len({:json, l}), do: length(l)
   def len(_), do: 1
 
@@ -58,6 +63,8 @@ defmodule Yex.Pure.Content do
     {{:any, a}, {:any, b}}
   end
 
+  def split({:any_chunks, _, _} = c, offset), do: split({:any, values(c)}, offset)
+
   def split({:json, l}, offset) do
     {a, b} = Enum.split(l, offset)
     {{:json, a}, {:json, b}}
@@ -68,19 +75,29 @@ defmodule Yex.Pure.Content do
 
   def mergeable?({:string, _}, {:string, _}), do: true
   def mergeable?({:any, _}, {:any, _}), do: true
+  def mergeable?({:any_chunks, _, _}, {:any, _}), do: true
+  def mergeable?({:any, _}, {:any_chunks, _, _}), do: true
+  def mergeable?({:any_chunks, _, _}, {:any_chunks, _, _}), do: true
   def mergeable?({:json, _}, {:json, _}), do: true
   def mergeable?({:deleted}, {:deleted}), do: true
   def mergeable?({:gc}, {:gc}), do: true
   def mergeable?(_, _), do: false
 
   def merge({:string, a}, {:string, b}), do: {:string, a <> b}
-  def merge({:any, a}, {:any, b}), do: {:any, a ++ b}
+  def merge({:any, a}, {:any, b}), do: {:any_chunks, [b, a], length(a) + length(b)}
+  def merge({:any_chunks, cs, n}, {:any, b}), do: {:any_chunks, [b | cs], n + length(b)}
+  def merge({:any, a}, {:any_chunks, cs, n}), do: {:any_chunks, cs ++ [a], n + length(a)}
+
+  def merge({:any_chunks, cs1, n1}, {:any_chunks, cs2, n2}),
+    do: {:any_chunks, cs2 ++ cs1, n1 + n2}
+
   def merge({:json, a}, {:json, b}), do: {:json, a ++ b}
   def merge({:deleted}, {:deleted}), do: {:deleted}
   def merge({:gc}, {:gc}), do: {:gc}
 
   # values exposed to list readers (one per clock unit)
   def values({:any, l}), do: l
+  def values({:any_chunks, cs, _}), do: cs |> :lists.reverse() |> :lists.append()
   def values({:json, l}), do: l
   def values({:binary, b}), do: [{:buffer, b}]
   def values({:embed, e}), do: [e]
@@ -190,6 +207,7 @@ defmodule Yex.Pure.Content do
   def encode({:format, k, v}), do: [Lib0.var_string(k), Lib0.var_string(json_encode(v))]
   def encode({:type, kind, tag}), do: encode_type_ref(kind, tag)
   def encode({:any, l}), do: [Lib0.var_uint(length(l)), Enum.map(l, &Lib0.any/1)]
+  def encode({:any_chunks, _, n} = c), do: [Lib0.var_uint(n), Enum.map(values(c), &Lib0.any/1)]
   def encode({:doc, guid, opts}), do: [Lib0.var_string(guid), Lib0.any(opts)]
   def encode({:move, bin}), do: bin
 
