@@ -232,6 +232,15 @@ defmodule Yex.Pure.Sticky do
   defp assoc_bytes(:before), do: <<0x41>>
   defp assoc_bytes(:after), do: <<0>>
 
+  @doc "The index a `%Yex.StickyIndex{}` holds."
+  def from_struct!(%Yex.StickyIndex{reference: ref}) when is_binary(ref) do
+    decode_v1(ref)
+  catch
+    _, _ -> raise ArgumentError, "argument error"
+  end
+
+  def from_struct!(_), do: :erlang.error({:invalid_struct, Yex.StickyIndex})
+
   def decode_v1(bin) do
     {tag, r} = Lib0.read_var_uint(bin)
 

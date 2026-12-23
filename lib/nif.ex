@@ -4,7 +4,12 @@ defmodule Yex.Nif do
   # the public modules keep calling `Yex.Nif.*`. Functions that are not implemented yet
   # raise `Yex.Pure.NotImplementedError` (see the bottom of the module).
 
-  alias Yex.Pure.{DocProc, Store, Types, Text, Update, Lib0}
+  #
+  # What works on a document is in `Yex.LocalDoc`; the functions here run it inside the
+  # document's process and give nested types out as handles of the calling `%Yex.Doc{}`.
+
+  alias Yex.LocalDoc
+  alias Yex.Pure.{Decode, DocProc, Lib0, Ref, Store, Types, Update}
 
   def dirty_cutoff(), do: 16_384
   def dirty_encode_items(), do: 16_384
@@ -16,180 +21,67 @@ defmodule Yex.Nif do
 
   # ------------------------------------------------------------------ helpers
 
-  defp w(%Yex.Doc{reference: pid}, txn, fun), do: DocProc.write(pid, txn, fun)
-  defp r(%Yex.Doc{reference: pid}, txn, fun), do: DocProc.read(pid, txn, fun)
+  # In these, `fun` gets the LocalDoc. A shared type handle can stand for the doc.
 
-  defp deleted_msg(%Yex.Text{}), do: "Text has been deleted"
-  defp deleted_msg(%Yex.Array{}), do: "Array has been deleted"
-  defp deleted_msg(%Yex.Map{}), do: "Map has been deleted"
-  defp deleted_msg(%Yex.XmlFragment{}), do: "XmlFragment has been deleted"
-  defp deleted_msg(%Yex.XmlElement{}), do: "XmlElement has been deleted"
-  defp deleted_msg(%Yex.XmlText{}), do: "XmlText has been deleted"
-  defp deleted_msg(%Yex.WeakLink{}), do: "WeakLink has been deleted"
-  defp deleted_msg(_), do: "Shared type has been deleted"
+  # fun.(doc) -> value
+  defp read(%Yex.Doc{reference: pid} = doc, txn, fun),
+    do: DocProc.read(pid, txn, fn local -> fun.(%{local | handle: doc}) end)
 
-  @doc false
-  def ensure_alive(s, t) do
-    bid = bid(t)
+  defp read(%{doc: doc}, txn, fun), do: read(doc, txn, fun)
 
-    case bid do
-      {:root, name} ->
-        case Store.branch(s, bid) do
-          nil -> elem(Store.get_or_create_root(s, name, kind_of(t)), 0)
-          _ -> s
-        end
-
-      {:item, id} ->
-        case {Store.branch(s, bid), Store.get_item(s, id)} do
-          {nil, _} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
-          {_, %{deleted: true}} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
-          {_, nil} -> raise Yex.DeletedSharedTypeError, deleted_msg(t)
-          _ -> s
-        end
-    end
-  end
-
-  @doc false
-  def bid(%{reference: ref}), do: Yex.Pure.Ref.decode(ref)
-
-  defp kind_of(%Yex.Text{}), do: :text
-  defp kind_of(%Yex.Array{}), do: :array
-  defp kind_of(%Yex.Map{}), do: :map
-  defp kind_of(%Yex.XmlFragment{}), do: :xml_fragment
-  defp kind_of(%Yex.XmlElement{}), do: :xml_element
-  defp kind_of(%Yex.XmlText{}), do: :xml_text
-  defp kind_of(_), do: :undefined
-
-  # write on a shared type: fun.(s) -> {reply, s}
-  defp tw(%{doc: doc} = t, txn, fun) do
-    w(doc, txn, fn s ->
-      s = ensure_alive(s, t)
-      fun.(s)
+  # fun.(doc) -> {doc, value}
+  defp write(%Yex.Doc{reference: pid} = doc, txn, fun) do
+    DocProc.write(pid, txn, fn local ->
+      {local, value} = fun.(%{local | handle: doc})
+      {value, local}
     end)
   end
 
-  defp tr(%{doc: doc} = t, txn, fun) do
-    r(doc, txn, fn s ->
-      s = ensure_alive(s, t)
-      {fun.(s), s}
-    end)
-  end
+  defp write(%{doc: doc}, txn, fun), do: write(doc, txn, fun)
 
-  defp norm_insert_index(len, index) when index < 0, do: max(0, min(len, len + index + 1))
-  defp norm_insert_index(len, index), do: max(0, min(len, index))
+  # fun.(doc) -> doc
+  defp edit(t, txn, fun), do: write(t, txn, &{fun.(&1), :ok})
 
-  defp norm_index(len, index) when index < 0, do: len + index
-  defp norm_index(_len, index), do: index
+  # Work above a limit is left to the `_dirty` twin of the function, as in the NIF (where
+  # that one ran on a dirty scheduler): these answer `:dirty` instead of calling `fun`.
+  defp read_within(t, txn, limit, fun),
+    do: read(t, txn, &if(LocalDoc.clock_sum(&1) > limit, do: :dirty, else: fun.(&1)))
 
-  defp capped(len, index, length) do
-    index = norm_index(len, index)
-    remaining = max(len - max(index, 0), 0)
-    actual = min(length, remaining)
-    if actual <= 0 or index < 0, do: nil, else: {index, actual}
-  end
-
-  defp exceeds?(_s, nil), do: false
-  defp exceeds?(s, limit), do: Enum.reduce(s.sv, 0, fn {_, k}, acc -> acc + k end) > limit
-
-  defp encoding_error(msg), do: {:error, {:encoding_exception, msg}}
-
-  defp guard_decode(fun) do
-    fun.()
-  rescue
-    e in [MatchError, FunctionClauseError, CaseClauseError, ArgumentError] ->
-      encoding_error(Exception.message(e))
-  catch
-    :throw, {:plain, msg} -> {:error, msg}
-    :throw, reason -> encoding_error(decode_message(reason))
-  end
-
-  @doc false
-  def decode_message(:invalid_var_int), do: "failed to decode variable length integer"
-
-  def decode_message({:end_of_buffer, n}),
-    do:
-      "while trying to read more data (expected: #{n} bytes), an unexpected end of buffer was reached"
-
-  def decode_message(r) when r in [:unexpected_end, :unexpected_end_of_buffer],
-    do: decode_message({:end_of_buffer, 1})
-
-  def decode_message(:unexpected_value), do: "while reading, an unexpected value was found"
-  def decode_message(msg) when is_binary(msg), do: msg
-  def decode_message(other), do: inspect(other)
+  defp bid(%{reference: ref}), do: Ref.decode(ref)
 
   # ------------------------------------------------------------------ doc
 
-  def doc_new() do
-    new_doc(%{client_id: :rand.uniform(4_294_967_295), guid: uuid()})
-  end
+  def doc_new(), do: new_doc([])
 
   def doc_with_options(%Yex.Doc.Options{} = o) do
-    client_id =
-      case o.client_id do
-        nil -> :rand.uniform(4_294_967_295)
-        c when is_integer(c) and c >= 0 and c <= @max_client_id -> c
-        _ -> raise ArgumentError, "client id must be in 0..9007199254740991"
-      end
-
-    new_doc(%{
-      client_id: client_id,
-      guid: o.guid || uuid(),
-      collection_id: o.collection_id,
-      offset_kind: o.offset_kind || :bytes,
-      skip_gc: o.skip_gc || false,
-      auto_load: o.auto_load || false,
-      should_load: if(o.should_load == nil, do: true, else: o.should_load)
-    })
-  end
-
-  defp new_doc(opts) do
-    pid = DocProc.start(opts)
-    %Yex.Doc{reference: pid, worker_pid: nil}
-  end
-
-  defp uuid do
-    <<a::32, b::16, c::16, d::16, e::48>> = :crypto.strong_rand_bytes(16)
-
-    :io_lib.format("~8.16.0b-~4.16.0b-4~3.16.0b-~4.16.0b-~12.16.0b", [
-      a,
-      b,
-      Bitwise.band(c, 0x0FFF),
-      Bitwise.bor(Bitwise.band(d, 0x3FFF), 0x8000),
-      e
+    o
+    |> Map.take([
+      :client_id,
+      :guid,
+      :collection_id,
+      :offset_kind,
+      :skip_gc,
+      :auto_load,
+      :should_load
     ])
-    |> IO.iodata_to_binary()
+    |> Enum.reject(fn {_, v} -> v == nil end)
+    |> new_doc()
   end
 
-  defp get_root(doc, txn, name, kind, mod) do
-    w(doc, txn, fn s ->
-      {s, bid} = Store.get_or_create_root(s, name, kind)
-      {struct(mod, doc: doc, reference: Yex.Pure.Ref.encode(bid)), s}
-    end)
-  end
+  defp new_doc(opts),
+    do: %Yex.Doc{reference: DocProc.start(LocalDoc.new(opts)), worker_pid: nil}
 
-  def doc_get_or_insert_text(doc, txn, name), do: get_root(doc, txn, name, :text, Yex.Text)
-  def doc_get_or_insert_array(doc, txn, name), do: get_root(doc, txn, name, :array, Yex.Array)
-  def doc_get_or_insert_map(doc, txn, name), do: get_root(doc, txn, name, :map, Yex.Map)
+  def doc_get_or_insert_text(doc, txn, name), do: write(doc, txn, &LocalDoc.root(&1, name, :text))
+
+  def doc_get_or_insert_array(doc, txn, name),
+    do: write(doc, txn, &LocalDoc.root(&1, name, :array))
+
+  def doc_get_or_insert_map(doc, txn, name), do: write(doc, txn, &LocalDoc.root(&1, name, :map))
 
   def doc_get_or_insert_xml_fragment(doc, txn, name),
-    do: get_root(doc, txn, name, :xml_fragment, Yex.XmlFragment)
+    do: write(doc, txn, &LocalDoc.root(&1, name, :xml_fragment))
 
-  def doc_root_refs(doc, txn) do
-    r(doc, txn, fn s ->
-      refs =
-        s.branches
-        |> Enum.flat_map(fn
-          {{:root, name}, b} ->
-            kind = if b.kind == :undefined, do: :untyped, else: b.kind
-            [{name, kind}]
-
-          _ ->
-            []
-        end)
-
-      {refs, s}
-    end)
-  end
+  def doc_root_refs(doc, txn), do: read(doc, txn, &LocalDoc.roots/1)
 
   def doc_client_id(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.client_id, s} end)
   def doc_guid(%Yex.Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s.guid, s} end)
@@ -206,18 +98,7 @@ defmodule Yex.Nif do
   def doc_offset_kind(%Yex.Doc{reference: pid}),
     do: DocProc.raw(pid, fn s -> {s.offset_kind, s} end)
 
-  def doc_force_gc(doc, txn) do
-    w(doc, txn, fn s ->
-      ds = Store.ds_from_store(s)
-      ds = if s.txn, do: subtract_ds(ds, s.txn.ds), else: ds
-      {:ok, Store.gc_ds(s, ds)}
-    end)
-  end
-
-  defp subtract_ds(ds, txn_ds) do
-    # keep it simple: skip clients touched by the current transaction
-    Map.drop(ds, Map.keys(txn_ds))
-  end
+  def doc_force_gc(doc, txn), do: edit(doc, txn, &LocalDoc.force_gc/1)
 
   def doc_begin_transaction(%Yex.Doc{reference: pid}, origin),
     do: DocProc.call(pid, {:begin, origin})
@@ -231,32 +112,18 @@ defmodule Yex.Nif do
 
   # ------------------------------------------------------------------ subscriptions
 
+  # Unlike in a LocalDoc, a subscription names the process (or its event buffer) to send to.
   defp subscribe(doc, txn, kind, pid, metadata, buffer, extra \\ %{}) do
     Yex.Pure.EventBuffer.validate!(buffer, pid)
-
-    {:ok, sub_id} =
-      w(doc, txn, fn s ->
-        id = s.next_sub
-        sub = Map.merge(%{kind: kind, pid: pid, metadata: metadata, buffer: buffer}, extra)
-        {{:ok, id}, %{s | subs: Map.put(s.subs, id, sub), next_sub: id + 1}}
-      end)
-
-    {:ok, %Yex.Subscription{reference: sub_id, doc: doc}}
+    sub = Map.merge(%{kind: kind, pid: pid, metadata: metadata, buffer: buffer}, extra)
+    id = write(doc, txn, &LocalDoc.subscribe(&1, sub))
+    {:ok, %Yex.Subscription{reference: id, doc: doc}}
   end
 
-  # observers register under a read transaction (they raise while another process
-  # holds a transaction), like the NIF did.
-  defp subscribe_read(doc, txn, t, kind, pid, metadata, extra) do
-    r(doc, txn, fn s -> {ensure_alive(s, t), s} end)
-
-    {:ok, sub_id} =
-      DocProc.raw(doc.reference, fn s ->
-        id = s.next_sub
-        sub = Map.merge(%{kind: kind, pid: pid, metadata: metadata, buffer: nil}, extra)
-        {{:ok, id}, %{s | subs: Map.put(s.subs, id, sub), next_sub: id + 1}}
-      end)
-
-    {:ok, %Yex.Subscription{reference: sub_id, doc: doc}}
+  defp subscribe_type(%{doc: doc} = t, txn, kind, pid, ref, metadata) do
+    sub = %{kind: kind, pid: pid, metadata: metadata, buffer: nil, ref: ref, doc: doc}
+    id = write(doc, txn, &LocalDoc.subscribe(&1, t, sub))
+    %Yex.Subscription{reference: id, doc: doc}
   end
 
   def doc_monitor_update_v1(doc, txn, pid, metadata, buffer),
@@ -272,10 +139,11 @@ defmodule Yex.Nif do
 
   alias Yex.Pure.Subdocs
 
-  def doc_subdocs(doc, txn) do
-    r(doc, txn, fn s ->
-      {Enum.map(Subdocs.active(s), fn {_, e} -> Subdocs.wrapper(e, doc.worker_pid) end), s}
-    end)
+  def doc_subdocs(doc, txn), do: read(doc, txn, &LocalDoc.subdocs/1)
+
+  defp no_txn!(store) do
+    LocalDoc.check_no_transaction!(%LocalDoc{store: store})
+    store
   end
 
   def doc_load(%Yex.Doc{reference: ref}) do
@@ -354,430 +222,194 @@ defmodule Yex.Nif do
     DocProc.raw(doc.reference, fn s -> {:ok, %{s | subs: Map.delete(s.subs, id)}} end)
   end
 
-  def shared_type_observe(%{doc: doc} = t, txn, pid, ref, metadata) do
-    {:ok, sub} =
-      subscribe_read(doc, txn, t, :observe, pid, metadata, %{target: bid(t), ref: ref, doc: doc})
+  def shared_type_observe(t, txn, pid, ref, metadata),
+    do: subscribe_type(t, txn, :observe, pid, ref, metadata)
 
-    sub
-  end
-
-  def shared_type_observe_deep(%{doc: doc} = t, txn, pid, ref, metadata) do
-    {:ok, sub} =
-      subscribe_read(doc, txn, t, :observe_deep, pid, metadata, %{
-        target: bid(t),
-        ref: ref,
-        doc: doc
-      })
-
-    sub
-  end
+  def shared_type_observe_deep(t, txn, pid, ref, metadata),
+    do: subscribe_type(t, txn, :observe_deep, pid, ref, metadata)
 
   # ------------------------------------------------------------------ text
 
-  def text_insert(t, txn, index, content) do
-    tw(t, txn, fn s ->
-      idx = norm_insert_index(Text.length(s, bid(t)), index)
-      {:ok, Text.insert(s, bid(t), idx, content)}
-    end)
+  for kind <- [:text, :xml_text] do
+    def unquote(:"#{kind}_insert")(t, txn, index, content),
+      do: edit(t, txn, &LocalDoc.text_insert(&1, t, index, content))
+
+    def unquote(:"#{kind}_insert_with_attributes")(t, txn, index, content, attr),
+      do: edit(t, txn, &LocalDoc.text_insert(&1, t, index, content, attr))
+
+    def unquote(:"#{kind}_insert_embed")(t, txn, index, embed),
+      do: edit(t, txn, &LocalDoc.text_insert_embed(&1, t, index, embed))
+
+    def unquote(:"#{kind}_insert_embed_with_attributes")(t, txn, index, embed, attr),
+      do: edit(t, txn, &LocalDoc.text_insert_embed(&1, t, index, embed, attr))
+
+    def unquote(:"#{kind}_delete")(t, txn, index, len),
+      do: edit(t, txn, &LocalDoc.text_delete(&1, t, index, len))
+
+    def unquote(:"#{kind}_format")(t, txn, index, len, attr),
+      do: edit(t, txn, &LocalDoc.text_format(&1, t, index, len, attr))
+
+    def unquote(:"#{kind}_apply_delta")(t, txn, delta),
+      do: edit(t, txn, &LocalDoc.text_apply_delta(&1, t, delta))
+
+    def unquote(:"#{kind}_to_delta")(t, txn), do: read(t, txn, &LocalDoc.text_to_delta(&1, t))
+
+    def unquote(:"#{kind}_to_delta_with_snapshots")(t, txn, hi, lo),
+      do: read(t, txn, &LocalDoc.text_to_delta(&1, t, hi, lo))
+
+    def unquote(:"#{kind}_length")(t, txn), do: read(t, txn, &LocalDoc.text_length(&1, t))
+
+    def unquote(:"#{kind}_quote")(t, txn, index, length),
+      do: read(t, txn, &LocalDoc.text_quote(&1, t, index, length))
   end
 
-  def text_insert_with_attributes(t, txn, index, content, attr) do
-    tw(t, txn, fn s ->
-      idx = norm_insert_index(Text.length(s, bid(t)), index)
-      {:ok, Text.insert(s, bid(t), idx, content, Text.to_attrs(attr))}
-    end)
-  end
-
-  def text_insert_embed(t, txn, index, embed),
-    do: text_insert_embed_with_attributes(t, txn, index, embed, %{})
-
-  def text_insert_embed_with_attributes(t, txn, index, embed, attr) do
-    tw(t, txn, fn s ->
-      idx = norm_insert_index(Text.length(s, bid(t)), index)
-      ops = if idx > 0, do: [{:retain, idx, %{}}], else: []
-      ops = ops ++ [{:insert, Text.embed_input(embed), Text.to_attrs(attr)}]
-      {:ok, Text.apply_ops(s, bid(t), ops)}
-    end)
-  end
-
-  def text_delete(t, txn, index, len) do
-    tw(t, txn, fn s ->
-      case capped(Text.length(s, bid(t)), index, len) do
-        nil -> {:ok, s}
-        {i, l} -> {:ok, Text.delete(s, bid(t), i, l)}
-      end
-    end)
-  end
-
-  def text_format(t, txn, index, len, attr) do
-    tw(t, txn, fn s ->
-      case capped(Text.length(s, bid(t)), index, len) do
-        nil -> {:ok, s}
-        {i, l} -> {:ok, Text.format(s, bid(t), i, l, Text.to_attrs(attr))}
-      end
-    end)
-  end
-
-  def text_apply_delta(t, txn, delta) do
-    tw(t, txn, fn s -> {:ok, Text.apply_delta(s, bid(t), delta)} end)
-  end
-
-  def text_to_delta(t, txn), do: tr(t, txn, fn s -> Text.to_delta(s, t.doc, bid(t)) end)
-  def text_to_string(t, txn), do: tr(t, txn, fn s -> Text.to_string(s, bid(t)) end)
-  def text_length(t, txn), do: tr(t, txn, fn s -> Text.length(s, bid(t)) end)
+  def text_to_string(t, txn), do: read(t, txn, &LocalDoc.text_to_string(&1, t))
 
   # ------------------------------------------------------------------ array
 
-  def array_insert(a, txn, index, value) do
-    input = Types.to_input(value)
+  def array_insert(a, txn, index, value),
+    do: edit(a, txn, &LocalDoc.array_insert(&1, a, index, value))
 
-    tw(a, txn, fn s ->
-      idx = norm_insert_index(Types.list_length(s, bid(a)), index)
-      {:ok, Types.list_insert(s, bid(a), idx, [input])}
-    end)
-  end
+  def array_insert_list(a, txn, index, values),
+    do: edit(a, txn, &LocalDoc.array_insert_list(&1, a, index, values))
 
-  def array_insert_list(a, txn, index, values) do
-    inputs = Enum.map(values, &{:any, Types.to_any!(&1)})
+  def array_insert_and_get(a, txn, index, value),
+    do: write(a, txn, &LocalDoc.array_insert_and_get(&1, a, index, value))
 
-    tw(a, txn, fn s ->
-      idx = norm_insert_index(Types.list_length(s, bid(a)), index)
-      {:ok, Types.list_insert(s, bid(a), idx, inputs)}
-    end)
-  end
-
-  def array_insert_and_get(a, txn, index, value) do
-    input = Types.to_input(value)
-
-    tw(a, txn, fn s ->
-      idx = norm_insert_index(Types.list_length(s, bid(a)), index)
-      s = Types.list_insert(s, bid(a), idx, [input])
-      {it, off} = Types.list_get(s, bid(a), idx)
-      {Types.out_value(s, a.doc, it, off), s}
-    end)
-  end
-
-  def array_length(a, txn), do: tr(a, txn, fn s -> Types.list_length(s, bid(a)) end)
-  def array_to_list(a, txn), do: tr(a, txn, fn s -> Types.list_values(s, a.doc, bid(a)) end)
+  def array_length(a, txn), do: read(a, txn, &LocalDoc.array_length(&1, a))
+  def array_to_list(a, txn), do: read(a, txn, &LocalDoc.array_to_list(&1, a))
 
   def array_slice(a, txn, start, amount, step) do
-    tr(a, txn, fn s ->
-      Types.list_values(s, a.doc, bid(a))
+    read(a, txn, fn doc ->
+      doc
+      |> LocalDoc.array_to_list(a)
       |> Enum.drop(start)
       |> Enum.take(amount)
       |> Enum.take_every(step)
     end)
   end
 
-  def array_get(a, txn, index) do
-    tr(a, txn, fn s ->
-      idx = norm_index(Types.list_length(s, bid(a)), index)
+  def array_get(a, txn, index), do: read(a, txn, &LocalDoc.array_fetch(&1, a, index))
 
-      case Types.list_get(s, bid(a), idx) do
-        nil -> :error
-        {it, off} -> {:ok, Types.out_value(s, a.doc, it, off)}
-      end
-    end)
-  end
-
-  def array_delete_range(a, txn, index, length) do
-    tw(a, txn, fn s ->
-      case capped(Types.list_length(s, bid(a)), index, length) do
-        nil -> {:ok, s}
-        {i, l} -> {:ok, Types.list_delete(s, bid(a), i, l)}
-      end
-    end)
-  end
+  def array_delete_range(a, txn, index, length),
+    do: edit(a, txn, &LocalDoc.array_delete(&1, a, index, length))
 
   def array_to_json(a, txn, limit),
-    do: tr(a, txn, fn s -> if exceeds?(s, limit), do: :dirty, else: Types.to_json(s, bid(a)) end)
+    do: read_within(a, txn, limit, &LocalDoc.to_json(&1, a))
 
-  def array_to_json_dirty(a, txn), do: array_to_json(a, txn, nil)
+  def array_to_json_dirty(a, txn), do: read(a, txn, &LocalDoc.to_json(&1, a))
+
+  def array_quote(a, txn, index, length),
+    do: read(a, txn, &LocalDoc.array_quote(&1, a, index, length))
 
   # ------------------------------------------------------------------ map
 
-  def map_set(m, txn, key, value) do
-    input = Types.to_input(value)
-    tw(m, txn, fn s -> {:ok, Types.map_set(s, bid(m), key, input)} end)
-  end
-
-  def map_size(m, txn), do: tr(m, txn, fn s -> length(Types.map_entries(s, bid(m))) end)
-
-  def map_get(m, txn, key) do
-    tr(m, txn, fn s ->
-      case Types.map_get_item(s, bid(m), key) do
-        nil -> :error
-        it -> {:ok, Types.item_value(s, m.doc, it)}
-      end
-    end)
-  end
-
-  def map_contains_key(m, txn, key),
-    do: tr(m, txn, fn s -> Types.map_get_item(s, bid(m), key) != nil end)
-
-  def map_delete(m, txn, key), do: tw(m, txn, fn s -> {:ok, Types.map_delete(s, bid(m), key)} end)
+  def map_set(m, txn, key, value), do: edit(m, txn, &LocalDoc.map_set(&1, m, key, value))
+  def map_size(m, txn), do: read(m, txn, &LocalDoc.map_size(&1, m))
+  def map_get(m, txn, key), do: read(m, txn, &LocalDoc.map_fetch(&1, m, key))
+  def map_contains_key(m, txn, key), do: read(m, txn, &LocalDoc.map_has_key?(&1, m, key))
+  def map_delete(m, txn, key), do: edit(m, txn, &LocalDoc.map_delete(&1, m, key))
 
   def map_clear(m, txn, limit) do
-    if tr(m, txn, fn s -> exceeds?(s, limit) end) do
-      :dirty
-    else
-      tw(m, txn, fn s ->
-        s =
-          Types.map_entries(s, bid(m))
-          |> Enum.reduce(s, fn {_k, it}, s -> Store.delete(s, it.id) end)
-
-        {:ok, s}
-      end)
-    end
-  end
-
-  def map_clear_dirty(m, txn), do: map_clear(m, txn, nil)
-
-  def map_to_map(m, txn) do
-    tr(m, txn, fn s ->
-      Types.map_entries(s, bid(m))
-      |> Map.new(fn {k, it} -> {k, Types.item_value(s, m.doc, it)} end)
+    write(m, txn, fn doc ->
+      if LocalDoc.clock_sum(doc) > limit,
+        do: {doc, :dirty},
+        else: {LocalDoc.map_clear(doc, m), :ok}
     end)
   end
 
-  def map_keys(m, txn),
-    do: tr(m, txn, fn s -> Types.map_entries(s, bid(m)) |> Enum.map(&elem(&1, 0)) end)
+  def map_clear_dirty(m, txn), do: edit(m, txn, &LocalDoc.map_clear(&1, m))
+  def map_to_map(m, txn), do: read(m, txn, &LocalDoc.map_to_map(&1, m))
+  def map_keys(m, txn), do: read(m, txn, &LocalDoc.map_keys(&1, m))
+  def map_values(m, txn), do: m |> map_to_map(txn) |> Map.values()
 
-  def map_values(m, txn) do
-    tr(m, txn, fn s ->
-      Types.map_entries(s, bid(m)) |> Enum.map(fn {_, it} -> Types.item_value(s, m.doc, it) end)
-    end)
-  end
-
-  def map_to_json(m, txn, limit),
-    do: tr(m, txn, fn s -> if exceeds?(s, limit), do: :dirty, else: Types.to_json(s, bid(m)) end)
-
-  def map_to_json_dirty(m, txn), do: map_to_json(m, txn, nil)
+  def map_to_json(m, txn, limit), do: read_within(m, txn, limit, &LocalDoc.to_json(&1, m))
+  def map_to_json_dirty(m, txn), do: read(m, txn, &LocalDoc.to_json(&1, m))
+  def map_link(m, txn, key), do: read(m, txn, &LocalDoc.map_link(&1, m, key))
 
   # ------------------------------------------------------------------ shared types
 
-  def shared_type_branch_id(t) do
-    case bid(t) do
-      {:root, name} -> {:root, name}
-      {:item, {c, k}} -> {:nested, c, k}
-    end
-  end
-
-  def shared_type_alive(%{doc: doc} = t, txn) do
-    bid = bid(t)
-
-    r(doc, txn, fn s ->
-      alive =
-        case bid do
-          {:root, _} ->
-            true
-
-          {:item, id} ->
-            Store.branch(s, bid) != nil and match?(%{deleted: false}, Store.get_item(s, id))
-        end
-
-      {alive, s}
-    end)
-  end
-
-  def shared_type_resolve(doc, txn, branch_id) do
-    r(doc, txn, fn s ->
-      bid =
-        case branch_id do
-          {:root, name} when is_binary(name) ->
-            if String.valid?(name),
-              do: {:root, name},
-              else: raise(ArgumentError, "invalid root name")
-
-          {:nested, c, k}
-          when is_integer(c) and c >= 0 and c <= 9_007_199_254_740_991 and is_integer(k) and
-                 k >= 0 and
-                 k < 4_294_967_296 ->
-            {:item, {c, k}}
-
-          _ ->
-            raise ArgumentError, "malformed branch id"
-        end
-
-      res =
-        case {Store.branch(s, bid), bid} do
-          {nil, {:item, {c, k}}} ->
-            # a clock inside a hole counts as unknown, as in yrs' state vector
-            if Map.get(Store.public_sv(s), c, 0) > k,
-              do: {:error, :deleted},
-              else: {:error, :not_found}
-
-          {nil, _} ->
-            {:error, :not_found}
-
-          {%{kind: :undefined}, {:root, _}} ->
-            {:error, :untyped}
-
-          {%{item: iid} = b, _} ->
-            cond do
-              iid != nil and Store.get_item(s, iid).deleted -> {:error, :deleted}
-              b.kind in [:undefined, :xml_hook] -> {:error, :unsupported}
-              true -> {:ok, Types.out_type(s, doc, bid)}
-            end
-        end
-
-      {res, s}
-    end)
-  end
+  def shared_type_branch_id(t), do: Ref.to_branch_id(bid(t))
+  def shared_type_alive(t, txn), do: read(t, txn, &LocalDoc.alive?(&1, t))
+  def shared_type_resolve(doc, txn, id), do: read(doc, txn, &LocalDoc.resolve(&1, id))
 
   # ------------------------------------------------------------------ xml
 
-  alias Yex.Pure.Xml
-
   for kind <- [:fragment, :element] do
-    def unquote(:"xml_#{kind}_insert")(x, txn, index, value) do
-      input = Xml.xml_input(value)
+    def unquote(:"xml_#{kind}_insert")(x, txn, index, value),
+      do: edit(x, txn, &LocalDoc.xml_insert(&1, x, index, value))
 
-      tw(x, txn, fn s ->
-        idx = norm_insert_index(Types.list_length(s, bid(x)), index)
-        {:ok, Types.list_insert(s, bid(x), idx, [input])}
-      end)
-    end
+    def unquote(:"xml_#{kind}_insert_and_get")(x, txn, index, value),
+      do: write(x, txn, &LocalDoc.xml_insert_and_get(&1, x, index, value))
 
-    def unquote(:"xml_#{kind}_insert_and_get")(x, txn, index, value) do
-      input = Xml.xml_input(value)
+    def unquote(:"xml_#{kind}_length")(x, txn), do: read(x, txn, &LocalDoc.xml_length(&1, x))
 
-      tw(x, txn, fn s ->
-        idx = norm_insert_index(Types.list_length(s, bid(x)), index)
-        s = Types.list_insert(s, bid(x), idx, [input])
-        {it, off} = Types.list_get(s, bid(x), idx)
-        {Types.out_value(s, x.doc, it, off), s}
-      end)
-    end
+    def unquote(:"xml_#{kind}_get")(x, txn, index),
+      do: read(x, txn, &LocalDoc.xml_fetch(&1, x, index))
 
-    def unquote(:"xml_#{kind}_length")(x, txn),
-      do: tr(x, txn, fn s -> Types.list_length(s, bid(x)) end)
-
-    def unquote(:"xml_#{kind}_get")(x, txn, index) do
-      tr(x, txn, fn s ->
-        idx = norm_index(Types.list_length(s, bid(x)), index)
-
-        case Types.list_get(s, bid(x), idx) do
-          {%{content: {:type, _, _}} = it, off} -> {:ok, Types.out_value(s, x.doc, it, off)}
-          _ -> :error
-        end
-      end)
-    end
-
-    def unquote(:"xml_#{kind}_delete_range")(x, txn, index, length) do
-      tw(x, txn, fn s ->
-        case capped(Types.list_length(s, bid(x)), index, length) do
-          nil -> {:ok, s}
-          {i, l} -> {:ok, Types.list_delete(s, bid(x), i, l)}
-        end
-      end)
-    end
+    def unquote(:"xml_#{kind}_delete_range")(x, txn, index, length),
+      do: edit(x, txn, &LocalDoc.xml_delete(&1, x, index, length))
 
     def unquote(:"xml_#{kind}_to_string")(x, txn),
-      do: tr(x, txn, fn s -> Xml.to_string(s, bid(x)) end)
+      do: read(x, txn, &LocalDoc.xml_to_string(&1, x))
 
-    def unquote(:"xml_#{kind}_parent")(x, txn),
-      do: tr(x, txn, fn s -> Xml.parent(s, x.doc, bid(x)) end)
+    def unquote(:"xml_#{kind}_parent")(x, txn), do: read(x, txn, &LocalDoc.xml_parent(&1, x))
 
     def unquote(:"xml_#{kind}_children")(x, txn, limit) do
-      tr(x, txn, fn s ->
-        if limit != nil and Types.list_length(s, bid(x)) > limit,
-          do: :dirty,
-          else: Xml.children(s, x.doc, bid(x))
+      read(x, txn, fn doc ->
+        if LocalDoc.xml_length(doc, x) > limit, do: :dirty, else: LocalDoc.xml_children(doc, x)
       end)
     end
 
     def unquote(:"xml_#{kind}_children_dirty")(x, txn),
-      do: tr(x, txn, fn s -> Xml.children(s, x.doc, bid(x)) end)
+      do: read(x, txn, &LocalDoc.xml_children(&1, x))
 
-    def unquote(:"xml_#{kind}_tree_walker")(x, txn) do
-      tr(x, txn, fn s -> Xml.tree_walk(s, bid(x)) |> Enum.map(&Types.out_value(s, x.doc, &1)) end)
-    end
+    def unquote(:"xml_#{kind}_tree_walker")(x, txn),
+      do: read(x, txn, &LocalDoc.xml_descendants(&1, x))
 
     def unquote(:"xml_#{kind}_child_index")(x, txn, node) do
-      tr(x, txn, fn s ->
-        with %{doc: %Yex.Doc{reference: ref}, reference: nref} when is_binary(nref) <- node,
-             true <- ref == x.doc.reference,
-             {:item, nid} <-
-               (try do
-                  Yex.Pure.Ref.decode(nref)
-                rescue
-                  _ -> nil
-                end) do
-          Xml.child_items(s, bid(x)) |> Enum.find_index(&(&1.id == nid))
-        else
-          _ -> nil
-        end
-      end)
+      node = node_id(x.doc, node)
+      read(x, txn, &LocalDoc.xml_child_index(&1, x, node))
     end
 
     def unquote(:"xml_#{kind}_query_selector")(x, txn, tag, first_only) do
-      tr(x, txn, fn s ->
-        up = String.upcase(tag)
-
-        matches =
-          Xml.tree_walk(s, bid(x))
-          |> Enum.filter(fn it ->
-            match?({:type, :xml_element, t} when is_binary(t), it.content) and
-              String.upcase(elem(it.content, 2)) == up
-          end)
-
-        matches = if first_only, do: Enum.take(matches, 1), else: matches
-        Enum.map(matches, &Types.out_value(s, x.doc, &1))
-      end)
+      limit = if first_only, do: 1, else: :all
+      read(x, txn, &LocalDoc.xml_query(&1, x, tag, limit))
     end
   end
+
+  # nil for anything but a node of the same document
+  defp node_id(%{reference: ref}, %{doc: %Yex.Doc{reference: ref}, reference: node_ref}) do
+    Ref.to_branch_id(Ref.decode(node_ref))
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp node_id(_doc, _node), do: nil
 
   for kind <- [:element, :text] do
-    def unquote(:"xml_#{kind}_insert_attribute")(x, txn, key, value) do
-      input = Types.to_input(value)
-      tw(x, txn, fn s -> {:ok, Types.map_set(s, bid(x), key, input)} end)
-    end
+    def unquote(:"xml_#{kind}_insert_attribute")(x, txn, key, value),
+      do: edit(x, txn, &LocalDoc.xml_set_attribute(&1, x, key, value))
 
     def unquote(:"xml_#{kind}_remove_attribute")(x, txn, key),
-      do: tw(x, txn, fn s -> {:ok, Types.map_delete(s, bid(x), key)} end)
+      do: edit(x, txn, &LocalDoc.xml_delete_attribute(&1, x, key))
 
-    def unquote(:"xml_#{kind}_get_attribute")(x, txn, key) do
-      tr(x, txn, fn s ->
-        case Types.map_get_item(s, bid(x), key) do
-          nil -> nil
-          it -> Types.item_value(s, x.doc, it)
-        end
-      end)
-    end
+    def unquote(:"xml_#{kind}_get_attribute")(x, txn, key),
+      do: read(x, txn, &LocalDoc.xml_attribute(&1, x, key))
 
-    def unquote(:"xml_#{kind}_get_attributes")(x, txn) do
-      tr(x, txn, fn s ->
-        Types.map_entries(s, bid(x))
-        |> Map.new(fn {k, it} -> {k, Types.item_value(s, x.doc, it)} end)
-      end)
-    end
+    def unquote(:"xml_#{kind}_get_attributes")(x, txn),
+      do: read(x, txn, &LocalDoc.xml_attributes(&1, x))
 
     def unquote(:"xml_#{kind}_next_sibling")(x, txn),
-      do: tr(x, txn, fn s -> Xml.sibling(s, x.doc, bid(x), :right) end)
+      do: read(x, txn, &LocalDoc.xml_sibling(&1, x, :next))
 
     def unquote(:"xml_#{kind}_prev_sibling")(x, txn),
-      do: tr(x, txn, fn s -> Xml.sibling(s, x.doc, bid(x), :left) end)
+      do: read(x, txn, &LocalDoc.xml_sibling(&1, x, :previous))
   end
 
-  def xml_element_get_tag(x, txn), do: tr(x, txn, fn s -> Store.branch(s, bid(x)).tag end)
-  def xml_text_parent(x, txn), do: tr(x, txn, fn s -> Xml.parent(s, x.doc, bid(x)) end)
-  def xml_text_to_string(x, txn), do: tr(x, txn, fn s -> Xml.to_string(s, bid(x)) end)
-  def xml_text_insert(x, txn, i, c), do: text_insert(x, txn, i, c)
-
-  def xml_text_insert_with_attributes(x, txn, i, c, a),
-    do: text_insert_with_attributes(x, txn, i, c, a)
-
-  def xml_text_insert_embed(x, txn, i, e), do: text_insert_embed(x, txn, i, e)
-
-  def xml_text_insert_embed_with_attributes(x, txn, i, e, a),
-    do: text_insert_embed_with_attributes(x, txn, i, e, a)
-
-  def xml_text_delete(x, txn, i, l), do: text_delete(x, txn, i, l)
-  def xml_text_format(x, txn, i, l, a), do: text_format(x, txn, i, l, a)
-  def xml_text_apply_delta(x, txn, d), do: text_apply_delta(x, txn, d)
-  def xml_text_length(x, txn), do: text_length(x, txn)
-  def xml_text_to_delta(x, txn), do: text_to_delta(x, txn)
+  def xml_element_get_tag(x, txn), do: read(x, txn, &LocalDoc.xml_tag(&1, x))
+  def xml_text_parent(x, txn), do: read(x, txn, &LocalDoc.xml_parent(&1, x))
+  def xml_text_to_string(x, txn), do: read(x, txn, &LocalDoc.xml_to_string(&1, x))
 
   # ------------------------------------------------------------------ event buffers
 
@@ -856,7 +488,7 @@ defmodule Yex.Nif do
   end
 
   def awareness_apply_update_v1(a, update, origin) do
-    case guard_decode(fn -> {:ok, Aw.decode_update(update)} end) do
+    case Decode.guard(fn -> {:ok, Aw.decode_update(update)} end) do
       {:ok, entries} -> aw(a, fn st -> {:ok, Aw.apply_update(st, entries, origin)} end)
       err -> err
     end
@@ -879,7 +511,7 @@ defmodule Yex.Nif do
   # ------------------------------------------------------------------ sync protocol (y-protocols)
 
   def sync_message_decode_v1(msg) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       {tag, rest} = Lib0.read_var_uint(msg)
 
       case tag do
@@ -966,39 +598,29 @@ defmodule Yex.Nif do
     {:ok, [encode_msg!({:awareness, update})]}
   end
 
-  def encode_sync_step1_response_v1(doc, txn, sv_payload, awareness, limit) do
-    with {:ok, sv_bin} <- guard_decode(fn -> {:ok, elem(Lib0.read_var_buf(sv_payload), 0)} end),
-         {:ok, remote} <- decode_sv_arg(sv_bin) do
-      res =
-        r(doc, txn, fn s ->
-          if exceeds?(s, limit),
-            do: {:dirty, s},
-            else:
-              {{Update.encode_state_as_update(s, remote), Update.encode_sv(Store.public_sv(s))},
-               s}
-        end)
+  def encode_sync_step1_response_v1(doc, txn, sv_payload, awareness, limit),
+    do:
+      step1_response(sv_payload, awareness, &encode_diff_and_state_vector_v1(doc, txn, &1, limit))
 
-      case res do
-        :dirty ->
-          :dirty
+  def encode_sync_step1_response_v1_dirty(doc, txn, sv_payload, awareness),
+    do:
+      step1_response(sv_payload, awareness, &encode_diff_and_state_vector_v1_dirty(doc, txn, &1))
 
-        {diff, local_sv} ->
-          aw_update =
-            if awareness do
-              {:ok, u} = awareness_encode_update_v1(awareness, nil)
-              u
-            end
+  defp step1_response(sv_payload, awareness, encode) do
+    with {:ok, sv} <- Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(sv_payload), 0)} end),
+         {:ok, diff, local_sv} <- encode.(sv) do
+      aw_update =
+        if awareness do
+          {:ok, u} = awareness_encode_update_v1(awareness, nil)
+          u
+        end
 
-          sync_step1_replies_encode_v1(diff, local_sv, aw_update)
-      end
+      sync_step1_replies_encode_v1(diff, local_sv, aw_update)
     end
   end
 
-  def encode_sync_step1_response_v1_dirty(doc, txn, sv_payload, awareness),
-    do: encode_sync_step1_response_v1(doc, txn, sv_payload, awareness, nil)
-
   def apply_sync_update_payload_v1(doc, txn, payload) do
-    case guard_decode(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
+    case Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
       {:ok, update} -> apply_update_v1(doc, txn, update)
       err -> err
     end
@@ -1009,70 +631,50 @@ defmodule Yex.Nif do
 
   # ------------------------------------------------------------------ encoding / updates
 
-  def encode_state_vector_v1(doc, txn) do
-    r(doc, txn, fn s -> {{:ok, Update.encode_sv(Store.public_sv(s))}, s} end)
-  end
+  for v <- [:v1, :v2] do
+    def unquote(:"encode_state_vector_#{v}")(doc, txn),
+      do: read(doc, txn, &LocalDoc.encode_state_vector(&1, unquote(v)))
 
-  def encode_state_as_update_v1(doc, txn, sv, limit) do
-    with {:ok, remote} <- decode_sv_arg(sv) do
-      r(doc, txn, fn s ->
-        if exceeds?(s, limit),
-          do: {:dirty, s},
-          else: {{:ok, Update.encode_state_as_update(s, remote)}, s}
+    def unquote(:"encode_state_as_update_#{v}")(doc, txn, sv, limit) do
+      read_within(doc, txn, limit, &LocalDoc.encode_state_as_update(&1, sv, unquote(v)))
+    end
+
+    def unquote(:"encode_state_as_update_#{v}_dirty")(doc, txn, sv),
+      do: read(doc, txn, &LocalDoc.encode_state_as_update(&1, sv, unquote(v)))
+
+    def unquote(:"apply_update_#{v}")(doc, txn, update) do
+      write(doc, txn, fn local ->
+        case LocalDoc.apply_update(local, update, unquote(v)) do
+          {:ok, local} -> {local, :ok}
+          error -> {local, error}
+        end
       end)
     end
+
+    def unquote(:"apply_update_#{v}_dirty")(doc, txn, update),
+      do: unquote(:"apply_update_#{v}")(doc, txn, update)
   end
 
-  def encode_state_as_update_v1_dirty(doc, txn, sv),
-    do: encode_state_as_update_v1(doc, txn, sv, nil)
-
-  defp decode_sv_arg(nil), do: {:ok, %{}}
-
-  defp decode_sv_arg(bin) do
-    guard_decode(fn ->
-      {sv, _} = Update.decode_sv(bin)
-      {:ok, sv}
-    end)
-  end
-
-  def encode_diff_and_state_vector_v1(doc, txn, sv, limit) do
-    with {:ok, remote} <- decode_sv_arg(sv) do
-      r(doc, txn, fn s ->
-        if exceeds?(s, limit),
-          do: {:dirty, s},
-          else:
-            {{:ok, Update.encode_state_as_update(s, remote),
-              Update.encode_sv(Store.public_sv(s))}, s}
-      end)
-    end
-  end
+  def encode_diff_and_state_vector_v1(doc, txn, sv, limit),
+    do: read_within(doc, txn, limit, &diff_and_state_vector(&1, sv))
 
   def encode_diff_and_state_vector_v1_dirty(doc, txn, sv),
-    do: encode_diff_and_state_vector_v1(doc, txn, sv, nil)
+    do: read(doc, txn, &diff_and_state_vector(&1, sv))
 
-  def apply_update_v1(doc, txn, update) do
-    case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(Update.decode(update))} end) do
-      {:ok, {structs, ds, _rest}} ->
-        w(doc, txn, fn s ->
-          s = if s.txn, do: %{s | txn: %{s.txn | local: false}}, else: s
-          {:ok, Update.apply(s, structs, ds)}
-        end)
-
-      err ->
-        err
-    end
+  defp diff_and_state_vector(local, sv) do
+    with {:ok, diff} <- LocalDoc.encode_state_as_update(local, sv),
+         {:ok, local_sv} <- LocalDoc.encode_state_vector(local),
+         do: {:ok, diff, local_sv}
   end
 
-  def apply_update_v1_dirty(doc, txn, update), do: apply_update_v1(doc, txn, update)
-
   def merge_updates_v1(updates) do
-    guard_decode(fn -> {:ok, Update.merge_updates(updates)} end)
+    Decode.guard(fn -> {:ok, Update.merge_updates(updates)} end)
   end
 
   def merge_updates_v1_dirty(updates), do: merge_updates_v1(updates)
 
   def diff_update_v1(update, sv) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       {sv, rest} = Update.decode_sv(sv)
       if rest != <<>>, do: throw("malformed state vector: trailing bytes")
       Update.decode_exact(update)
@@ -1083,7 +685,7 @@ defmodule Yex.Nif do
   def diff_update_v1_dirty(update, sv), do: diff_update_v1(update, sv)
 
   def encode_state_vector_from_update_v1(update) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       {structs, _, _} = Update.decode_exact(update)
       {:ok, Update.encode_sv(Update.state_vector_of_decoded(structs))}
     end)
@@ -1093,7 +695,7 @@ defmodule Yex.Nif do
     do: encode_state_vector_from_update_v1(update)
 
   def parse_update_meta_v1(update) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       {structs, _, rest} = Update.decode(update)
       if rest != <<>>, do: throw(:trailing_bytes)
 
@@ -1124,7 +726,7 @@ defmodule Yex.Nif do
   def parse_update_meta_v1_dirty(update), do: parse_update_meta_v1(update)
 
   def decode_state_vector(sv) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       {map, rest} = Update.decode_sv(sv)
       if rest != <<>>, do: throw(:trailing_bytes)
       {:ok, map}
@@ -1133,41 +735,9 @@ defmodule Yex.Nif do
 
   def decode_state_vector_dirty(sv), do: decode_state_vector(sv)
 
-  def get_pending_update_v1(doc, txn) do
-    r(doc, txn, fn s ->
-      res =
-        case s.pending do
-          nil -> nil
-          p -> Update.encode_decoded(p, %{})
-        end
-
-      {{:ok, res}, s}
-    end)
-  end
-
-  def get_pending_ds_v1(doc, txn) do
-    r(doc, txn, fn s ->
-      res =
-        case s.pending_ds do
-          nil -> nil
-          ds -> IO.iodata_to_binary([Lib0.var_uint(0), Update.encode_ds(ds)])
-        end
-
-      {{:ok, res}, s}
-    end)
-  end
-
-  def prune_pending_v1(doc, txn) do
-    w(doc, txn, fn s ->
-      res =
-        case {s.pending, s.pending_ds} do
-          {nil, nil} -> nil
-          {p, ds} -> Update.encode_decoded(p || %{}, ds || %{})
-        end
-
-      {{:ok, res}, %{s | pending: nil, pending_ds: nil}}
-    end)
-  end
+  def get_pending_update_v1(doc, txn), do: read(doc, txn, &{:ok, LocalDoc.pending_update(&1)})
+  def get_pending_ds_v1(doc, txn), do: read(doc, txn, &{:ok, LocalDoc.pending_delete_set(&1)})
+  def prune_pending_v1(doc, txn), do: {:ok, write(doc, txn, &LocalDoc.prune_pending/1)}
 
   def normalize_number(n)
       when is_integer(n) and n >= -9_007_199_254_740_991 and n <= 9_007_199_254_740_991,
@@ -1182,7 +752,7 @@ defmodule Yex.Nif do
   defp v2_to_v1!(update), do: UpdateV2.to_v1(update)
 
   defp with_v1(update, fun) do
-    case guard_decode(fn -> {:ok, v2_to_v1!(update)} end) do
+    case Decode.guard(fn -> {:ok, v2_to_v1!(update)} end) do
       {:ok, v1} -> fun.(v1)
       err -> err
     end
@@ -1191,46 +761,8 @@ defmodule Yex.Nif do
   defp to_v2_result({:ok, v1}), do: {:ok, UpdateV2.from_v1(v1)}
   defp to_v2_result(other), do: other
 
-  def encode_state_vector_v2(doc, txn) do
-    r(doc, txn, fn s -> {{:ok, UpdateV2.encode_sv_framed(Store.public_sv(s))}, s} end)
-  end
-
-  defp decode_sv_v2_arg(nil), do: {:ok, %{}}
-
-  defp decode_sv_v2_arg(bin) do
-    guard_decode(fn -> {:ok, UpdateV2.decode_sv_framed(bin)} end)
-  end
-
-  def encode_state_as_update_v2(doc, txn, sv, limit) do
-    with {:ok, remote} <- decode_sv_v2_arg(sv) do
-      r(doc, txn, fn s ->
-        if exceeds?(s, limit),
-          do: {:dirty, s},
-          else: {{:ok, UpdateV2.encode_state_as_update(s, remote)}, s}
-      end)
-    end
-  end
-
-  def encode_state_as_update_v2_dirty(doc, txn, sv),
-    do: encode_state_as_update_v2(doc, txn, sv, nil)
-
-  def apply_update_v2(doc, txn, update) do
-    case guard_decode(fn -> {:ok, Yex.Pure.Weak.check_update!(UpdateV2.decode(update))} end) do
-      {:ok, {structs, ds, _rest}} ->
-        w(doc, txn, fn s ->
-          s = if s.txn, do: %{s | txn: %{s.txn | local: false}}, else: s
-          {:ok, Update.apply(s, structs, ds)}
-        end)
-
-      err ->
-        err
-    end
-  end
-
-  def apply_update_v2_dirty(doc, txn, update), do: apply_update_v2(doc, txn, update)
-
   def merge_updates_v2(updates) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       v1s = Enum.map(updates, &v2_to_v1!/1)
       {:ok, UpdateV2.from_v1(Update.merge_updates(v1s))}
     end)
@@ -1248,11 +780,11 @@ defmodule Yex.Nif do
     do: encode_state_vector_from_update_v2(update)
 
   def convert_update_format_v1_to_v2(update),
-    do: guard_decode(fn -> {:ok, UpdateV2.from_v1(update)} end)
+    do: Decode.guard(fn -> {:ok, UpdateV2.from_v1(update)} end)
 
   def convert_update_format_v1_to_v2_dirty(update), do: convert_update_format_v1_to_v2(update)
 
-  def convert_update_format_v2_to_v1(update), do: guard_decode(fn -> {:ok, v2_to_v1!(update)} end)
+  def convert_update_format_v2_to_v1(update), do: Decode.guard(fn -> {:ok, v2_to_v1!(update)} end)
   def convert_update_format_v2_to_v1_dirty(update), do: convert_update_format_v2_to_v1(update)
 
   def parse_update_meta_v2(update), do: with_v1(update, &parse_update_meta_v1/1)
@@ -1268,7 +800,7 @@ defmodule Yex.Nif do
   end
 
   def sync_message_decode_v2(msg) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       {rest, d} = UpdateV2.unframe(msg)
 
       case rest do
@@ -1289,14 +821,14 @@ defmodule Yex.Nif do
   end
 
   def update_debug_v1(update) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       {structs, ds, _} = Update.decode(update)
       {:ok, debug_string(structs, ds)}
     end)
   end
 
   def update_debug_v2(update) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       {structs, ds, _} = UpdateV2.decode(update)
       {:ok, debug_string(structs, ds)}
     end)
@@ -1329,63 +861,37 @@ defmodule Yex.Nif do
 
   alias Yex.Pure.Sticky
 
-  defp sticky_ref!(%Yex.StickyIndex{reference: ref}) when is_binary(ref) do
-    Sticky.decode_v1(ref)
-  catch
-    _, _ -> raise ArgumentError, "argument error"
-  end
-
-  defp sticky_ref!(_), do: :erlang.error({:invalid_struct, Yex.StickyIndex})
-
-  def sticky_index_new(%{doc: doc} = t, txn, index, assoc)
-      when assoc in [:before, :after] and is_integer(index) do
-    if not match?(%Yex.Text{}, t) and not match?(%Yex.Array{}, t) and
-         not match?(%Yex.XmlText{}, t) and
-         not match?(%Yex.XmlFragment{}, t) and not match?(%Yex.XmlElement{}, t),
-       do: raise(ArgumentError, "argument error")
-
-    sticky =
-      tr(t, txn, fn s ->
-        b = bid(t)
-        len = Yex.Pure.Text.length(s, b)
-        index = if index < 0, do: len + index, else: index
-        if index < 0, do: nil, else: Sticky.at(s, b, index, assoc)
-      end)
-
-    case sticky do
-      nil -> raise ArgumentError, "argument error"
-      st -> %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: assoc}
-    end
-  end
+  def sticky_index_new(%mod{} = t, txn, index, assoc)
+      when assoc in [:before, :after] and is_integer(index) and
+             mod in [Yex.Text, Yex.Array, Yex.XmlText, Yex.XmlFragment, Yex.XmlElement],
+      do: read(t, txn, &LocalDoc.sticky_index(&1, t, index, assoc))
 
   def sticky_index_new(_, _, _, _), do: raise(ArgumentError, "argument error")
 
-  def sticky_index_get_offset(%Yex.StickyIndex{doc: doc} = si, txn) do
-    st = sticky_ref!(si)
-    r(doc, txn, fn s -> {Sticky.get_offset(s, st), s} end)
-  end
+  def sticky_index_get_offset(%Yex.StickyIndex{doc: doc} = si, txn),
+    do: read(doc, txn, &LocalDoc.sticky_index_offset(&1, si))
 
   def sticky_index_encode(si), do: sticky_index_encode_v1(si)
   def sticky_index_decode(doc, bin), do: sticky_index_decode_v1(doc, bin)
 
-  def sticky_index_encode_v1(si), do: {:ok, Sticky.encode_v1(sticky_ref!(si))}
-  def sticky_index_encode_v2(si), do: {:ok, Sticky.encode_v2(sticky_ref!(si))}
+  def sticky_index_encode_v1(si), do: {:ok, Sticky.encode_v1(Sticky.from_struct!(si))}
+  def sticky_index_encode_v2(si), do: {:ok, Sticky.encode_v2(Sticky.from_struct!(si))}
 
   def sticky_index_decode_v1(doc, bin) do
-    case guard_decode(fn -> {:ok, Sticky.decode_v1(bin)} end) do
+    case Decode.guard(fn -> {:ok, Sticky.decode_v1(bin)} end) do
       {:ok, st} -> %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: :after}
       err -> err
     end
   end
 
   def sticky_index_decode_v2(doc, bin) do
-    case guard_decode(fn -> {:ok, Sticky.decode_v2(bin)} end) do
+    case Decode.guard(fn -> {:ok, Sticky.decode_v2(bin)} end) do
       {:ok, st} -> %Yex.StickyIndex{doc: doc, reference: Sticky.encode_v1(st), assoc: :after}
       err -> err
     end
   end
 
-  def sticky_index_to_json(si), do: Sticky.to_json(sticky_ref!(si))
+  def sticky_index_to_json(si), do: Sticky.to_json(Sticky.from_struct!(si))
 
   def sticky_index_from_json(json, doc) do
     case Sticky.from_json(json) do
@@ -1404,16 +910,14 @@ defmodule Yex.Nif do
 
   alias Yex.Pure.Snapshot, as: Snap
 
-  def transaction_snapshot(doc, txn) do
-    bytes = r(doc, txn, fn s -> {Snap.encode(Snap.take(s)), s} end)
-    {:ok, %Yex.Snapshot{doc: doc, reference: bytes}}
-  end
+  def transaction_snapshot(doc, txn),
+    do: {:ok, %Yex.Snapshot{doc: doc, reference: read(doc, txn, &LocalDoc.snapshot/1)}}
 
   def snapshot_decode_v1(bytes), do: snapshot_decode(bytes, false)
   def snapshot_decode_v2(bytes), do: snapshot_decode(bytes, true)
 
   defp snapshot_decode(bytes, v2) do
-    guard_decode(fn ->
+    Decode.guard(fn ->
       snap = Snap.decode(bytes, v2)
       {:ok, %Yex.Snapshot{doc: nil, reference: Snap.encode(snap)}}
     end)
@@ -1422,57 +926,13 @@ defmodule Yex.Nif do
   def snapshot_encode_v1(ref), do: {:ok, Snap.encode(Snap.from_ref(ref))}
   def snapshot_encode_v2(ref), do: {:ok, Snap.encode(Snap.from_ref(ref), true)}
 
-  def transaction_encode_state_from_snapshot_v1(doc, txn, ref) do
-    snap = Snap.from_ref(ref)
+  def transaction_encode_state_from_snapshot_v1(doc, txn, ref),
+    do: read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, ref))
 
-    r(doc, txn, fn s ->
-      if s.skip_gc,
-        do: {{:ok, Snap.encode_state_v1(s, snap)}, s},
-        else:
-          {encoding_error(
-             "Cannot execute this operation when document garbage collection is set"
-           ), s}
-    end)
-  end
-
-  def transaction_encode_state_from_snapshot_v2(doc, txn, ref) do
-    case transaction_encode_state_from_snapshot_v1(doc, txn, ref) do
-      {:ok, v1} -> {:ok, Yex.Pure.UpdateV2.from_v1(v1)}
-      other -> other
-    end
-  end
-
-  def text_to_delta_with_snapshots(t, txn, hi, lo), do: delta_with_snapshots(t, txn, hi, lo)
-  def xml_text_to_delta_with_snapshots(t, txn, hi, lo), do: delta_with_snapshots(t, txn, hi, lo)
-
-  defp delta_with_snapshots(%{doc: doc} = t, txn, hi, lo) do
-    hi = hi && Snap.from_ref(hi)
-    lo = lo && Snap.from_ref(lo)
-
-    tr(t, txn, fn s ->
-      unless s.skip_gc do
-        raise ArgumentError,
-              "garbage collection must be disabled (skip_gc: true) to read a document through a snapshot"
-      end
-
-      Yex.Pure.Text.diff_range(s, doc, bid(t), hi || Snap.take(s), lo)
-    end)
-  end
+  def transaction_encode_state_from_snapshot_v2(doc, txn, ref),
+    do: read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, ref, :v2))
 
   # ------------------------------------------------------------------ undo manager
-
-  alias Yex.Pure.Undo
-
-  defp no_txn!(s) do
-    if s.txn != nil,
-      do:
-        raise(
-          Yex.TransactionAcqError,
-          "Failed to acquire transaction: another transaction is in progress"
-        )
-
-    s
-  end
 
   defp same_doc!(%Yex.Doc{reference: a}, %{doc: %Yex.Doc{reference: b}}) do
     if DocProc.proc(a) != DocProc.proc(b),
@@ -1481,151 +941,97 @@ defmodule Yex.Nif do
     :ok
   end
 
-  defp um_raw(%Yex.UndoManager{doc: doc, reference: ref}, fun),
-    do: DocProc.raw(doc.reference, fn s -> fun.(Yex.Pure.Undo.adopt(s, ref), ref) end)
+  # Undo functions run whoever holds a transaction (those that need one of their own then
+  # raise). A manager whose maker exited comes back to life when it is used.
+  # fun.(doc) -> {doc, value}
+  defp um(%Yex.UndoManager{doc: doc, reference: ref}, fun) do
+    DocProc.any(doc.reference, fn local ->
+      store = Yex.Pure.Undo.adopt(local.store, ref)
+      {local, value} = fun.(%{local | store: store, handle: doc})
+      {value, local}
+    end)
+  end
 
   def undo_manager_new(doc, scope),
     do: undo_manager_new_with_options(doc, scope, %Yex.UndoManager.Options{})
 
   def undo_manager_new_with_options(%Yex.Doc{} = doc, scope, options) do
     same_doc!(doc, scope)
-    tracked = options.tracked_origins || []
 
-    if Enum.any?(tracked, &is_nil/1) do
+    if Enum.any?(options.tracked_origins || [], &is_nil/1) do
       {:error, "Invalid origin term"}
     else
-      um = %Yex.UndoManager{reference: make_ref(), doc: doc}
-
-      DocProc.raw(doc.reference, fn s ->
-        s = no_txn!(s) |> ensure_alive(scope)
-        s = Undo.new(s, um, bid(scope), options.capture_timeout, tracked)
-        {{:ok, um}, s}
+      DocProc.any(doc.reference, fn local ->
+        {local, um} = LocalDoc.undo_manager(%{local | handle: doc}, scope, options)
+        {{:ok, um}, local}
       end)
     end
   end
 
-  def undo_manager_include_origin(um, origin) do
-    if origin == nil,
-      do: {:error, "Invalid origin term"},
-      else: um_raw(um, fn s, ref -> {:ok, Undo.include_origin(s, ref, origin)} end)
-  end
+  def undo_manager_include_origin(_um, nil), do: {:error, "Invalid origin term"}
 
-  def undo_manager_exclude_origin(um, origin) do
-    if origin == nil,
-      do: {:error, "Invalid origin term"},
-      else: um_raw(um, fn s, ref -> {:ok, Undo.exclude_origin(s, ref, origin)} end)
-  end
+  def undo_manager_include_origin(um, origin),
+    do: um(um, &{LocalDoc.undo_include_origin(&1, um, origin), :ok})
 
-  def undo_manager_undo(um),
-    do:
-      um_raw(um, fn s, ref ->
-        {changed, s} = Undo.pop(no_txn!(s), ref, true)
-        {{:ok, changed}, s}
-      end)
+  def undo_manager_exclude_origin(_um, nil), do: {:error, "Invalid origin term"}
 
-  def undo_manager_redo(um),
-    do:
-      um_raw(um, fn s, ref ->
-        {changed, s} = Undo.pop(no_txn!(s), ref, false)
-        {{:ok, changed}, s}
-      end)
+  def undo_manager_exclude_origin(um, origin),
+    do: um(um, &{LocalDoc.undo_exclude_origin(&1, um, origin), :ok})
 
-  def undo_manager_can_undo(um), do: um_raw(um, fn s, ref -> {Undo.get(s, ref).undo != [], s} end)
-  def undo_manager_can_redo(um), do: um_raw(um, fn s, ref -> {Undo.get(s, ref).redo != [], s} end)
+  def undo_manager_undo(um), do: {:ok, um(um, &LocalDoc.undo(&1, um))}
+  def undo_manager_redo(um), do: {:ok, um(um, &LocalDoc.redo(&1, um))}
+  def undo_manager_can_undo(um), do: undo_manager_undo_stack_size(um) > 0
+  def undo_manager_can_redo(um), do: undo_manager_redo_stack_size(um) > 0
 
   def undo_manager_undo_stack_size(um),
-    do: um_raw(um, fn s, ref -> {length(Undo.get(s, ref).undo), s} end)
+    do: um(um, &{&1, LocalDoc.undo_stack_sizes(&1, um).undo})
 
   def undo_manager_redo_stack_size(um),
-    do: um_raw(um, fn s, ref -> {length(Undo.get(s, ref).redo), s} end)
+    do: um(um, &{&1, LocalDoc.undo_stack_sizes(&1, um).redo})
 
   def undo_manager_expand_scope(%Yex.UndoManager{doc: doc} = um, scope) do
     same_doc!(doc, scope)
-
-    um_raw(um, fn s, ref ->
-      s = no_txn!(s) |> ensure_alive(scope)
-      {:ok, Undo.expand_scope(s, ref, bid(scope))}
-    end)
+    um(um, &{LocalDoc.undo_expand_scope(&1, um, scope), :ok})
   end
 
-  def undo_manager_stop_capturing(um),
-    do: um_raw(um, fn s, ref -> {:ok, Undo.stop_capturing(s, ref)} end)
+  def undo_manager_stop_capturing(um), do: um(um, &{LocalDoc.undo_stop_capturing(&1, um), :ok})
+  def undo_manager_clear(um), do: um(um, &{LocalDoc.undo_clear(&1, um), :ok})
 
-  def undo_manager_clear(um), do: um_raw(um, fn s, ref -> {:ok, Undo.clear(no_txn!(s), ref)} end)
+  def undo_manager_observe(%Yex.UndoManager{doc: doc} = um, pid, ref, metadata) do
+    sub = %{
+      kind: :undo_manager,
+      um: um.reference,
+      pid: pid,
+      ref: ref,
+      metadata: metadata,
+      buffer: nil
+    }
 
-  def undo_manager_observe(%Yex.UndoManager{doc: doc} = um, pid, ref_term, metadata) do
-    um_raw(um, fn s, ref ->
-      id = s.next_sub
-
-      sub = %{
-        kind: :undo_manager,
-        um: ref,
-        pid: pid,
-        ref: ref_term,
-        metadata: metadata,
-        buffer: nil
-      }
-
-      {%Yex.Subscription{reference: id, doc: doc},
-       %{s | subs: Map.put(s.subs, id, sub), next_sub: id + 1}}
-    end)
+    %Yex.Subscription{reference: um(um, &LocalDoc.subscribe(&1, sub)), doc: doc}
   end
 
-  def undo_manager_get_meta(um, id) do
-    um_raw(um, fn s, ref ->
-      case Undo.find_item(s, ref, id) do
-        nil -> {{:error, :not_found}, s}
-        item -> {{:ok, item.meta}, s}
-      end
-    end)
-  end
+  def undo_manager_get_meta(um, id), do: um(um, &{&1, LocalDoc.undo_get_meta(&1, um, id)})
 
   def undo_manager_put_meta(um, id, value) do
-    um_raw(um, fn s, ref ->
-      case Undo.find_item(s, ref, id) do
-        nil -> {{:error, :not_found}, s}
-        _ -> {:ok, Undo.put_meta(s, ref, id, value)}
+    um(um, fn local ->
+      case LocalDoc.undo_put_meta(local, um, id, value) do
+        {:ok, local} -> {local, :ok}
+        error -> {local, error}
       end
     end)
   end
 
   # ------------------------------------------------------------------ weak links
 
-  defp quote_range(t, txn, len_fun, index, length) do
-    tr(t, txn, fn s ->
-      with {i, n} <- capped(len_fun.(s), index, length),
-           {:ok, prelim} <- Yex.Pure.Weak.quote(s, bid(t), i, n) do
-        prelim
-      else
-        _ -> {:error, :out_of_bounds}
-      end
-    end)
-  end
-
-  def text_quote(t, txn, index, length),
-    do: quote_range(t, txn, &Text.length(&1, bid(t)), index, length)
-
-  def xml_text_quote(t, txn, index, length),
-    do: quote_range(t, txn, &Text.length(&1, bid(t)), index, length)
-
-  def array_quote(a, txn, index, length),
-    do: quote_range(a, txn, &Types.list_length(&1, bid(a)), index, length)
-
-  def map_link(m, txn, key), do: tr(m, txn, fn s -> Yex.Pure.Weak.link(s, bid(m), key) end)
-
-  def weak_string(w, txn), do: tr(w, txn, fn s -> Yex.Pure.Weak.to_string(s, bid(w)) end)
-  def weak_unquote(w, txn), do: tr(w, txn, fn s -> Yex.Pure.Weak.unquote(s, w.doc, bid(w)) end)
-  def weak_deref(w, txn), do: tr(w, txn, fn s -> Yex.Pure.Weak.deref(s, w.doc, bid(w)) end)
-  def weak_as_prelim(w, txn), do: tr(w, txn, fn s -> Yex.Pure.Weak.as_prelim(s, bid(w)) end)
+  def weak_string(w, txn), do: read(w, txn, &LocalDoc.weak_to_string(&1, w))
+  def weak_unquote(w, txn), do: read(w, txn, &LocalDoc.weak_unquote(&1, w))
+  def weak_deref(w, txn), do: read(w, txn, &LocalDoc.weak_deref(&1, w))
+  def weak_as_prelim(w, txn), do: read(w, txn, &LocalDoc.weak_as_prelim(&1, w))
 
   # ------------------------------------------------------------------ json path
 
-  def transaction_json_path_all(doc, txn, path) do
-    case Yex.Pure.JsonPath.parse(path) do
-      {:ok, tokens} -> r(doc, txn, fn s -> {{:ok, Yex.Pure.JsonPath.eval(s, doc, tokens)}, s} end)
-      {:error, msg} -> {:error, {:invalid_json_path, msg}}
-    end
-  end
+  def transaction_json_path_all(doc, txn, path),
+    do: read(doc, txn, &LocalDoc.json_path(&1, path))
 
   # ------------------------------------------------------------------ not implemented yet
 

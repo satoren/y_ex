@@ -291,8 +291,8 @@ defmodule Yex.Pure.Undo do
 
       [top | _] = stack
       kind = if um.undoing, do: :redo, else: :undo
-      notify(s, ref, item_event(if(extend, do: :updated, else: :added), kind, top, t.origin))
-      s
+      type = if extend, do: :updated, else: :added
+      notify(s, ref, item_event(type, kind, top, t.origin), t.origin)
     end
   end
 
@@ -306,13 +306,9 @@ defmodule Yex.Pure.Undo do
     }
   end
 
-  defp notify(s, ref, event) do
-    s.subs
-    |> Enum.filter(fn {_, sub} -> sub.kind == :undo_manager and sub.um == ref end)
-    |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.each(fn {_, sub} ->
-      send(sub.pid, {:undo_manager_event, sub.ref, event, sub.metadata})
-    end)
+  defp notify(s, ref, event, origin \\ nil) do
+    Txn.subs_of(s, &(&1.kind == :undo_manager and &1.um == ref))
+    |> Enum.reduce(s, &Txn.post(&2, &1, event, origin))
   end
 
   # ------------------------------------------------------------------ clear
@@ -334,9 +330,9 @@ defmodule Yex.Pure.Undo do
         undo_stack_cleared: undo_cleared,
         redo_stack_cleared: redo_cleared
       })
+    else
+      s
     end
-
-    s
   end
 
   # ------------------------------------------------------------------ meta
@@ -385,8 +381,7 @@ defmodule Yex.Pure.Undo do
 
         if performed do
           kind = if undoing, do: :undo, else: :redo
-          notify(s, ref, item_event(:popped, kind, item, um.struct))
-          {true, s}
+          {true, notify(s, ref, item_event(:popped, kind, item, um.struct), um.struct)}
         else
           pop_loop(s, ref, undoing)
         end

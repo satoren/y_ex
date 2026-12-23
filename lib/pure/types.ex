@@ -116,6 +116,9 @@ defmodule Yex.Pure.Types do
     end
   end
 
+  @doc "The shared type `bid0` as a handle of `doc`, or as its `Yex.SharedType` branch id when nil."
+  def out_type(_s, nil, bid0), do: Yex.Pure.Ref.to_branch_id(bid0)
+
   def out_type(s, doc, bid0) do
     b = Store.branch(s, bid0)
     bid = Yex.Pure.Ref.encode(bid0)
@@ -131,6 +134,23 @@ defmodule Yex.Pure.Types do
       _ -> %Yex.UndefinedRef{doc: doc}
     end
   end
+
+  @doc "Like out_value/4, but a nested shared type is always a reference (see out_type/3)."
+  def out_ref(s, doc, it, i \\ 0) do
+    case it.content do
+      {:type, _, _} -> out_type(s, doc, {:item, it.id})
+      _ -> out_value(s, doc, it, i)
+    end
+  end
+
+  @doc "Whether the item holds a nested shared type."
+  def nested?(it), do: match?({:type, _, _}, it.content)
+
+  @doc "Whether the shared type exists and is not deleted. Roots always count."
+  def alive?(_s, {:root, _}), do: true
+
+  def alive?(s, {:item, id} = bid),
+    do: Store.branch(s, bid) != nil and match?(%{deleted: false}, Store.get_item(s, id))
 
   # ------------------------------------------------------------------ item creation
 
@@ -406,6 +426,12 @@ defmodule Yex.Pure.Types do
       _ -> out_value(s, doc, it, it.len - 1)
     end
   end
+
+  def map_values(s, doc, bid),
+    do: s |> map_entries(bid) |> Map.new(fn {k, it} -> {k, item_value(s, doc, it)} end)
+
+  def map_clear(s, bid),
+    do: s |> map_entries(bid) |> Enum.reduce(s, fn {_, it}, s -> Store.delete(s, it.id) end)
 
   # ------------------------------------------------------------------ JSON
 

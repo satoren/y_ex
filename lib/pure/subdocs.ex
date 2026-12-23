@@ -9,7 +9,7 @@ defmodule Yex.Pure.Subdocs do
   # Rule against deadlocks: a document process may call its subdocuments, never its parent.
   # Ancestry is kept in a public ETS table (`Yex.Pure.EventBuffer` owns it).
 
-  alias Yex.Pure.{DocProc, Store}
+  alias Yex.Pure.{DocProc, Store, Txn}
 
   @parents :yex_pure_doc_parents
 
@@ -44,12 +44,18 @@ defmodule Yex.Pure.Subdocs do
   def subdocs(s), do: Map.get(s.extra, :subdocs, %{})
   def put_subdocs(s, m), do: %{s | extra: Map.put(s.extra, :subdocs, m)}
 
+  # a plain value (Yex.LocalDoc) runs no processes: it only knows the guid
+  def wrapper(%{pid: nil, guid: guid}, _worker_pid), do: %{"guid" => guid}
+
   def wrapper(%{pid: pid, tag: tag}, worker_pid),
     do: %Yex.Doc{reference: {:yex_subdoc, pid, tag}, worker_pid: worker_pid}
 
   # ------------------------------------------------------------------ local insertion
 
   @doc "Content for inserting `d` as a subdocument (runs in the parent document process)."
+  def content(%{host: nil}, _doc),
+    do: raise(ArgumentError, "a Yex.Doc can only be inserted into another Yex.Doc")
+
   def content(s, %Yex.Doc{reference: ref}) do
     pid = DocProc.proc(ref)
 
@@ -101,6 +107,7 @@ defmodule Yex.Pure.Subdocs do
   def integrate(s, id, guid, opts) do
     {pid, should_load} =
       case Process.delete({:yex_local_subdoc, id}) do
+        nil when s.host == nil -> {nil, auto_load?(opts)}
         nil -> start_remote(id, guid, opts)
         local -> local
       end
@@ -122,9 +129,11 @@ defmodule Yex.Pure.Subdocs do
     end
   end
 
+  defp auto_load?(opts), do: is_map(opts) and Map.get(opts, "autoLoad") == true
+
   defp start_remote(id, guid, opts) do
     opts = if is_map(opts), do: opts, else: %{}
-    auto_load = Map.get(opts, "autoLoad") == true
+    auto_load = auto_load?(opts)
 
     store_opts = %{
       client_id: :rand.uniform(4_294_967_295),
@@ -141,7 +150,7 @@ defmodule Yex.Pure.Subdocs do
       extra: %{parent: {self(), id}}
     }
 
-    pid = DocProc.start(store_opts)
+    pid = DocProc.start(struct(Store, store_opts))
     set_parent(pid, self())
     {pid, auto_load}
   end
@@ -171,10 +180,7 @@ defmodule Yex.Pure.Subdocs do
       # added subdocuments take the parent's client id and collection id (yrs)
       Enum.each(added, fn id ->
         case subs[id] do
-          nil ->
-            :ok
-
-          %{pid: pid} ->
+          %{pid: pid} when pid != nil ->
             client_id = s.client_id
             collection_id = s.collection_id
 
@@ -182,6 +188,9 @@ defmodule Yex.Pure.Subdocs do
               {:ok,
                %{cs | client_id: client_id, collection_id: collection_id || cs.collection_id}}
             end)
+
+          _ ->
+            :ok
         end
       end)
 
@@ -197,15 +206,19 @@ defmodule Yex.Pure.Subdocs do
           id -> List.wrap(subs[id])
         end)
 
-      notify_subdocs(
-        s,
-        %{
-          added: Enum.flat_map(added, &List.wrap(subs[&1])),
-          removed: removed_docs,
-          loaded: Enum.flat_map(loaded, &List.wrap(subs[&1]))
-        },
-        t.origin
-      )
+      s =
+        notify_subdocs(
+          s,
+          %{
+            added: Enum.flat_map(added, &List.wrap(subs[&1])),
+            removed: removed_docs,
+            loaded: Enum.flat_map(loaded, &List.wrap(subs[&1]))
+          },
+          t.origin
+        )
+
+      # destroying a subdocument sends its own events: this document's go out first
+      s = if s.host, do: DocProc.flush(s), else: s
 
       # removed subdocuments are destroyed: replaced in the parent by an unloaded copy
       Enum.reduce(removed_entries, s, fn {id, e}, s -> replace_destroyed(s, id, e) end)
@@ -213,10 +226,8 @@ defmodule Yex.Pure.Subdocs do
   end
 
   defp notify_subdocs(s, ev, origin) do
-    subs =
-      Enum.filter(s.subs, fn {_, sub} -> sub.kind == :subdocs end) |> Enum.sort_by(&elem(&1, 0))
-
-    Enum.each(subs, fn {_, sub} ->
+    Txn.subs_of(s, &(&1.kind == :subdocs))
+    |> Enum.reduce(s, fn sub, s ->
       worker =
         case Map.get(sub, :doc) do
           %Yex.Doc{worker_pid: w} -> w
@@ -230,11 +241,14 @@ defmodule Yex.Pure.Subdocs do
         loaded: Enum.map(ev.loaded, &wrapper(&1, worker))
       }
 
-      Yex.Pure.Txn.deliver(sub, {:subdocs, event, origin, sub.metadata})
+      Txn.post(s, sub, event, origin)
     end)
   end
 
   @doc "Destroys the subdocument of item `id` and puts an unloaded copy in its place."
+  def replace_destroyed(s, id, %{pid: nil} = e),
+    do: put_subdocs(s, Map.put(subdocs(s), id, %{e | should_load: false}))
+
   def replace_destroyed(s, id, %{pid: pid} = e) do
     info =
       try do
@@ -251,7 +265,7 @@ defmodule Yex.Pure.Subdocs do
         new_opts =
           Map.merge(info.store_opts, %{should_load: false, extra: %{parent: {self(), id}}})
 
-        new_pid = DocProc.start(new_opts)
+        new_pid = DocProc.start(struct(Store, new_opts))
         set_parent(new_pid, self())
 
         put_subdocs(
@@ -266,9 +280,7 @@ defmodule Yex.Pure.Subdocs do
     clear_parent(pid)
 
     DocProc.raw(pid, fn cs ->
-      Enum.each(cs.subs, fn {_, sub} ->
-        if sub.kind == :destroy, do: Yex.Pure.Txn.deliver(sub, {:destroy, sub.metadata})
-      end)
+      cs = cs |> Txn.notify(:destroy, fn -> nil end, nil) |> DocProc.flush()
 
       store_opts = %{
         client_id: cs.client_id,

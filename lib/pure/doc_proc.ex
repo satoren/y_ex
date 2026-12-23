@@ -1,16 +1,22 @@
 defmodule Yex.Pure.DocProc do
   @moduledoc false
-  # Owns the state of one document (what the NIF resource used to hold). Every operation
-  # is a function `state -> {reply, state}` run inside this process.
+  # A process around one `Yex.LocalDoc`: this is all a `Yex.Doc` is. The document itself
+  # (data, transactions, undo, which events happened) is the LocalDoc's business. The
+  # process adds what a shared, mutable document needs: one caller at a time, a transaction
+  # that stays open between calls and locks others out, delivery of events as messages, and
+  # tying subscriptions and undo managers to the life of the process that made them.
   use GenServer
 
   @idle 5_000
 
-  alias Yex.Pure.{Store, Txn}
+  alias Yex.LocalDoc
+  alias Yex.Pure.{EventBuffer, Store}
 
-  def start(opts) do
-    owner = self()
-    {:ok, pid} = GenServer.start(__MODULE__, {opts, owner})
+  @doc "Starts the process holding `doc` (a LocalDoc or its store)."
+  def start(%Store{} = store), do: start(%LocalDoc{store: store})
+
+  def start(%LocalDoc{} = doc) do
+    {:ok, pid} = GenServer.start(__MODULE__, {doc, self()})
     pid
   end
 
@@ -27,53 +33,96 @@ defmodule Yex.Pure.DocProc do
     :exit, {:noproc, _} -> raise ArgumentError, "document is no longer alive"
   end
 
-  @doc "Runs `fun` as a write. `txn` is the caller's current transaction (or nil)."
+  @doc """
+  Runs `fun.(doc)`, which returns `{reply, doc}`, and keeps the document it returns.
+  `txn` is the caller's current transaction (or nil); raises when another one is open.
+  """
   def write(pid, txn, fun), do: call(pid, {:write, txn_ref(txn), fun})
+
+  @doc "Runs `fun.(doc)`, which returns the reply. Raises like `write/3`."
   def read(pid, txn, fun), do: call(pid, {:read, txn_ref(txn), fun})
+
+  @doc "Like `write/3`, whether or not a transaction is open."
+  def any(pid, fun), do: call(pid, {:any, fun})
+
+  @doc "Like `write/3` on the bare store, whether or not a transaction is open."
   def raw(pid, fun), do: call(pid, {:raw, fun})
+
+  # ------------------------------------------------------------------ events
+
+  @doc "Delivers the events waiting in the store as messages, oldest first."
+  def flush(%Store{outbox: []} = s), do: s
+
+  def flush(%Store{} = s) do
+    s.outbox
+    |> Enum.reverse()
+    |> Enum.each(fn {sub, event, origin} -> deliver(sub, message(sub, event, origin)) end)
+
+    %{s | outbox: []}
+  end
+
+  defp message(%{kind: :observe} = sub, event, origin),
+    do: {:observe_event, sub.ref, event, origin, sub.metadata}
+
+  defp message(%{kind: :observe_deep} = sub, events, origin),
+    do: {:observe_deep_event, sub.ref, events, origin, sub.metadata}
+
+  defp message(%{kind: :undo_manager} = sub, event, _origin),
+    do: {:undo_manager_event, sub.ref, event, sub.metadata}
+
+  defp message(%{kind: :destroy} = sub, _event, _origin), do: {:destroy, sub.metadata}
+  defp message(sub, event, origin), do: {sub.kind, event, origin, sub.metadata}
+
+  def deliver(%{buffer: nil, pid: pid}, msg), do: send(pid, msg)
+  def deliver(%{buffer: buffer}, msg), do: EventBuffer.push(buffer, msg)
+
+  # ------------------------------------------------------------------ process
 
   defp txn_ref(nil), do: nil
   defp txn_ref({:yex_txn, _pid, ref}), do: ref
   defp txn_ref(_), do: nil
 
   @impl true
-  def init({opts, owner}) do
+  def init({doc, owner}) do
     Process.monitor(owner)
-    {:ok, struct(Store, opts)}
+    {:ok, put_in(doc.store.host, self())}
   end
 
   @impl true
   # A NIF resource lived as long as something referenced it. A process cannot know that,
   # so a document process stays alive after its creator exits (known limitation of the
   # experiment) and only hibernates when idle.
-  def handle_info({:DOWN, mon, :process, pid, _}, s) do
-    s = drop_owner(s, pid)
+  def handle_info({:DOWN, mon, :process, pid, _}, doc) do
+    s = drop_owner(doc.store, pid)
 
     case s.txn do
       %{owner_mon: ^mon} ->
         # The owner of the open transaction died: commit it (like the NIF resource being
         # freed) without delivering events, since there is nobody to deliver them for.
-        subs = s.subs
-        s = Txn.commit(%{s | subs: %{}})
-        {:noreply, %{s | subs: subs}, @idle}
+        doc = LocalDoc.commit_transaction(%{doc | store: %{s | subs: %{}}})
+        {:noreply, put_in(doc.store.subs, s.subs), @idle}
 
       _ ->
-        {:noreply, s, @idle}
+        {:noreply, %{doc | store: s}, @idle}
     end
   end
 
-  def handle_info(:timeout, s), do: {:noreply, s, :hibernate}
+  def handle_info(:timeout, doc), do: {:noreply, doc, :hibernate}
 
-  def handle_info(_, s), do: {:noreply, s, @idle}
+  def handle_info(_, doc), do: {:noreply, doc, @idle}
 
   @impl true
-  def handle_call(msg, {pid, _} = from, s) do
+  def handle_call(msg, {pid, _} = from, doc) do
     Process.put(:yex_pure_caller, pid)
-    subs = Map.keys(s.subs)
-    ums = Map.keys(Yex.Pure.Undo.managers(s))
+    subs = Map.keys(doc.store.subs)
+    ums = Map.keys(Yex.Pure.Undo.managers(doc.store))
 
-    case handle(msg, from, s) do
-      {:reply, r, s2, t} -> {:reply, r, track_owner(s2, pid, subs, ums), t}
+    try do
+      {r, doc2} = handle(msg, from, doc)
+      s = doc2.store |> flush() |> track_owner(pid, subs, ums)
+      {:reply, {:ok, r}, %{doc2 | store: s}, @idle}
+    catch
+      kind, reason -> {:reply, {:raise, kind, reason, __STACKTRACE__}, doc, @idle}
     end
   end
 
@@ -119,69 +168,38 @@ defmodule Yex.Pure.DocProc do
     end
   end
 
-  defp handle({:write, ref, fun}, _from, s) do
-    guarded(s, fn ->
-      cond do
-        s.txn != nil and s.txn.ref == ref ->
-          fun.(s)
-
-        s.txn != nil ->
-          raise Yex.TransactionAcqError,
-                "Failed to acquire transaction: another transaction is in progress"
-
-        true ->
-          s = Txn.begin(s, nil, make_ref())
-          {r, s} = fun.(s)
-          {r, Txn.commit(s)}
-      end
-    end)
+  defp handle({:write, ref, fun}, _from, doc) do
+    check_lock!(doc, ref)
+    fun.(doc)
   end
 
-  defp handle({:read, ref, fun}, _from, s) do
-    guarded(s, fn ->
-      cond do
-        s.txn != nil and s.txn.ref != ref ->
-          raise Yex.TransactionAcqError,
-                "Failed to acquire transaction: another transaction is in progress"
-
-        true ->
-          {r, _} = fun.(s)
-          {r, s}
-      end
-    end)
+  defp handle({:read, ref, fun}, _from, doc) do
+    check_lock!(doc, ref)
+    {fun.(doc), doc}
   end
 
-  defp handle({:raw, fun}, _from, s), do: guarded(s, fn -> fun.(s) end)
+  defp handle({:any, fun}, _from, doc), do: fun.(doc)
 
-  defp handle({:begin, origin}, {caller, _}, s) do
-    guarded(s, fn ->
-      if s.txn != nil do
-        raise Yex.TransactionAcqError,
-              "Failed to acquire transaction: another transaction is in progress"
-      end
-
-      ref = make_ref()
-      s = Txn.begin(s, origin, ref)
-      s = put_in(s.txn[:owner_mon], Process.monitor(caller))
-      {{:yex_txn, self(), ref}, s}
-    end)
+  defp handle({:raw, fun}, _from, doc) do
+    {r, s} = fun.(doc.store)
+    {r, %{doc | store: s}}
   end
 
-  defp handle({:commit, ref}, _from, s) do
-    guarded(s, fn ->
-      if s.txn != nil and s.txn.ref == ref do
-        if mon = s.txn[:owner_mon], do: Process.demonitor(mon, [:flush])
-        {:ok, Txn.commit(s)}
-      else
-        {:ok, s}
-      end
-    end)
+  defp handle({:begin, origin}, {caller, _}, doc) do
+    LocalDoc.check_no_transaction!(doc)
+    ref = make_ref()
+    doc = LocalDoc.begin_transaction(doc, origin, ref)
+    {{:yex_txn, self(), ref}, put_in(doc.store.txn[:owner_mon], Process.monitor(caller))}
   end
 
-  defp guarded(s, f) do
-    {r, s2} = f.()
-    {:reply, {:ok, r}, s2, @idle}
-  catch
-    kind, reason -> {:reply, {:raise, kind, reason, __STACKTRACE__}, s, @idle}
+  defp handle({:commit, ref}, _from, %{store: %{txn: %{ref: ref} = txn}} = doc) do
+    Process.demonitor(txn.owner_mon, [:flush])
+    {:ok, LocalDoc.commit_transaction(doc)}
   end
+
+  defp handle({:commit, _ref}, _from, doc), do: {:ok, doc}
+
+  defp check_lock!(%{store: %{txn: nil}}, _ref), do: :ok
+  defp check_lock!(%{store: %{txn: %{ref: ref}}}, ref), do: :ok
+  defp check_lock!(doc, _ref), do: LocalDoc.check_no_transaction!(doc)
 end

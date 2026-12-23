@@ -37,7 +37,7 @@ defmodule Yex.Pure.Xml do
   # yrs walks XML children through siblings, which end at the first child that is not
   # an XML node (yjs lets a peer put e.g. a Y.Map there).
   def children(s, doc, bid) do
-    child_items(s, bid) |> Enum.map(&Types.out_value(s, doc, &1))
+    child_items(s, bid) |> Enum.map(&Types.out_ref(s, doc, &1))
   end
 
   def child_items(s, bid) do
@@ -60,6 +60,20 @@ defmodule Yex.Pure.Xml do
         [it | tree_walk(s, cbid)]
       else
         [it]
+      end
+    end)
+  end
+
+  @doc "Descendant elements with the given tag, ignoring case."
+  def elements_by_tag(s, bid, tag) do
+    tag = String.upcase(tag)
+
+    s
+    |> tree_walk(bid)
+    |> Enum.filter(fn it ->
+      case it.content do
+        {:type, :xml_element, t} when is_binary(t) -> String.upcase(t) == tag
+        _ -> false
       end
     end)
   end
@@ -203,7 +217,7 @@ defmodule Yex.Pure.Xml do
 
     case it do
       %{deleted: false, content: {:type, _, _}} ->
-        if xml_node?(it), do: Types.out_value(s, doc, it), else: nil
+        if xml_node?(it), do: Types.out_ref(s, doc, it), else: nil
 
       _ ->
         next_sibling(s, doc, Map.get(it, dir), dir)
