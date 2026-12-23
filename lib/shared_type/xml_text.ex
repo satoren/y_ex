@@ -283,7 +283,8 @@ defmodule Yex.XmlText do
       attributes =
         Map.new(get_attributes(xml_text), fn {k, v} -> {k, Yex.Output.as_prelim(v)} end)
 
-      %{Yex.XmlTextPrelim.from(to_delta(xml_text)) | attributes: attributes}
+      delta = xml_text |> to_delta() |> Yex.Text.embeds_as_prelim()
+      %{Yex.XmlTextPrelim.from(delta) | attributes: attributes}
     end
   end
 
