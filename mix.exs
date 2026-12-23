@@ -133,6 +133,9 @@ defmodule Yex.MixProject do
       links: %{"Github" => @repo},
       files: [
         "lib",
+        "native/yex_pure/src",
+        "native/yex_pure/Cargo.toml",
+        "native/yex_pure/Cargo.lock",
         "README.md",
         "CHANGELOG.md",
         "mix.exs"
@@ -142,6 +145,7 @@ defmodule Yex.MixProject do
 
   defp deps do
     [
+      {:rustler, "~> 0.39", runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},

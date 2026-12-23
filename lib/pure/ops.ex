@@ -210,6 +210,13 @@ defmodule Yex.Pure.Ops do
 
   def text_to_string(doc, type), do: look(doc, type, &Text.to_string/2)
 
+  # -> {string, doc}: the doc keeps the string until its next change
+  def text_to_string_cached(%LocalDoc{store: s} = doc, type) do
+    {opened, bid} = open(s, type)
+    {string, %{strs: strs}} = Text.to_string_cached(opened, bid)
+    {string, %{doc | store: %{s | strs: strs}}}
+  end
+
   def text_length(doc, type), do: look(doc, type, &Text.length/2)
 
   def text_quote(doc, type, index, length),

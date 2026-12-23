@@ -33,10 +33,14 @@ defmodule Yex.Pure.Store do
             extra: %{},
             # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
             dsx: {%{}, []},
+            # {dsx, v1 binary | nil, v2 binary | nil}: dsx encoded, see Update.ds_bin/2
+            dsb: nil,
             # client => sorted [{clock, len}] holes left by structs integrated past a gap
             skips: %{},
             # search markers: bid => [{index, item_id, attrs}], see marker/3
-            marks: %{}
+            marks: %{},
+            # bid => the text's string, dropped with the markers on any change
+            strs: %{}
 
   # ---------------------------------------------------------------- branches
 
@@ -167,10 +171,14 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  def clear_marks(%{marks: marks} = s, bid) when is_map_key(marks, bid),
-    do: %{s | marks: Map.delete(marks, bid)}
+  def clear_marks(%{marks: marks, strs: strs} = s, _bid)
+      when map_size(marks) == 0 and map_size(strs) == 0,
+      do: s
 
-  def clear_marks(s, _bid), do: s
+  def clear_marks(%{marks: marks, strs: strs} = s, bid) do
+    s = if is_map_key(marks, bid), do: %{s | marks: Map.delete(marks, bid)}, else: s
+    if is_map_key(strs, bid), do: %{s | strs: Map.delete(strs, bid)}, else: s
+  end
 
   def put_branch(s, bid, b), do: %{s | branches: Map.put(s.branches, bid, b)}
 
@@ -430,6 +438,8 @@ defmodule Yex.Pure.Store do
     do: {s, itm(left, :id), itm(left, :right)}
 
   def split_item(s, itm(id: {c, k}) = left, diff) do
+    # splitting a surrogate pair changes how the text reads: drop its cached string
+    s = if map_size(s.strs) > 0, do: %{s | strs: Map.delete(s.strs, itm(left, :parent))}, else: s
     {lc, rc} = Content.split(itm(left, :content), diff)
     lu = Content.ulen(lc)
     ru = Content.ulen(rc)
@@ -584,7 +594,8 @@ defmodule Yex.Pure.Store do
             s
             | items: Map.put(s.items, lid, merged),
               sv: Map.put(s.sv, c, stop + plen),
-              branches: Map.put(s.branches, bid, b)
+              branches: Map.put(s.branches, bid, b),
+              strs: Map.delete(s.strs, bid)
           }
         end
 

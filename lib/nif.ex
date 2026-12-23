@@ -3,10 +3,9 @@ defmodule Yex.Nif do
   # Pure Elixir replacement of the former Rust NIF. Same function names and arities, so
   # the public modules keep calling `Yex.Nif.*`. Functions that are not implemented yet
   # raise `Yex.Pure.NotImplementedError` (see the bottom of the module).
-
   #
-  # What works on a document is in `Yex.LocalDoc` and `Yex.Pure.Ops`; the functions here run it inside the
-  # document's process and give nested types out as handles of the calling `%Yex.Doc{}`.
+  # What works on a document is in `Yex.LocalDoc` and `Yex.Pure.Ops`; the functions here
+  # run it inside the document's process and give nested types out as handles of the calling `%Yex.Doc{}`.
 
   import Yex.Pure.Item
   alias Yex.LocalDoc
@@ -29,6 +28,12 @@ defmodule Yex.Nif do
     do: DocProc.read(pid, txn, fn local -> fun.(%{local | handle: doc}) end)
 
   defp read(%{doc: doc}, txn, fun), do: read(doc, txn, fun)
+
+  # fun.(doc) -> {value, doc}, of which only the caches are kept
+  defp read_cached(%Yex.Doc{reference: pid} = doc, txn, fun),
+    do: DocProc.read_cached(pid, txn, fn local -> fun.(%{local | handle: doc}) end)
+
+  defp read_cached(%{doc: doc}, txn, fun), do: read_cached(doc, txn, fun)
 
   # fun.(doc) -> {doc, value}
   defp write(%Yex.Doc{reference: pid} = doc, txn, fun) do
@@ -265,7 +270,8 @@ defmodule Yex.Nif do
       do: read(t, txn, &Ops.text_quote(&1, t, index, length))
   end
 
-  def text_to_string(t, txn), do: read(t, txn, &Ops.text_to_string(&1, t))
+  # the string is kept in the document's process until the next change
+  def text_to_string(t, txn), do: read_cached(t, txn, &Ops.text_to_string_cached(&1, t))
 
   # ------------------------------------------------------------------ array
 
@@ -634,11 +640,15 @@ defmodule Yex.Nif do
       do: read(doc, txn, &LocalDoc.encode_state_vector(&1, unquote(v)))
 
     def unquote(:"encode_state_as_update_#{v}")(doc, txn, sv, limit) do
-      read_within(doc, txn, limit, &LocalDoc.encode_state_as_update(&1, sv, unquote(v)))
+      read_cached(doc, txn, fn local ->
+        if LocalDoc.clock_sum(local) > limit,
+          do: {:dirty, local},
+          else: encode_update(local, sv, unquote(v))
+      end)
     end
 
     def unquote(:"encode_state_as_update_#{v}_dirty")(doc, txn, sv),
-      do: read(doc, txn, &LocalDoc.encode_state_as_update(&1, sv, unquote(v)))
+      do: read_cached(doc, txn, &encode_update(&1, sv, unquote(v)))
 
     def unquote(:"apply_update_#{v}")(doc, txn, update) do
       write(doc, txn, fn local ->
@@ -651,6 +661,11 @@ defmodule Yex.Nif do
 
     def unquote(:"apply_update_#{v}_dirty")(doc, txn, update),
       do: unquote(:"apply_update_#{v}")(doc, txn, update)
+  end
+
+  defp encode_update(local, sv, version) do
+    local = LocalDoc.cache_delete_set(local, version)
+    {LocalDoc.encode_state_as_update(local, sv, version), local}
   end
 
   def encode_diff_and_state_vector_v1(doc, txn, sv, limit),

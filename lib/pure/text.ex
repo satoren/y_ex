@@ -40,7 +40,25 @@ defmodule Yex.Pure.Text do
         b -> b.start
       end
 
-    s |> collect_str(start, []) |> IO.iodata_to_binary() |> Content.to_utf8()
+    raw =
+      case Yex.Pure.Native.text_string(s.items, start) do
+        {:ok, bin} -> bin
+        :fallback -> collect_str(s, start, []) |> IO.iodata_to_binary()
+      end
+
+    Content.to_utf8(raw)
+  end
+
+  @doc "Like to_string/2, also returning the store with the string cached."
+  def to_string_cached(%{strs: strs} = s, bid) do
+    case strs do
+      %{^bid => str} ->
+        {str, s}
+
+      _ ->
+        str = to_string(s, bid)
+        {str, %{s | strs: Map.put(strs, bid, str)}}
+    end
   end
 
   defp collect_str(_s, nil, acc), do: Enum.reverse(acc)
