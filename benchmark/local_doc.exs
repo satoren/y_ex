@@ -38,11 +38,17 @@ random_edits = fn d ->
   d
 end
 
-big_doc = fn ->
+# The large doc is built once; every sample loads it from this update.
+{:ok, big_update} =
   new.()
   |> random_edits.()
   |> L.Array.insert_list(array, 0, Enum.to_list(1..2_000))
   |> L.transaction(fn d -> Enum.reduce(1..1_000, d, fn i, d -> L.Map.set(d, map, "k#{i}", i) end) end)
+  |> L.encode_state_as_update()
+
+big_doc = fn ->
+  {:ok, d} = L.apply_update(new.(), big_update)
+  d
 end
 
 measure.("text: 1,000 appends (1 call each)", 7, new, fn d ->
@@ -70,9 +76,9 @@ measure.("read: Text.to_string x100 (large doc)", 7, big_doc, fn d ->
   for _ <- 1..100, do: L.Text.to_string(d, text)
 end)
 
-measure.("sync: 2 docs x 500 edits each, exchange every 10", 3, fn -> {new.(), new.()} end, fn {d1, d2} ->
+measure.("sync: 2 docs x 500 edits each, exchange every 10", 3, fn -> {L.new(client_id: 1), L.new(client_id: 2)} end, fn {d1, d2} ->
   Enum.reduce(1..500, {d1, d2}, fn i, {d1, d2} ->
-    d1 = L.Text.insert(d1, text, 0, array)
+    d1 = L.Text.insert(d1, text, 0, "a")
     d2 = L.Text.insert(d2, text, 0, "b")
 
     if rem(i, 10) == 0 do

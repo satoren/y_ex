@@ -37,13 +37,21 @@ random_edits = fn {d, t} ->
   d
 end
 
+# The large doc is built once; every sample loads it from this update.
+{:ok, big_update} =
+  (fn ->
+    {d, t} = new_text.()
+    random_edits.({d, t})
+    a = Doc.get_array(d, "a")
+    Array.insert_list(a, 0, Enum.to_list(1..2_000))
+    m = Doc.get_map(d, "m")
+    Doc.transaction(d, fn -> for i <- 1..1_000, do: Map.set(m, "k#{i}", i) end)
+    Yex.encode_state_as_update(d)
+  end).()
+
 big_doc = fn ->
-  {d, t} = new_text.()
-  random_edits.({d, t})
-  a = Doc.get_array(d, "a")
-  Array.insert_list(a, 0, Enum.to_list(1..2_000))
-  m = Doc.get_map(d, "m")
-  Doc.transaction(d, fn -> for i <- 1..1_000, do: Map.set(m, "k#{i}", i) end)
+  d = Doc.new()
+  :ok = Yex.apply_update(d, big_update)
   d
 end
 
@@ -93,7 +101,13 @@ measure.("read: Map.to_map + Array.to_list x100", 7, big_doc, fn d ->
 end)
 
 measure.("sync: 2 docs x 500 edits each, exchange every 10", 3, fn ->
-  {d1, t1} = new_text.(); {d2, t2} = new_text.(); {d1, t1, d2, t2}
+  [{d1, t1}, {d2, t2}] =
+    for id <- [1, 2] do
+      d = Doc.with_options(%Doc.Options{client_id: id})
+      {d, Doc.get_text(d, "t")}
+    end
+
+  {d1, t1, d2, t2}
 end, fn {d1, t1, d2, t2} ->
   for i <- 1..500 do
     Text.insert(t1, 0, "a"); Text.insert(t2, 0, "b")
