@@ -65,6 +65,20 @@ defmodule Yex.Pure.Xml do
     end)
   end
 
+  @doc "Descendant elements with the given tag, ignoring case."
+  def elements_by_tag(s, bid, tag) do
+    tag = String.upcase(tag)
+
+    s
+    |> tree_walk(bid)
+    |> Enum.filter(fn it ->
+      case itm(it, :content) do
+        {:type, :xml_element, t} when is_binary(t) -> String.upcase(t) == tag
+        _ -> false
+      end
+    end)
+  end
+
   def to_string(s, bid) do
     b = Store.branch(s, bid)
 

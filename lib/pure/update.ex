@@ -22,13 +22,13 @@ defmodule Yex.Pure.Update do
   def decode(bin, known \\ "") do
     case Native.decode_v1(bin, known) do
       {:ok, decoded} -> decoded
-      :fallback -> decode_elixir(bin)
+      :fallback -> decode_elixir(bin, known)
     end
   end
 
   @doc false
   # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
-  def decode_elixir(bin) do
+  def decode_elixir(bin, known \\ "") do
     {n, rest} = Lib0.read_var_uint(bin)
 
     {clients, rest} =
@@ -40,7 +40,7 @@ defmodule Yex.Pure.Update do
         {Map.update(acc, client, structs, &(&1 ++ structs)), r}
       end)
 
-    {ds, rest} = decode_ds(rest)
+    {ds, rest} = decode_ds(rest, known)
     {clients, ds, rest}
   end
 
@@ -128,6 +128,13 @@ defmodule Yex.Pure.Update do
       ranges = Enum.filter(ranges, fn {_, l} -> l > 0 end)
       if ranges == [], do: {acc, r}, else: {Map.update(acc, client, ranges, &(&1 ++ ranges)), r}
     end)
+  end
+
+  # The delete set at the start of `bin`, or `%{}` when it is the encoded one in `known`.
+  defp decode_ds(bin, known) do
+    if known != "" and String.starts_with?(bin, known),
+      do: {%{}, binary_part(bin, byte_size(known), byte_size(bin) - byte_size(known))},
+      else: decode_ds(bin)
   end
 
   def decode_sv(bin) do

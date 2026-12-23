@@ -25,6 +25,11 @@ defmodule Yex.Pure.Store do
             txn: nil,
             subs: %{},
             next_sub: 1,
+            # events of committed transactions, newest first: [{subscription, event, origin}].
+            # Whoever holds the document takes them out (see Txn.notify/4).
+            outbox: [],
+            # pid of the document process holding this store; nil for a plain value
+            host: nil,
             extra: %{},
             # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
             dsx: {%{}, []},
