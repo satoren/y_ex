@@ -2,7 +2,7 @@ defmodule Yex.Pure.Awareness do
   @moduledoc false
   # Port of yrs sync::Awareness. One process per awareness instance.
   use GenServer
-  alias Yex.Pure.{Lib0, Types, Txn}
+  alias Yex.Pure.{Lib0, Types, DocProc}
 
   def start(client_id) do
     {:ok, pid} = GenServer.start(__MODULE__, client_id)
@@ -105,7 +105,7 @@ defmodule Yex.Pure.Awareness do
     st.subs
     |> Enum.filter(fn {_, s} -> s.kind == kind end)
     |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.each(fn {_, s} -> Txn.deliver(s, {kind, summary, origin, s.metadata}) end)
+    |> Enum.each(fn {_, s} -> DocProc.deliver(s, {kind, summary, origin, s.metadata}) end)
   end
 
   def encode_update(st, clients) do

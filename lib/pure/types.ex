@@ -1,6 +1,7 @@
 defmodule Yex.Pure.Types do
   @moduledoc false
   # Operations on shared types (list / map semantics) over the pure store.
+  alias Yex.LocalDoc
   alias Yex.Pure.{Store, Content}
 
   # ------------------------------------------------------------------ inputs
@@ -100,13 +101,31 @@ defmodule Yex.Pure.Types do
   def out_any(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, out_any(v)} end)
   def out_any(v), do: v
 
-  @doc "Elixir value for item content at unit `i` (doc = Yex.Doc struct)."
+  @doc """
+  Elixir value for item content at unit `i`. Nested shared types come out as handles of
+  `doc` (a `%Yex.Doc{}`), or as `Yex.LocalDoc` ones when `doc` is nil.
+  """
   def out_value(s, doc, it, i \\ 0) do
     case it.content do
       {:type, _, _} -> out_type(s, doc, {:item, it.id})
       {:doc, _, _} -> Yex.Pure.Subdocs.out(s, doc, it)
       {:string, _} -> Enum.at(Content.values(it.content), i)
       c -> c |> Content.values() |> Enum.at(i) |> out_any()
+    end
+  end
+
+  def out_type(s, nil, bid0) do
+    id = Yex.Pure.Ref.to_branch_id(bid0)
+
+    case Store.branch(s, bid0) do
+      %{kind: :text} -> %LocalDoc.Text{id: id}
+      %{kind: :array} -> %LocalDoc.Array{id: id}
+      %{kind: :map} -> %LocalDoc.Map{id: id}
+      %{kind: :xml_element} -> %LocalDoc.XmlElement{id: id}
+      %{kind: :xml_fragment} -> %LocalDoc.XmlFragment{id: id}
+      %{kind: :xml_text} -> %LocalDoc.XmlText{id: id}
+      %{kind: :weak_link} -> %LocalDoc.WeakLink{id: id}
+      _ -> %Yex.UndefinedRef{doc: nil}
     end
   end
 
@@ -125,6 +144,15 @@ defmodule Yex.Pure.Types do
       _ -> %Yex.UndefinedRef{doc: doc}
     end
   end
+
+  @doc "Whether the item holds a nested shared type."
+  def nested?(it), do: match?({:type, _, _}, it.content)
+
+  @doc "Whether the shared type exists and is not deleted. Roots always count."
+  def alive?(_s, {:root, _}), do: true
+
+  def alive?(s, {:item, id} = bid),
+    do: Store.branch(s, bid) != nil and match?(%{deleted: false}, Store.get_item(s, id))
 
   # ------------------------------------------------------------------ item creation
 
@@ -400,6 +428,12 @@ defmodule Yex.Pure.Types do
       _ -> out_value(s, doc, it, it.len - 1)
     end
   end
+
+  def map_values(s, doc, bid),
+    do: s |> map_entries(bid) |> Map.new(fn {k, it} -> {k, item_value(s, doc, it)} end)
+
+  def map_clear(s, bid),
+    do: s |> map_entries(bid) |> Enum.reduce(s, fn {_, it}, s -> Store.delete(s, it.id) end)
 
   # ------------------------------------------------------------------ JSON
 

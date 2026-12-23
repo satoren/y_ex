@@ -22,9 +22,14 @@ defmodule Yex.Pure.Txn do
     }
   end
 
-  def commit(%Store{txn: nil} = s), do: s
+  def commit(%Store{} = s), do: s |> commit(false) |> elem(0)
 
-  def commit(%Store{txn: t} = s) do
+  @doc "Commits and returns `{store, update}`: what the transaction changed (v1), nil when nothing."
+  def commit_with_update(%Store{} = s), do: commit(s, true)
+
+  defp commit(%Store{txn: nil} = s, _want_update), do: {s, nil}
+
+  defp commit(%Store{txn: t} = s, want_update) do
     ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
     s = %{s | txn: %{t | ds: ds}}
     after_state = Store.public_sv(s)
@@ -42,7 +47,7 @@ defmodule Yex.Pure.Txn do
 
     # update messages
     update =
-      if changed? and has_subs?(s, [:update_v1, :update_v2]) do
+      if changed? and (want_update or has_subs?(s, [:update_v1, :update_v2])) do
         Update.encode_txn_update(s, t.before_state, ds)
       end
 
@@ -52,25 +57,28 @@ defmodule Yex.Pure.Txn do
 
     s = %{s | txn: nil}
 
-    if changed? do
-      if has_subs?(s, [:transaction_cleanup]) do
-        ev = %Yex.TransactionCleanupEvent{
-          before_state: t.before_state,
-          after_state: after_state,
-          delete_set: ds_to_public(ds)
-        }
+    s =
+      if changed? do
+        cleanup = fn ->
+          %Yex.TransactionCleanupEvent{
+            before_state: t.before_state,
+            after_state: after_state,
+            delete_set: ds_to_public(ds)
+          }
+        end
 
-        notify(s, :transaction_cleanup, fn -> ev end, t.origin)
+        s
+        |> notify(:transaction_cleanup, cleanup, t.origin)
+        |> notify(:update_v1, fn -> update end, t.origin)
+        |> notify(:update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
+      else
+        s
       end
-
-      notify(s, :update_v1, fn -> update end, t.origin)
-      notify(s, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
-    end
 
     s = Yex.Pure.Subdocs.after_commit(s, t)
     s = Store.compact_ds(s)
 
-    s
+    {s, update}
   end
 
   def ds_to_public(ds),
@@ -128,22 +136,31 @@ defmodule Yex.Pure.Txn do
   def has_subs?(%{subs: subs}, _kinds) when map_size(subs) == 0, do: false
   def has_subs?(s, kinds), do: Enum.any?(s.subs, fn {_, sub} -> sub.kind in kinds end)
 
-  def notify(%{subs: subs}, _kind, _payload_fun, _origin) when map_size(subs) == 0, do: :ok
+  @doc """
+  Records an event for every subscription of `kind`. Nothing is sent from here: the events
+  wait in the store's outbox for the holder of the document, a document process (which
+  delivers them as messages, `DocProc.flush/1`) or the caller of `Yex.LocalDoc.take_events/1`.
+  """
+  def notify(%{subs: subs} = s, _kind, _payload_fun, _origin) when map_size(subs) == 0, do: s
 
   def notify(s, kind, payload_fun, origin) do
-    subs = Enum.filter(s.subs, fn {_, sub} -> sub.kind == kind end) |> Enum.sort_by(&elem(&1, 0))
+    case subs_of(s, &(&1.kind == kind)) do
+      [] ->
+        s
 
-    if subs != [] do
-      payload = payload_fun.()
-
-      Enum.each(subs, fn {_, sub} ->
-        deliver(sub, {kind, payload, origin, sub.metadata})
-      end)
+      subs ->
+        payload = payload_fun.()
+        Enum.reduce(subs, s, &post(&2, &1, payload, origin))
     end
-
-    :ok
   end
 
-  def deliver(%{buffer: nil, pid: pid}, msg), do: send(pid, msg)
-  def deliver(%{buffer: buffer}, msg), do: Yex.Pure.EventBuffer.push(buffer, msg)
+  @doc "The subscriptions `fun` accepts, oldest first."
+  def subs_of(s, fun) do
+    s.subs
+    |> Enum.filter(fn {_, sub} -> fun.(sub) end)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  def post(s, sub, event, origin), do: %{s | outbox: [{sub, event, origin} | s.outbox]}
 end
