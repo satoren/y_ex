@@ -239,6 +239,9 @@ defmodule Yex.Pure.Ops do
     {fetch.(doc, type, index), doc}
   end
 
+  def array_index(%LocalDoc{handle: h} = doc, type),
+    do: look(doc, type, &LocalDoc.Array.Index.new(&1, h, Types.list_items(&1, &2)))
+
   def array_fetch(%LocalDoc{handle: h} = doc, type, index) when is_integer(index) do
     look(doc, type, fn s, bid ->
       case list_get(s, bid, index) do
