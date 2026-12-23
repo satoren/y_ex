@@ -212,6 +212,18 @@ defmodule Yex.Pure.Ops do
 
   def text_length(doc, type), do: look(doc, type, &Text.length/2)
 
+  def text_index(%LocalDoc{handle: h} = doc, type),
+    do: look(doc, type, &LocalDoc.Text.Index.new(&1, h, &2))
+
+  def text_index_sticky(%LocalDoc.Text.Index{handle: h} = index, i, assoc) do
+    i = if i < 0, do: LocalDoc.Text.Index.length(index) + i, else: i
+
+    case i >= 0 && LocalDoc.Text.Index.sticky(index, i, assoc) do
+      none when none == nil or none == false -> raise ArgumentError, "argument error"
+      sticky -> %Yex.StickyIndex{doc: h, reference: Sticky.encode_v1(sticky), assoc: assoc}
+    end
+  end
+
   def text_quote(doc, type, index, length),
     do: look(doc, type, &quote_range(&1, &2, index, length, Text.length(&1, &2)))
 
