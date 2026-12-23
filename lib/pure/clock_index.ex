@@ -103,13 +103,16 @@ defmodule Yex.Pure.ClockIndex do
 
   defp walk({negb, _, iter}, buckets, upper, acc, fun) do
     list = Map.fetch!(buckets, -negb)
-    list = if upper == nil, do: list, else: Enum.drop_while(list, &(&1 > upper))
+    list = if upper == nil, do: list, else: drop_above(list, upper)
 
     case fold_list(list, acc, fun) do
       {:halt, acc} -> acc
       {:cont, acc} -> walk(:gb_trees.next(iter), buckets, nil, acc, fun)
     end
   end
+
+  defp drop_above([k | t], upper) when k > upper, do: drop_above(t, upper)
+  defp drop_above(list, _upper), do: list
 
   defp fold_list([], acc, _fun), do: {:cont, acc}
 

@@ -37,10 +37,18 @@ defmodule Yex.Pure.Txn do
     s = %{s | txn: %{t | ds: ds}}
     after_state = Store.public_sv(s)
 
-    s = if MapSet.size(t.format_cleanup) > 0, do: Yex.Pure.Text.cleanup_formatting(s), else: s
+    # formatting cleanup can delete more: normalize again only then
+    {s, ds} =
+      if MapSet.size(t.format_cleanup) > 0 do
+        s = Yex.Pure.Text.cleanup_formatting(s)
+        t = s.txn
+        ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
+        {%{s | txn: %{t | ds: ds}}, ds}
+      else
+        {s, ds}
+      end
+
     t = s.txn
-    ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
-    s = %{s | txn: %{t | ds: ds}}
 
     changed? = after_state != t.before_state or s.sv != t.before_sv or ds != %{}
 

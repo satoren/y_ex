@@ -356,7 +356,7 @@ defmodule Yex.Pure.Text do
   defp remove_range(s, pos, len, bid) do
     start = pos.right
     start_attrs = pos.attrs
-    {s, pos, remaining} = remove_loop(s, pos, len)
+    {s, pos, remaining} = remove_loop(s, pos, len, bid)
 
     if remaining > 0 do
       raise ArgumentError, "Index out of bounds"
@@ -372,38 +372,48 @@ defmodule Yex.Pure.Text do
     end
   end
 
-  defp remove_loop(s, %{right: nil} = pos, rem), do: {s, pos, rem}
-  defp remove_loop(s, pos, 0), do: {s, pos, 0}
+  # Whole structs are deleted without touching the branch's lengths, which are taken
+  # off once at the end: `taken` is {len, ilen} so far.
+  defp remove_loop(s, pos, remaining, bid), do: remove_loop(s, pos, remaining, bid, {0, 0})
 
-  defp remove_loop(s, pos, remaining) do
+  defp remove_loop(s, %{right: nil} = pos, rem, bid, taken),
+    do: {take_len(s, bid, taken), pos, rem}
+
+  defp remove_loop(s, pos, 0, bid, taken), do: {take_len(s, bid, taken), pos, 0}
+
+  defp remove_loop(s, pos, remaining, bid, {dl, di} = taken) do
     it = Store.item(s, pos.right)
 
-    {s, remaining} =
-      if (not itm(it, :deleted) and match?({k, _} when k in [:string, :embed], itm(it, :content))) or
-           (not itm(it, :deleted) and match?({:type, _, _}, itm(it, :content))) do
-        clen = index_len(s, it)
+    if (not itm(it, :deleted) and
+          match?({k, _} when k in [:string, :embed], itm(it, :content))) or
+         (not itm(it, :deleted) and match?({:type, _, _}, itm(it, :content))) do
+      clen = index_len(s, it)
 
-        {s, remaining} =
-          if remaining < clen do
-            off =
-              case itm(it, :content) do
-                {:string, u} -> block_offset(s, u, remaining)
-                _ -> remaining
-              end
-
-            {s, _, _} = Store.split_item(s, it, off)
-            {s, 0}
-          else
-            {s, remaining - clen}
+      if remaining < clen do
+        off =
+          case itm(it, :content) do
+            {:string, u} -> block_offset(s, u, remaining)
+            _ -> remaining
           end
 
-        {Store.delete(s, itm(it, :id)), remaining}
+        {s, _, _} = Store.split_item(s, it, off)
+        s = Store.delete(s, itm(it, :id))
+        remove_loop(s, forward(s, pos), 0, bid, taken)
       else
-        {s, remaining}
+        s = Store.delete_uncounted(s, it)
+        # what forward/2 does past a deleted struct
+        pos = %{pos | left: pos.right, right: itm(it, :right)}
+        remove_loop(s, pos, remaining - clen, bid, {dl + itm(it, :len), di + clen})
       end
-
-    remove_loop(s, forward(s, pos), remaining)
+    else
+      remove_loop(s, forward(s, pos), remaining, bid, taken)
+    end
   end
+
+  defp take_len(s, _bid, {0, 0}), do: s
+
+  defp take_len(s, bid, {dl, di}),
+    do: Store.update_branch(s, bid, fn b -> %{b | len: b.len - dl, ilen: b.ilen - di} end)
 
   defp clean_format_gap(s, start, end_id, start_attrs, end_attrs) do
     {end_id, end_attrs} = advance_end(s, end_id, end_attrs)

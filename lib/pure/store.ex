@@ -447,14 +447,33 @@ defmodule Yex.Pure.Store do
   def client_structs_between(s, client, from, to) do
     with %{^client => idx} <- s.index,
          {_, lo} <- find_start(s, {client, from}) do
-      upper = if to == nil, do: nil, else: to - 1
+      # structs usually tile the clocks: step from one to the next, and ask the index
+      # only past a hole
+      case structs_up_to(s.items, client, lo, to, Map.get(s.sv, client, 0), []) do
+        :hole ->
+          upper = if to == nil, do: nil, else: to - 1
 
-      ClockIndex.fold_desc(idx, upper, [], fn
-        k, acc when k >= lo -> {:cont, [{client, k} | acc]}
-        _, acc -> {:halt, acc}
-      end)
+          ClockIndex.fold_desc(idx, upper, [], fn
+            k, acc when k >= lo -> {:cont, [{client, k} | acc]}
+            _, acc -> {:halt, acc}
+          end)
+
+        ids ->
+          ids
+      end
     else
       _ -> []
+    end
+  end
+
+  # `stop` is the client's state: no struct starts at or past it
+  defp structs_up_to(_items, _c, k, to, stop, acc) when (to != nil and k >= to) or k >= stop,
+    do: :lists.reverse(acc)
+
+  defp structs_up_to(items, c, k, to, stop, acc) do
+    case items do
+      %{{^c, ^k} => itm(len: len)} -> structs_up_to(items, c, k + len, to, stop, [{c, k} | acc])
+      _ -> :hole
     end
   end
 
@@ -933,13 +952,26 @@ defmodule Yex.Pure.Store do
           s
         end
 
-      {c, k} = itm(it, :id)
-      s = put_item(note_deleted(s, c, k, itm(it, :len)), itm(it, deleted: true))
-      {c, k} = itm(it, :id)
-      s = add_to_ds(s, c, k, itm(it, :len))
-      s = add_changed(s, itm(it, :parent), itm(it, :parent_sub))
-      delete_content(s, it)
+      delete_rest(s, it)
     end
+  end
+
+  @doc """
+  delete/2 for `it`, a visible struct of a list just read, leaving the branch's lengths
+  to the caller, which takes off a whole run of deletions at once.
+  """
+  def delete_uncounted(s, it) do
+    s = clear_marks(s, itm(it, :parent))
+    delete_rest(s, it)
+  end
+
+  defp delete_rest(s, it) do
+    {c, k} = itm(it, :id)
+    len = itm(it, :len)
+    s = put_item(note_deleted(s, c, k, len), itm(it, deleted: true))
+    s = add_to_ds(s, c, k, len)
+    s = add_changed(s, itm(it, :parent), itm(it, :parent_sub))
+    delete_content(s, it)
   end
 
   defp delete_content(s, itm(content: {:type, _, _}, id: id)) do
