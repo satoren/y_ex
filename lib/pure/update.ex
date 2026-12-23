@@ -429,8 +429,8 @@ defmodule Yex.Pure.Update do
   # ------------------------------------------------------------------ applying
 
   @doc """
-  Applies update `bin` (v1, or v2 with `version` :v2) to a store with no structs and no open transaction in one
-  native pass: the same store as `Txn.begin |> apply |> Txn.commit` would give, when
+  Applies update `bin` (v1, or v2 with `version` :v2) to a store with no structs and no
+  open transaction in one native pass: the same store as `Txn.begin |> apply |> Txn.commit` would give, when
   nothing in that commit is observable (no subscriptions, undo managers or sub
   documents). Returns `{:ok, store}` or `:fallback`.
   """
