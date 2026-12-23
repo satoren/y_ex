@@ -238,6 +238,15 @@ defmodule Yex.Pure.Sticky do
   defp assoc_bytes(:before), do: <<0x41>>
   defp assoc_bytes(:after), do: <<0>>
 
+  @doc "The index a `%Yex.StickyIndex{}` holds."
+  def from_struct!(%Yex.StickyIndex{reference: ref}) when is_binary(ref) do
+    decode_v1(ref)
+  catch
+    _, _ -> raise ArgumentError, "argument error"
+  end
+
+  def from_struct!(_), do: :erlang.error({:invalid_struct, Yex.StickyIndex})
+
   def decode_v1(bin) do
     {tag, r} = Lib0.read_var_uint(bin)
 
@@ -286,14 +295,14 @@ defmodule Yex.Pure.Sticky do
     case scope do
       {:relative, {c, k}} -> ~s({"item":{"client":#{c},"clock":#{k}},"assoc":#{a}})
       {:nested, {c, k}} -> ~s({"type":{"client":#{c},"clock":#{k}},"assoc":#{a}})
-      {:root, name} -> ~s({"tname":#{JSON.encode!(name)},"assoc":#{a}})
+      {:root, name} -> ~s({"tname":#{Yex.Pure.Json.encode!(name)},"assoc":#{a}})
     end
   end
 
   def from_json(json) do
-    case JSON.decode(json) do
+    case Yex.Pure.Json.decode(json) do
       {:ok, m} when is_map(m) ->
-        if Enum.any?(Map.keys(m), &(&1 not in ["item", "type", "tname", "assoc"])),
+        if Enum.any?(Map.keys(m), &(not Enum.member?(["item", "type", "tname", "assoc"], &1))),
           do: throw(:bad)
 
         scope =

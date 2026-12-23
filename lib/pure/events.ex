@@ -1,77 +1,71 @@
 defmodule Yex.Pure.Events do
   @moduledoc false
-  # Builds shared type events at commit (port of Yjs YEvent / YTextEvent) and delivers
-  # them to observe / observe_deep subscribers.
+  # Builds shared type events at commit (port of Yjs YEvent / YTextEvent) and posts
+  # them for the observe / observe_deep subscriptions.
   import Yex.Pure.Item
-  alias Yex.Pure.{Store, Types, Text, Content, Ref}
+  alias Yex.Pure.{Store, Types, Text, Content, Ref, Txn}
 
   def emit(%{subs: subs} = s) when map_size(subs) == 0, do: s
 
   def emit(%{txn: t} = s) do
-    observers = Enum.filter(s.subs, fn {_, sub} -> sub.kind in [:observe, :observe_deep] end)
+    observers = Txn.subs_of(s, &Enum.member?([:observe, :observe_deep], &1.kind))
 
     if observers == [] or map_size(t.changed) == 0 do
       s
     else
-      do_emit(s, t, Enum.sort_by(observers, &elem(&1, 0)))
+      do_emit(s, t, observers)
     end
   end
 
   defp do_emit(s, t, observers) do
     changed =
       t.changed
-      |> Enum.filter(fn {bid, _} -> alive?(s, bid) end)
+      |> Enum.filter(fn {bid, _} -> Types.alive?(s, bid) end)
 
-    shallow = Enum.filter(observers, fn {_, sub} -> sub.kind == :observe end)
-    deep = Enum.filter(observers, fn {_, sub} -> sub.kind == :observe_deep end)
-
-    # shallow observers
-    Enum.each(changed, fn {bid, keys} ->
-      Enum.each(shallow, fn {_, sub} ->
-        if sub.target == bid do
-          ev = build_event(s, t, sub.doc, bid, keys, bid)
-          send(sub.pid, {:observe_event, sub.ref, ev, t.origin, sub.metadata})
-        end
-      end)
-    end)
-
-    # deep observers: every changed type notifies all its ancestors (including itself)
-    if deep != [] do
-      by_target =
-        Enum.reduce(changed, %{}, fn {bid, keys}, acc ->
-          ancestors(s, bid)
-          |> Enum.reduce(acc, fn anc, acc ->
-            Map.update(acc, anc, [{bid, keys}], &[{bid, keys} | &1])
-          end)
-        end)
-
-      Enum.each(deep, fn {_, sub} ->
-        case Map.get(by_target, sub.target) do
-          nil ->
-            :ok
-
-          entries ->
-            if alive?(s, sub.target) do
-              events =
-                entries
-                |> Enum.map(fn {bid, keys} ->
-                  build_event(s, t, sub.doc, bid, keys, sub.target)
-                end)
-                |> Enum.sort_by(fn ev -> length(ev.path) end)
-
-              send(sub.pid, {:observe_deep_event, sub.ref, events, t.origin, sub.metadata})
-            end
-        end
-      end)
-    end
+    {shallow, deep} = Enum.split_with(observers, &(&1.kind == :observe))
 
     s
+    |> emit_shallow(t, changed, shallow)
+    |> emit_deep(t, changed, deep)
   end
 
-  def alive?(_s, {:root, _}), do: true
+  defp emit_shallow(s, t, changed, observers) do
+    for {bid, keys} <- changed, sub <- observers, sub.target == bid, reduce: s do
+      s -> Txn.post(s, sub, build_event(s, t, sub.doc, bid, keys, bid), t.origin)
+    end
+  end
 
-  def alive?(s, {:item, id} = bid) do
-    Store.branch(s, bid) != nil and match?(itm(deleted: false), Store.get_item(s, id))
+  # every changed type notifies all its ancestors (including itself)
+  defp emit_deep(s, _t, _changed, []), do: s
+
+  defp emit_deep(s, t, changed, observers) do
+    by_target =
+      Enum.reduce(changed, %{}, fn {bid, keys}, acc ->
+        ancestors(s, bid)
+        |> Enum.reduce(acc, fn anc, acc ->
+          Map.update(acc, anc, [{bid, keys}], &[{bid, keys} | &1])
+        end)
+      end)
+
+    Enum.reduce(observers, s, fn %{target: target} = sub, s ->
+      case by_target do
+        %{^target => entries} -> post_deep(s, t, sub, entries)
+        _ -> s
+      end
+    end)
+  end
+
+  defp post_deep(s, t, sub, entries) do
+    if Types.alive?(s, sub.target) do
+      events =
+        entries
+        |> Enum.map(fn {bid, keys} -> build_event(s, t, sub.doc, bid, keys, sub.target) end)
+        |> Enum.sort_by(fn ev -> length(ev.path) end)
+
+      Txn.post(s, sub, events, t.origin)
+    else
+      s
+    end
   end
 
   defp ancestors(s, bid) do

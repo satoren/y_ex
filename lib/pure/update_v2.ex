@@ -532,13 +532,13 @@ defmodule Yex.Pure.UpdateV2 do
   def decode(bin, known \\ "") do
     case Native.decode_v2(bin, known) do
       {:ok, decoded} -> decoded
-      :fallback -> decode_elixir(bin)
+      :fallback -> decode_elixir(bin, known)
     end
   end
 
   @doc false
   # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
-  def decode_elixir(bin) do
+  def decode_elixir(bin, known \\ "") do
     d = new_dec(bin)
     {n, d} = rd_rest(d, &Lib0.read_var_uint/1)
 
@@ -551,7 +551,7 @@ defmodule Yex.Pure.UpdateV2 do
         {Map.update(acc, client, structs, &(&1 ++ structs)), d}
       end)
 
-    {ds, rest} = decode_ds(d.rest)
+    {ds, rest} = decode_ds(d.rest, known)
     {clients, ds, rest}
   end
 
@@ -705,6 +705,13 @@ defmodule Yex.Pure.UpdateV2 do
 
       {Map.update(acc, client, Enum.reverse(ranges), &(&1 ++ Enum.reverse(ranges))), r}
     end)
+  end
+
+  # as Yex.Pure.Update.decode_ds/2
+  defp decode_ds(bin, known) do
+    if known != "" and String.starts_with?(bin, known),
+      do: {%{}, binary_part(bin, byte_size(known), byte_size(bin) - byte_size(known))},
+      else: decode_ds(bin)
   end
 
   @doc "yrs StateVector::encode_v2: the v1 bytes behind the v2 framing (empty columns)."

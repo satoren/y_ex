@@ -2,7 +2,7 @@ defmodule Yex.Pure.Awareness do
   @moduledoc false
   # Port of yrs sync::Awareness. One process per awareness instance.
   use GenServer
-  alias Yex.Pure.{Lib0, Types, Txn}
+  alias Yex.Pure.{Lib0, Types, DocProc}
 
   def start(client_id) do
     {:ok, pid} = GenServer.start(__MODULE__, client_id)
@@ -105,7 +105,7 @@ defmodule Yex.Pure.Awareness do
     st.subs
     |> Enum.filter(fn {_, s} -> s.kind == kind end)
     |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.each(fn {_, s} -> Txn.deliver(s, {kind, summary, origin, s.metadata}) end)
+    |> Enum.each(fn {_, s} -> DocProc.deliver(s, {kind, summary, origin, s.metadata}) end)
   end
 
   def encode_update(st, clients) do
@@ -204,12 +204,12 @@ defmodule Yex.Pure.Awareness do
     end
   end
 
-  def decode_json(s), do: JSON.decode!(s) |> from_json()
+  def decode_json(s), do: Yex.Pure.Json.decode!(s) |> from_json()
   defp from_json(l) when is_list(l), do: Enum.map(l, &from_json/1)
   defp from_json(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, from_json(v)} end)
   defp from_json(v), do: v
 
-  def encode_json(v), do: JSON.encode!(to_json(v))
+  def encode_json(v), do: Yex.Pure.Json.encode!(to_json(v))
   defp to_json({:buffer, b}), do: :binary.bin_to_list(b)
   defp to_json(:undefined), do: nil
   defp to_json(l) when is_list(l), do: Enum.map(l, &to_json/1)

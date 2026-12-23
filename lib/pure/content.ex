@@ -317,7 +317,7 @@ defmodule Yex.Pure.Content do
 
   # ---- JSON for ContentJSON/Embed/Format ----
   def json_encode(:undefined), do: "undefined"
-  def json_encode(v), do: JSON.encode!(to_json_term(v))
+  def json_encode(v), do: Yex.Pure.Json.encode!(to_json_term(v))
 
   defp to_json_term({:buffer, b}), do: :binary.bin_to_list(b)
   defp to_json_term(:undefined), do: nil
@@ -338,7 +338,7 @@ defmodule Yex.Pure.Content do
   end
 
   defp parse_json(s) do
-    JSON.decode!(s)
+    Yex.Pure.Json.decode!(s)
   rescue
     _ -> nil
   end
