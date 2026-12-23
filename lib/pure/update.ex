@@ -166,26 +166,88 @@ defmodule Yex.Pure.Update do
     IO.iodata_to_binary([encode_structs(s, remote_sv), encode_ds(Store.ds_from_store(s))])
   end
 
+  # The structs are appended to one binary: BEAM grows a binary that is only appended to in
+  # place, which is cheaper than building and flattening an iolist of small pieces.
   def encode_structs(s, remote_sv) do
     specs = client_specs(s, remote_sv)
 
-    [
-      Lib0.var_uint(length(specs)),
-      Enum.map(specs, fn {c, clock} ->
-        entries = Store.client_entries_from(s, c, clock)
-
-        [
-          Lib0.var_uint(length(entries)),
-          Lib0.var_uint(c),
-          Lib0.var_uint(clock),
-          Enum.map(entries, fn
-            {:item, it, offset} -> write_item(s, it, offset)
-            {:skip, _k, len} -> [<<10>>, Lib0.var_uint(len)]
-          end)
-        ]
-      end)
-    ]
+    Enum.reduce(specs, put_uint(<<>>, length(specs)), fn {c, clock}, acc ->
+      entries = Store.client_entries_from(s, c, clock)
+      acc = acc |> put_uint(length(entries)) |> put_uint(c) |> put_uint(clock)
+      put_entries(entries, acc)
+    end)
   end
+
+  defp put_entries([], acc), do: acc
+  defp put_entries([{:item, it, off} | t], acc), do: put_entries(t, put_item(acc, it, off))
+
+  defp put_entries([{:skip, _k, len} | t], acc),
+    do: put_entries(t, put_uint(<<acc::binary, 10>>, len))
+
+  defp put_item(acc, itm(content: {:gc}, len: len), off),
+    do: put_uint(<<acc::binary, 0>>, len - off)
+
+  # the common case: a whole item
+  defp put_item(
+         acc,
+         itm(origin: o, right_origin: ro, parent_sub: ps, content: c, len: len) = it,
+         0
+       ) do
+    info =
+      (Content.ref(c) &&& 0x1F) ||| if(o, do: 0x80, else: 0) ||| if(ro, do: 0x40, else: 0) |||
+        if(ps, do: 0x20, else: 0)
+
+    acc = <<acc::binary, info>>
+    acc = if o, do: put_id(acc, o), else: acc
+    acc = if ro, do: put_id(acc, ro), else: acc
+    acc = if o == nil and ro == nil, do: put_parent(acc, itm(it, :parent), ps), else: acc
+    put_content(acc, c, len)
+  end
+
+  defp put_item(acc, it, off),
+    do: <<acc::binary, IO.iodata_to_binary(write_item(nil, it, off))::binary>>
+
+  defp put_parent(acc, parent, ps) do
+    acc =
+      case parent do
+        {:root, name} -> put_str(<<acc::binary, 1>>, name)
+        {:item, pid} -> put_id(<<acc::binary, 0>>, pid)
+        {:id, pid} -> put_id(<<acc::binary, 0>>, pid)
+        # parent lost (e.g. through gc), but item still referenced
+        nil -> <<acc::binary, 1, 0>>
+      end
+
+    if ps, do: put_str(acc, ps), else: acc
+  end
+
+  defp put_content(acc, {:deleted}, len), do: put_uint(acc, len)
+  defp put_content(acc, {:string, str}, _len), do: put_str(acc, str)
+
+  defp put_content(acc, c, _len),
+    do: <<acc::binary, IO.iodata_to_binary(Content.encode(c))::binary>>
+
+  defp put_id(acc, {c, k}), do: acc |> put_uint(c) |> put_uint(k)
+  defp put_str(acc, str), do: <<put_uint(acc, byte_size(str))::binary, str::binary>>
+
+  defp put_uint(acc, n) when n < 128, do: <<acc::binary, n>>
+  defp put_uint(acc, n) when n < 0x4000, do: <<acc::binary, 1::1, n &&& 0x7F::7, n >>> 7>>
+
+  defp put_uint(acc, n) when n < 0x200000,
+    do: <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, n >>> 14>>
+
+  defp put_uint(acc, n) when n < 0x10000000,
+    do:
+      <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7,
+        n >>> 21>>
+
+  # client ids are often 32 bits or more
+  defp put_uint(acc, n),
+    do:
+      put_uint(
+        <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7,
+          1::1, n >>> 21 &&& 0x7F::7>>,
+        n >>> 28
+      )
 
   @doc "The clients a peer at `remote_sv` needs, in output order: `[{client, from_clock}]`."
   def client_specs(s, remote_sv) do
