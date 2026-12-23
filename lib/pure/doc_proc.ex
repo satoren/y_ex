@@ -48,6 +48,9 @@ defmodule Yex.Pure.DocProc do
   @doc "Runs `fun.(doc)`, which returns the reply. Raises like `write/3`."
   def read(pid, txn, fun), do: call(pid, {:read, txn_ref(txn), fun})
 
+  @doc "Like `read/3`, but `fun` returns `{reply, doc}` and the caches of that doc are kept."
+  def read_cached(pid, txn, fun), do: call(pid, {:read_cached, txn_ref(txn), fun})
+
   @doc "Like `write/3`, whether or not a transaction is open."
   def any(pid, fun), do: call(pid, {:any, fun})
 
@@ -215,6 +218,12 @@ defmodule Yex.Pure.DocProc do
   defp handle({:read, ref, fun}, _from, doc) do
     check_lock!(doc, ref)
     {fun.(doc), doc}
+  end
+
+  defp handle({:read_cached, ref, fun}, _from, %{store: s} = doc) do
+    check_lock!(doc, ref)
+    {r, %{store: s2}} = fun.(doc)
+    {r, %{doc | store: %{s | strs: s2.strs, dsb: s2.dsb}}}
   end
 
   defp handle({:any, fun}, _from, doc), do: fun.(doc)

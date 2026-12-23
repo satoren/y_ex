@@ -3,7 +3,7 @@ defmodule Yex.Pure.Update do
   # Yjs update format v1: decoding, encoding and integration.
   import Bitwise
   import Yex.Pure.Item
-  alias Yex.Pure.{Lib0, Content, Store}
+  alias Yex.Pure.{ClockIndex, Lib0, Content, Native, Store}
 
   # ------------------------------------------------------------------ decoding
 
@@ -14,8 +14,21 @@ defmodule Yex.Pure.Update do
     {structs, ds, rest}
   end
 
-  @doc "Decodes an update into {structs_by_client, delete_set}. Throws on malformed input."
-  def decode(bin) do
+  @doc """
+  Decodes an update into {structs_by_client, delete_set}. Throws on malformed input.
+  With `known` (the receiver's encoded delete set, see ds_bin/2) a delete set equal to
+  it comes back as `%{}`: applying it would change nothing.
+  """
+  def decode(bin, known \\ "") do
+    case Native.decode_v1(bin, known) do
+      {:ok, decoded} -> decoded
+      :fallback -> decode_elixir(bin, known)
+    end
+  end
+
+  @doc false
+  # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
+  def decode_elixir(bin, known \\ "") do
     {n, rest} = Lib0.read_var_uint(bin)
 
     {clients, rest} =
@@ -27,7 +40,7 @@ defmodule Yex.Pure.Update do
         {Map.update(acc, client, structs, &(&1 ++ structs)), r}
       end)
 
-    {ds, rest} = decode_ds(rest)
+    {ds, rest} = decode_ds(rest, known)
     {clients, ds, rest}
   end
 
@@ -117,6 +130,13 @@ defmodule Yex.Pure.Update do
     end)
   end
 
+  # The delete set at the start of `bin`, or `%{}` when it is the encoded one in `known`.
+  defp decode_ds(bin, known) do
+    if known != "" and String.starts_with?(bin, known),
+      do: {%{}, binary_part(bin, byte_size(known), byte_size(bin) - byte_size(known))},
+      else: decode_ds(bin)
+  end
+
   def decode_sv(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
 
@@ -142,6 +162,50 @@ defmodule Yex.Pure.Update do
   end
 
   def encode_ds(ds) do
+    case Native.encode_ds(ds, [], false) do
+      {:ok, bin} -> bin
+      :fallback -> encode_ds_elixir(ds)
+    end
+  end
+
+  @doc "Delete set bytes of the whole store (v1, or v2 with `v2: true`)."
+  def store_ds_bin(s, v2 \\ false)
+
+  # the cache from ds_bin/2 holds while the delete set is the same term
+  def store_ds_bin(%Store{dsx: dsx, dsb: {dsx, b1, _}}, false) when b1 != nil, do: b1
+  def store_ds_bin(%Store{dsx: dsx, dsb: {dsx, _, b2}}, true) when b2 != nil, do: b2
+
+  def store_ds_bin(%Store{dsx: {ds, pend}} = s, v2) do
+    case Native.encode_ds(ds, pend, v2) do
+      {:ok, bin} ->
+        bin
+
+      :fallback ->
+        ds = Store.ds_from_store(s)
+        if v2, do: Yex.Pure.UpdateV2.encode_ds(ds), else: IO.iodata_to_binary(encode_ds(ds))
+    end
+  end
+
+  @doc """
+  The store's encoded delete set (v1 or v2), and the store caching it. Every update
+  carries the sender's whole delete set, so a peer in sync sends and receives the same
+  bytes again and again: encode them once, and let decode/2 skip an equal one.
+  """
+  def ds_bin(%Store{dsx: dsx, dsb: dsb} = s, v2 \\ false) do
+    bin = store_ds_bin(s, v2)
+
+    {b1, b2} =
+      case dsb do
+        {^dsx, b1, b2} -> {b1, b2}
+        _ -> {nil, nil}
+      end
+
+    dsb = if v2, do: {dsx, b1, bin}, else: {dsx, bin, b2}
+    {bin, %{s | dsb: dsb}}
+  end
+
+  @doc false
+  def encode_ds_elixir(ds) do
     entries =
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
@@ -163,15 +227,47 @@ defmodule Yex.Pure.Update do
 
   @doc "Encodes all structs newer than `remote_sv` plus the full delete set."
   def encode_state_as_update(%Store{} = s, remote_sv) do
-    IO.iodata_to_binary([encode_structs(s, remote_sv), encode_ds(Store.ds_from_store(s))])
+    IO.iodata_to_binary([encode_structs(s, remote_sv), store_ds_bin(s)])
   end
 
   def encode_structs(s, remote_sv) do
     specs = client_specs(s, remote_sv)
 
+    case Native.encode_structs(s.items, s.index, specs) do
+      {:ok, bin} -> bin
+      :fallback -> encode_structs_elixir(s, specs)
+    end
+  end
+
+  @doc """
+  The clients to send to a peer at `remote_sv`, in output order:
+  `[{client, from_clock, start_of_the_struct_holding_it}]`.
+  """
+  def client_specs(s, remote_sv) do
+    # clients are compared by the state peers see (holes count as the end), as yrs does
+    s
+    |> Store.public_sv()
+    |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
+    |> Enum.sort_by(fn {c, _} -> -c end)
+    |> Enum.map(fn {c, _} ->
+      clock = max(Map.get(remote_sv, c, 0), first_clock(s, c))
+
+      lo =
+        case Store.find_start(s, {c, clock}) do
+          {_, k} -> k
+          nil -> clock
+        end
+
+      {c, clock, lo}
+    end)
+  end
+
+  @doc false
+  # The Elixir encoder for `encode_structs/2`: the reference for the NIF, and its fallback.
+  def encode_structs_elixir(s, specs) do
     [
       Lib0.var_uint(length(specs)),
-      Enum.map(specs, fn {c, clock} ->
+      Enum.map(specs, fn {c, clock, _lo} ->
         entries = Store.client_entries_from(s, c, clock)
 
         [
@@ -185,16 +281,6 @@ defmodule Yex.Pure.Update do
         ]
       end)
     ]
-  end
-
-  @doc "The clients a peer at `remote_sv` needs, in output order: `[{client, from_clock}]`."
-  def client_specs(s, remote_sv) do
-    # clients are compared by the state peers see (holes count as the end), as yrs does
-    s
-    |> Store.public_sv()
-    |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
-    |> Enum.sort_by(fn {c, _} -> -c end)
-    |> Enum.map(fn {c, _} -> {c, max(Map.get(remote_sv, c, 0), first_clock(s, c))} end)
   end
 
   defp first_clock(s, c), do: Store.first_clock(s, c) || 0
@@ -341,6 +427,75 @@ defmodule Yex.Pure.Update do
   end
 
   # ------------------------------------------------------------------ applying
+
+  @doc """
+  Applies update `bin` (v1, or v2 with `version` :v2) to a store with no structs and no
+  open transaction in one native pass: the same store as `Txn.begin |> apply |> Txn.commit` would give, when
+  nothing in that commit is observable (no subscriptions, undo managers or sub
+  documents). Returns `{:ok, store}` or `:fallback`.
+  """
+  def load_into_empty(%Store{} = s, bin, version \\ :v1) do
+    if loadable?(s) do
+      roots = for {{:root, name}, b} <- s.branches, do: {name, b.kind, b.tag}
+      load = if version == :v2, do: &Native.load_v2/4, else: &Native.load_v1/4
+
+      case with_heap_for(bin, version, fn ->
+             load.(bin, roots, s.offset_kind == :utf16, s.skip_gc)
+           end) do
+        {:ok, {items, index, sv, branches, dsx}} ->
+          index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
+
+          {:ok,
+           %{
+             s
+             | items: items,
+               index: index,
+               sv: sv,
+               branches: branches,
+               dsx: {dsx, []},
+               marks: %{},
+               strs: %{}
+           }}
+
+        :fallback ->
+          :fallback
+      end
+    else
+      :fallback
+    end
+  end
+
+  # The loaded store is one big term (about 3 words per v1 byte, 6 per v2 byte).
+  # Growing the heap to fit it ahead saves the series of collections that would
+  # otherwise copy it again and again as the heap grows step by step.
+  @max_heap_hint 32_000_000
+  defp with_heap_for(bin, version, fun) do
+    est = min(byte_size(bin) * if(version == :v2, do: 8, else: 4), @max_heap_hint)
+    old = Process.flag(:min_heap_size, est)
+
+    # a small process collects cheaply: this only sets up the big heap (a process
+    # already that big has the room)
+    case Process.info(self(), :total_heap_size) do
+      {:total_heap_size, h} when h < est -> :erlang.garbage_collect()
+      _ -> :ok
+    end
+
+    try do
+      fun.()
+    after
+      Process.flag(:min_heap_size, old)
+    end
+  end
+
+  defp loadable?(s) do
+    s.txn == nil and s.items == %{} and s.pending == nil and s.pending_ds == nil and
+      s.skips == %{} and s.subs == %{} and not is_map_key(s.extra, :undo) and
+      s.dsx == {%{}, []} and
+      Enum.all?(s.branches, fn
+        {{:root, _}, %{start: nil, map: m, len: 0, ilen: 0, item: nil}} -> m == %{}
+        _ -> false
+      end)
+  end
 
   @doc """
   Integrates decoded structs and a delete set into the state (which must have an open
