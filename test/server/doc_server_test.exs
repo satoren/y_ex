@@ -1132,7 +1132,8 @@ defmodule Yex.DocServerTest do
              end}
           )
 
-          assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 1_000
+          # terminate/2 handles the 2,500 events first: slow runners (OTP 25) need longer
+          assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 10_000
         end)
 
         assert_received {:update_v1, unquote(failing)}
