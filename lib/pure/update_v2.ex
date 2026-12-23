@@ -55,43 +55,38 @@ defmodule Yex.Pure.UpdateV2 do
 
   # ================================================================== column encoders
 
-  defp enc_rle(values) do
-    {out, last, count} =
-      Enum.reduce(values, {[], nil, 0}, fn v, {out, last, count} ->
-        cond do
-          count > 0 and v == last -> {out, last, count + 1}
-          count > 0 -> {[<<v>>, Lib0.var_uint(count - 1) | out], v, 1}
-          true -> {[<<v>> | out], v, 1}
-        end
-      end)
+  defp enc_rle([]), do: <<>>
+  defp enc_rle([v | t]), do: enc_rle(t, v, 1, [<<v>>])
 
-    _ = {last, count}
-    out |> Enum.reverse() |> IO.iodata_to_binary()
-  end
+  defp enc_rle([v | t], v, count, out), do: enc_rle(t, v, count + 1, out)
 
-  defp enc_uint_opt_rle(values) do
-    {out, s, count} =
-      Enum.reduce(values, {[], 0, 0}, fn v, {out, s, count} ->
-        if v == s, do: {out, s, count + 1}, else: {flush_uint(out, s, count), v, 1}
-      end)
+  defp enc_rle([v | t], _last, count, out),
+    do: enc_rle(t, v, 1, [<<v>>, Lib0.var_uint(count - 1) | out])
 
-    flush_uint(out, s, count) |> Enum.reverse() |> IO.iodata_to_binary()
-  end
+  defp enc_rle([], _last, _count, out), do: out |> Enum.reverse() |> IO.iodata_to_binary()
+
+  defp enc_uint_opt_rle(values), do: enc_uint(values, 0, 0, [])
+
+  defp enc_uint([v | t], v, count, out), do: enc_uint(t, v, count + 1, out)
+  defp enc_uint([v | t], s, count, out), do: enc_uint(t, v, 1, flush_uint(out, s, count))
+
+  defp enc_uint([], s, count, out),
+    do: flush_uint(out, s, count) |> Enum.reverse() |> IO.iodata_to_binary()
 
   defp flush_uint(out, _s, 0), do: out
   defp flush_uint(out, s, 1), do: [var_int_signed(s, false) | out]
   defp flush_uint(out, s, count), do: [Lib0.var_uint(count - 2), var_int_signed(s, true) | out]
 
-  defp enc_int_diff_opt_rle(values) do
-    {out, _s, count, diff} =
-      Enum.reduce(values, {[], 0, 0, 0}, fn v, {out, s, count, diff} ->
-        if count > 0 and diff == v - s,
-          do: {out, v, count + 1, diff},
-          else: {flush_diff(out, count, diff), v, 1, v - s}
-      end)
+  defp enc_int_diff_opt_rle(values), do: enc_diff(values, 0, 0, 0, [])
 
-    flush_diff(out, count, diff) |> Enum.reverse() |> IO.iodata_to_binary()
-  end
+  defp enc_diff([v | t], s, count, diff, out) when count > 0 and diff == v - s,
+    do: enc_diff(t, v, count + 1, diff, out)
+
+  defp enc_diff([v | t], s, count, diff, out),
+    do: enc_diff(t, v, 1, v - s, flush_diff(out, count, diff))
+
+  defp enc_diff([], _s, count, diff, out),
+    do: flush_diff(out, count, diff) |> Enum.reverse() |> IO.iodata_to_binary()
 
   defp flush_diff(out, 0, _), do: out
   defp flush_diff(out, 1, diff), do: [var_int(diff * 2) | out]
@@ -99,55 +94,82 @@ defmodule Yex.Pure.UpdateV2 do
 
   # strings: utf8 binaries
   defp enc_strings(strings) do
-    joined = IO.iodata_to_binary(strings)
-    lens = Enum.map(strings, &Content.len16/1)
-    IO.iodata_to_binary([Lib0.var_string(joined), enc_uint_opt_rle(lens)])
+    {bins, lens} = str_parts(strings, [], [])
+    IO.iodata_to_binary([Lib0.var_string(IO.iodata_to_binary(bins)), enc_uint_opt_rle(lens)])
   end
+
+  defp str_parts([], bins, lens), do: {Enum.reverse(bins), Enum.reverse(lens)}
+  defp str_parts([{b, l} | t], bins, lens), do: str_parts(t, [b | bins], [l | lens])
+  defp str_parts([b | t], bins, lens), do: str_parts(t, [b | bins], [Content.len16(b) | lens])
 
   # ================================================================== encoder
 
-  defp new_enc do
-    %{
-      key_clock: [],
-      client: [],
-      left: [],
-      right: [],
-      info: [],
-      str: [],
-      parent: [],
-      type_ref: [],
-      len: [],
-      rest: [],
-      keys: 0
-    }
-  end
+  # The encoder state is one list holding `value, column` pairs, newest first: a push is two
+  # conses instead of an update of a map of columns. `finish/1` splits it into columns.
+  defp new_enc, do: []
 
-  # one clause per column: a literal-key map update is much cheaper than Map.update!/3
-  for col <- [:key_clock, :client, :left, :right, :info, :str, :parent, :type_ref, :len] do
-    defp push(%{unquote(col) => l} = e, unquote(col), v), do: %{e | unquote(col) => [v | l]}
-  end
+  @compile {:inline, push: 3, rest: 2, left_id: 2, right_id: 2}
 
-  defp rest(e, io), do: %{e | rest: [io | e.rest]}
+  defp push(e, col, v), do: [v, col | e]
+  defp rest(e, io), do: [io, :rest | e]
 
   defp finish(e) do
-    r = fn col -> Enum.reverse(Map.fetch!(e, col)) end
+    {kc, client, left, right, info, str, parent, type_ref, len, rest} =
+      split(e, [], [], [], [], [], [], [], [], [], [])
 
     IO.iodata_to_binary([
       0,
-      Lib0.var_buf(enc_int_diff_opt_rle(r.(:key_clock))),
-      Lib0.var_buf(enc_uint_opt_rle(r.(:client))),
-      Lib0.var_buf(enc_int_diff_opt_rle(r.(:left))),
-      Lib0.var_buf(enc_int_diff_opt_rle(r.(:right))),
-      Lib0.var_buf(enc_rle(r.(:info))),
-      Lib0.var_buf(enc_strings(r.(:str))),
-      Lib0.var_buf(enc_rle(r.(:parent))),
-      Lib0.var_buf(enc_uint_opt_rle(r.(:type_ref))),
-      Lib0.var_buf(enc_uint_opt_rle(r.(:len))),
-      Enum.reverse(e.rest)
+      Lib0.var_buf(enc_int_diff_opt_rle(key_clocks(kc))),
+      Lib0.var_buf(enc_uint_opt_rle(client)),
+      Lib0.var_buf(enc_int_diff_opt_rle(left)),
+      Lib0.var_buf(enc_int_diff_opt_rle(right)),
+      Lib0.var_buf(enc_rle(info)),
+      Lib0.var_buf(enc_strings(str)),
+      Lib0.var_buf(enc_rle(parent)),
+      Lib0.var_buf(enc_uint_opt_rle(type_ref)),
+      Lib0.var_buf(enc_uint_opt_rle(len)),
+      rest
     ])
   end
 
-  defp write_key(e, key), do: %{push(e, :key_clock, e.keys) | keys: e.keys + 1} |> push(:str, key)
+  # walking the newest-first list and prepending leaves every column in write order
+  defp split([], kc, cl, l, r, i, st, p, t, ln, rs), do: {kc, cl, l, r, i, st, p, t, ln, rs}
+
+  defp split([v, :info | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, cl, l, r, [v | i], st, p, t, ln, rs)
+
+  defp split([v, :client | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, [v | cl], l, r, i, st, p, t, ln, rs)
+
+  defp split([v, :left | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, cl, [v | l], r, i, st, p, t, ln, rs)
+
+  defp split([v, :right | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, cl, l, [v | r], i, st, p, t, ln, rs)
+
+  defp split([v, :len | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, cl, l, r, i, st, p, t, [v | ln], rs)
+
+  defp split([v, :str | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, cl, l, r, i, [v | st], p, t, ln, rs)
+
+  defp split([v, :rest | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, cl, l, r, i, st, p, t, ln, [v | rs])
+
+  defp split([v, :parent | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, cl, l, r, i, st, [v | p], t, ln, rs)
+
+  defp split([v, :type_ref | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, kc, cl, l, r, i, st, p, [v | t], ln, rs)
+
+  defp split([v, :key_clock | e], kc, cl, l, r, i, st, p, t, ln, rs),
+    do: split(e, [v | kc], cl, l, r, i, st, p, t, ln, rs)
+
+  # every key is written as a new one, so the key clocks count up from 0
+  defp key_clocks([]), do: []
+  defp key_clocks(kc), do: Enum.to_list(0..(length(kc) - 1))
+
+  defp write_key(e, key), do: e |> push(:key_clock, :next) |> push(:str, key)
   defp left_id(e, {c, k}), do: e |> push(:client, c) |> push(:left, k)
   defp right_id(e, {c, k}), do: e |> push(:client, c) |> push(:right, k)
 
@@ -163,23 +185,14 @@ defmodule Yex.Pure.UpdateV2 do
 
     clients =
       for {c, clock} <- specs, into: %{} do
-        structs =
-          s
-          |> Store.client_entries_from(c, clock)
-          |> Enum.map(fn
-            {:item, it, 0} -> stored(it)
-            {:item, it, off} -> item_struct(it, off)
-            {:skip, k, len} -> %{kind: :skip, id: {c, k}, len: len}
-          end)
+        # entries are written as they come (see write_struct/2), without an extra pass
+        structs = Store.client_entries_from(s, c, clock)
 
         {c, structs}
       end
 
     encode_decoded(clients, Store.ds_from_store(s), true)
   end
-
-  defp stored(itm(content: {:gc}, id: id, len: len)), do: %{kind: :gc, id: id, len: len}
-  defp stored(it), do: item_struct(it, 0)
 
   defp item_struct(itm(content: {:gc}, id: {c, k}, len: len), off),
     do: %{kind: :gc, id: {c, k + off}, len: len - off}
@@ -224,7 +237,7 @@ defmodule Yex.Pure.UpdateV2 do
     e =
       Enum.reduce(clients, e, fn {c, structs}, e ->
         structs = if sorted, do: structs, else: Enum.sort_by(structs, fn %{id: {_, k}} -> k end)
-        [%{id: {_, k0}} | _] = structs
+        k0 = first_clock(hd(structs))
 
         e =
           e
@@ -238,38 +251,63 @@ defmodule Yex.Pure.UpdateV2 do
     e |> write_ds(ds) |> finish()
   end
 
+  defp first_clock({:item, itm(id: {_, k}), off}), do: k + off
+  defp first_clock({:skip, k, _len}), do: k
+  defp first_clock(itm(id: {_, k})), do: k
+  defp first_clock(%{id: {_, k}}), do: k
+
+  # store entries and items are written as they are, without building a struct map
+  defp write_struct(e, {:item, it, 0}), do: write_struct(e, it)
+  defp write_struct(e, {:item, it, off}), do: write_struct(e, item_struct(it, off))
+  defp write_struct(e, {:skip, _k, len}), do: e |> push(:info, 10) |> rest(Lib0.var_uint(len))
+
+  defp write_struct(e, itm(content: {:gc}, len: len)), do: e |> push(:info, 0) |> push(:len, len)
+
+  defp write_struct(e, itm() = it) do
+    write_fields(
+      e,
+      itm(it, :origin),
+      itm(it, :right_origin),
+      itm(it, :parent),
+      itm(it, :parent_sub),
+      itm(it, :content),
+      itm(it, :len)
+    )
+  end
+
   defp write_struct(e, %{kind: :gc, len: len}), do: e |> push(:info, 0) |> push(:len, len)
 
   defp write_struct(e, %{kind: :skip, len: len}),
     do: e |> push(:info, 10) |> rest(Lib0.var_uint(len))
 
-  defp write_struct(e, st) do
-    content = st.content
+  defp write_struct(e, st),
+    do: write_fields(e, st.origin, st.right_origin, st.parent, st.parent_sub, st.content, st.len)
 
+  defp write_fields(e, origin, right_origin, parent, parent_sub, content, len) do
     info =
-      (Content.ref(content) &&& 0x1F) ||| if(st.origin, do: 0x80, else: 0) |||
-        if(st.right_origin, do: 0x40, else: 0) ||| if(st.parent_sub, do: 0x20, else: 0)
+      (Content.ref(content) &&& 0x1F) ||| if(origin, do: 0x80, else: 0) |||
+        if(right_origin, do: 0x40, else: 0) ||| if(parent_sub, do: 0x20, else: 0)
 
     e = push(e, :info, info)
-    e = if st.origin, do: left_id(e, st.origin), else: e
-    e = if st.right_origin, do: right_id(e, st.right_origin), else: e
+    e = if origin, do: left_id(e, origin), else: e
+    e = if right_origin, do: right_id(e, right_origin), else: e
 
     e =
-      if st.origin == nil and st.right_origin == nil do
+      if origin == nil and right_origin == nil do
         e =
-          case st.parent do
+          case parent do
             {:root, name} -> e |> push(:parent, 1) |> push(:str, name)
             {:id, id} -> e |> push(:parent, 0) |> left_id(id)
             {:item, id} -> e |> push(:parent, 0) |> left_id(id)
             nil -> e |> push(:parent, 1) |> push(:str, "")
           end
 
-        if st.parent_sub, do: push(e, :str, st.parent_sub), else: e
+        if parent_sub, do: push(e, :str, parent_sub), else: e
       else
         e
       end
 
-    write_content(e, content, st.len)
+    write_content(e, content, len)
   end
 
   defp write_content(e, {:deleted}, len), do: push(e, :len, len)
@@ -278,7 +316,8 @@ defmodule Yex.Pure.UpdateV2 do
     do: Enum.reduce(l, push(e, :len, length(l)), fn v, e -> push(e, :str, json_str(v)) end)
 
   defp write_content(e, {:binary, b}, _), do: rest(e, Lib0.var_buf(b))
-  defp write_content(e, {:string, u}, _), do: push(e, :str, Content.to_utf8(u))
+  # a string item's length is its UTF-16 length, so the string column need not recount it
+  defp write_content(e, {:string, u}, len), do: push(e, :str, {Content.to_utf8(u), len})
   defp write_content(e, {:embed, v}, _), do: rest(e, Lib0.any(v))
   defp write_content(e, {:format, k, v}, _), do: e |> write_key(k) |> rest(Lib0.any(v))
 
@@ -338,8 +377,10 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   @doc "v2 delete set bytes"
-  def encode_ds(ds),
-    do: new_enc() |> write_ds(ds) |> Map.fetch!(:rest) |> Enum.reverse() |> IO.iodata_to_binary()
+  def encode_ds(ds) do
+    [io, :rest] = write_ds(new_enc(), ds)
+    IO.iodata_to_binary(io)
+  end
 
   # ================================================================== column decoders
 
