@@ -266,6 +266,7 @@ defmodule Yex.Pure.Subdocs do
         new_opts =
           Map.merge(info.store_opts, %{should_load: false, extra: %{parent: {self(), id}}})
 
+        DocProc.release(pid)
         new_pid = DocProc.start(struct(Store, new_opts))
         set_parent(new_pid, self())
 

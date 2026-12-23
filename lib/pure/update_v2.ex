@@ -545,6 +545,8 @@ defmodule Yex.Pure.UpdateV2 do
     {clients, d} =
       Enum.reduce(1..n//1, {%{}, d}, fn _, {acc, d} ->
         {num, d} = rd_rest(d, &Lib0.read_var_uint/1)
+        # each struct takes at least one element: reject an impossible count before building any
+        _ = consume(d, num)
         {client, d} = rd(d, :client)
         {clock, d} = rd_rest(d, &Lib0.read_var_uint/1)
         {structs, d, _} = read_structs(d, num, client, clock, [])
