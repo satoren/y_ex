@@ -176,8 +176,8 @@ defmodule Yex.Pure.UpdateV2 do
           s
           |> Store.client_entries_from(c, clock)
           |> Enum.map(fn
-            {:item, id, 0} -> stored(Store.item(s, id))
-            {:item, id, off} -> item_struct(Store.item(s, id), off)
+            {:item, it, 0} -> stored(it)
+            {:item, it, off} -> item_struct(it, off)
             {:skip, k, len} -> %{kind: :skip, id: {c, k}, len: len}
           end)
 
