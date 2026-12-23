@@ -22,9 +22,14 @@ defmodule Yex.Pure.Txn do
     }
   end
 
-  def commit(%Store{txn: nil} = s), do: s
+  def commit(%Store{} = s), do: s |> commit(false) |> elem(0)
 
-  def commit(%Store{txn: t} = s) do
+  @doc "Commits and returns `{store, update}`: what the transaction changed (v1), nil when nothing."
+  def commit_with_update(%Store{} = s), do: commit(s, true)
+
+  defp commit(%Store{txn: nil} = s, _want_update), do: {s, nil}
+
+  defp commit(%Store{txn: t} = s, want_update) do
     ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
     s = %{s | txn: %{t | ds: ds}}
     after_state = Store.public_sv(s)
@@ -42,7 +47,7 @@ defmodule Yex.Pure.Txn do
 
     # update messages
     update =
-      if changed? and has_subs?(s, [:update_v1, :update_v2]) do
+      if changed? and (want_update or has_subs?(s, [:update_v1, :update_v2])) do
         Update.encode_txn_update(s, t.before_state, ds)
       end
 
@@ -70,7 +75,7 @@ defmodule Yex.Pure.Txn do
     s = Yex.Pure.Subdocs.after_commit(s, t)
     s = Store.compact_ds(s)
 
-    s
+    {s, update}
   end
 
   def ds_to_public(ds),

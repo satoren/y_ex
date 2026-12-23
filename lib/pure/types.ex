@@ -100,8 +100,14 @@ defmodule Yex.Pure.Types do
   def out_any(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, out_any(v)} end)
   def out_any(v), do: v
 
-  @doc "Elixir value for item content at unit `i` (doc = Yex.Doc struct)."
-  def out_value(s, doc, it, i \\ 0) do
+  @doc """
+  Elixir value for item content at unit `i`. Nested shared types and documents come out as
+  handles of `doc` (a `%Yex.Doc{}`), or as JSON values when `doc` is nil.
+  """
+  def out_value(s, doc, it, i \\ 0)
+  def out_value(s, nil, it, i), do: item_json(s, it, i)
+
+  def out_value(s, doc, it, i) do
     case it.content do
       {:type, _, _} -> out_type(s, doc, {:item, it.id})
       {:doc, _, _} -> Yex.Pure.Subdocs.out(s, doc, it)

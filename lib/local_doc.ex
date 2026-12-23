@@ -66,6 +66,26 @@ defmodule Yex.LocalDoc do
     %__MODULE__{store: Txn.commit(s2)}
   end
 
+  @doc """
+  Like `transaction/3`, also returning the update holding just what the transaction
+  changed: `{doc, update}`. The update is nil when nothing changed. This is what a
+  sync server broadcasts after an edit, without encoding a diff against the state
+  before it. Updates applied inside `fun` are part of the result.
+
+      iex> doc = Yex.LocalDoc.new()
+      iex> {doc, update} = Yex.LocalDoc.transaction_with_update(doc, &Yex.LocalDoc.text_insert(&1, "text", 0, "hi"))
+      iex> {:ok, peer} = Yex.LocalDoc.apply_update(Yex.LocalDoc.new(), update)
+      iex> Yex.LocalDoc.text_to_string(peer, "text")
+      "hi"
+      iex> {_doc, nil} = Yex.LocalDoc.transaction_with_update(doc, & &1)
+  """
+  @spec transaction_with_update(t(), term(), (t() -> t())) :: {t(), binary() | nil}
+  def transaction_with_update(%__MODULE__{store: %{txn: nil} = s}, origin \\ nil, fun) do
+    %__MODULE__{store: s2} = fun.(%__MODULE__{store: Txn.begin(s, origin, make_ref())})
+    {s, update} = Txn.commit_with_update(s2)
+    {%__MODULE__{store: s}, update}
+  end
+
   defp write(%__MODULE__{store: %{txn: nil} = s}, fun),
     do: %__MODULE__{store: s |> Txn.begin(nil, make_ref()) |> fun.() |> Txn.commit()}
 
@@ -179,7 +199,34 @@ defmodule Yex.LocalDoc do
   end
 
   @spec array_to_list(t(), String.t()) :: list()
-  def array_to_list(%__MODULE__{store: s}, name), do: json(s, name, [])
+  def array_to_list(%__MODULE__{store: s}, name), do: json(s, name, :array)
+
+  @doc """
+  The value at `index` alone, without reading the whole array. A negative index counts
+  from the end. `:error` when out of bounds.
+  """
+  @spec array_fetch(t(), String.t(), integer()) :: {:ok, term()} | :error
+  def array_fetch(%__MODULE__{store: s}, name, index) when is_integer(index) do
+    bid = {:root, name}
+    index = if index < 0, do: Types.list_length(s, bid) + index, else: index
+
+    case Types.list_get(s, bid, index) do
+      nil -> :error
+      {it, offset} -> {:ok, Types.out_value(s, nil, it, offset)}
+    end
+  end
+
+  @doc "Like `array_fetch/3`, returning the value or `default`."
+  @spec array_get(t(), String.t(), integer(), term()) :: term()
+  def array_get(doc, name, index, default \\ nil) do
+    case array_fetch(doc, name, index) do
+      {:ok, value} -> value
+      :error -> default
+    end
+  end
+
+  @spec array_length(t(), String.t()) :: non_neg_integer()
+  def array_length(%__MODULE__{store: s}, name), do: Types.list_length(s, {:root, name})
 
   # ------------------------------------------------------------------ map
 
@@ -202,13 +249,34 @@ defmodule Yex.LocalDoc do
   end
 
   @spec map_to_map(t(), String.t()) :: map()
-  def map_to_map(%__MODULE__{store: s}, name), do: json(s, name, %{})
+  def map_to_map(%__MODULE__{store: s}, name), do: json(s, name, :map)
 
-  defp json(s, name, empty) do
-    case Store.branch(s, {:root, name}) do
-      nil -> empty
-      _ -> Types.to_json(s, {:root, name})
+  @doc "The value of `key` alone, without reading the whole map. `:error` when there is none."
+  @spec map_fetch(t(), String.t(), String.t()) :: {:ok, term()} | :error
+  def map_fetch(%__MODULE__{store: s}, name, key) when is_binary(key) do
+    case Types.map_get_item(s, {:root, name}, key) do
+      nil -> :error
+      it -> {:ok, Types.item_value(s, nil, it)}
     end
+  end
+
+  @doc "Like `map_fetch/3`, returning the value or `default`."
+  @spec map_get(t(), String.t(), String.t(), term()) :: term()
+  def map_get(doc, name, key, default \\ nil) do
+    case map_fetch(doc, name, key) do
+      {:ok, value} -> value
+      :error -> default
+    end
+  end
+
+  @spec map_has_key?(t(), String.t(), String.t()) :: boolean()
+  def map_has_key?(%__MODULE__{store: s}, name, key) when is_binary(key),
+    do: Types.map_get_item(s, {:root, name}, key) != nil
+
+  # A root that only arrived through an update has no kind until it is asked for by one.
+  defp json(s, name, kind) do
+    {s, bid} = Store.get_or_create_root(s, name, kind)
+    Types.to_json(s, bid)
   end
 
   defp clamp(index, len) when index < 0, do: max(0, len + index + 1)
