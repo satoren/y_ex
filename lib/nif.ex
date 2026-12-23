@@ -52,9 +52,10 @@ defmodule Yex.Nif do
 
   # ------------------------------------------------------------------ doc
 
-  def doc_new(), do: new_doc([])
+  # `worker` is the process that will operate the document: it lives as long as that one
+  def doc_new(worker \\ nil), do: new_doc([], worker)
 
-  def doc_with_options(%Yex.Doc.Options{} = o) do
+  def doc_with_options(%Yex.Doc.Options{} = o, worker \\ nil) do
     o
     |> Map.take([
       :client_id,
@@ -66,11 +67,11 @@ defmodule Yex.Nif do
       :should_load
     ])
     |> Enum.reject(fn {_, v} -> v == nil end)
-    |> new_doc()
+    |> new_doc(worker)
   end
 
-  defp new_doc(opts),
-    do: %Yex.Doc{reference: DocProc.start(LocalDoc.new(opts)), worker_pid: nil}
+  defp new_doc(opts, worker),
+    do: %Yex.Doc{reference: DocProc.start(LocalDoc.new(opts), worker || self()), worker_pid: nil}
 
   def doc_get_or_insert_text(doc, txn, name), do: write(doc, txn, &Ops.root(&1, name, :text))
 
