@@ -45,7 +45,7 @@ defmodule Yex.Pure.Subdocs do
   def put_subdocs(s, m), do: %{s | extra: Map.put(s.extra, :subdocs, m)}
 
   # a plain value (Yex.LocalDoc) runs no processes: it only knows the guid
-  def wrapper(%{pid: nil, guid: guid}, _worker_pid), do: %{"guid" => guid}
+  def wrapper(%{pid: nil, guid: guid}, _worker_pid), do: %Yex.LocalDoc.Subdoc{guid: guid}
 
   def wrapper(%{pid: pid, tag: tag}, worker_pid),
     do: %Yex.Doc{reference: {:yex_subdoc, pid, tag}, worker_pid: worker_pid}

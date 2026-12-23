@@ -2,13 +2,22 @@ defmodule Yex.LocalDocTest do
   use ExUnit.Case, async: true
   alias Yex.LocalDoc
   doctest LocalDoc
+  doctest LocalDoc.Text
+  doctest LocalDoc.Array
+  doctest LocalDoc.Map
+  doctest LocalDoc.XmlFragment
+
+  @t LocalDoc.text("t")
+  @a LocalDoc.array("a")
+  @m LocalDoc.map("m")
+  @x LocalDoc.xml_fragment("x")
 
   test "syncs with a process-backed Yex.Doc in both directions" do
     local =
       LocalDoc.new(client_id: 10)
-      |> LocalDoc.text_insert("t", 0, "hello")
-      |> LocalDoc.array_insert_list("a", 0, [1, "two"])
-      |> LocalDoc.map_set("m", "k", %{"x" => 1})
+      |> LocalDoc.Text.insert(@t, 0, "hello")
+      |> LocalDoc.Array.insert_list(@a, 0, [1, "two"])
+      |> LocalDoc.Map.set(@m, "k", %{"x" => 1})
 
     doc = Yex.Doc.new()
     {:ok, u} = LocalDoc.encode_state_as_update(local)
@@ -20,25 +29,25 @@ defmodule Yex.LocalDocTest do
     {:ok, sv} = LocalDoc.encode_state_vector(local)
     {:ok, diff} = Yex.encode_state_as_update(doc, sv)
     {:ok, local} = LocalDoc.apply_update(local, diff)
-    assert LocalDoc.text_to_string(local, "t") == "hello world"
-    assert LocalDoc.map_to_map(local, "m") == %{"k" => %{"x" => 1}}
+    assert LocalDoc.Text.to_string(local, @t) == "hello world"
+    assert LocalDoc.Map.to_map(local, @m) == %{"k" => %{"x" => 1}}
   end
 
   test "transaction commits once and deletes" do
     doc =
       LocalDoc.new()
       |> LocalDoc.transaction(fn d ->
-        Enum.reduce(1..100, d, fn i, d -> LocalDoc.text_insert(d, "t", i - 1, "x") end)
+        Enum.reduce(1..100, d, fn i, d -> LocalDoc.Text.insert(d, @t, i - 1, "x") end)
       end)
-      |> LocalDoc.text_delete("t", 10, 80)
+      |> LocalDoc.Text.delete(@t, 10, 80)
 
-    assert LocalDoc.text_length(doc, "t") == 20
+    assert LocalDoc.Text.length(doc, @t) == 20
     assert {:error, {:encoding_exception, _}} = LocalDoc.apply_update(doc, <<1, 2, 3>>)
   end
 
   describe "transaction_with_update/3" do
     test "returns exactly the change, which brings a synced peer up to date" do
-      doc = LocalDoc.new(client_id: 1) |> LocalDoc.text_insert("t", 0, "hello world")
+      doc = LocalDoc.new(client_id: 1) |> LocalDoc.Text.insert(@t, 0, "hello world")
       {:ok, state} = LocalDoc.encode_state_as_update(doc)
       {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(client_id: 2), state)
       {:ok, sv} = LocalDoc.encode_state_vector(doc)
@@ -46,39 +55,39 @@ defmodule Yex.LocalDocTest do
       {doc, update} =
         LocalDoc.transaction_with_update(doc, fn d ->
           d
-          |> LocalDoc.text_insert("t", 11, "!")
-          |> LocalDoc.text_delete("t", 0, 6)
-          |> LocalDoc.map_set("m", "k", 1)
-          |> LocalDoc.array_push("a", "x")
+          |> LocalDoc.Text.insert(@t, 11, "!")
+          |> LocalDoc.Text.delete(@t, 0, 6)
+          |> LocalDoc.Map.set(@m, "k", 1)
+          |> LocalDoc.Array.push(@a, "x")
         end)
 
       # no earlier delete exists, so it equals the diff against the state before it
       assert LocalDoc.encode_state_as_update(doc, sv) == {:ok, update}
 
       {:ok, peer} = LocalDoc.apply_update(peer, update)
-      assert LocalDoc.text_to_string(peer, "t") == "world!"
-      assert LocalDoc.map_to_map(peer, "m") == %{"k" => 1.0}
-      assert LocalDoc.array_to_list(peer, "a") == ["x"]
+      assert LocalDoc.Text.to_string(peer, @t) == "world!"
+      assert LocalDoc.Map.to_map(peer, @m) == %{"k" => 1.0}
+      assert LocalDoc.Array.to_list(peer, @a) == ["x"]
     end
 
     test "a delete alone gives an update, no change gives nil" do
-      doc = LocalDoc.new() |> LocalDoc.text_insert("t", 0, "abc")
+      doc = LocalDoc.new() |> LocalDoc.Text.insert(@t, 0, "abc")
       {:ok, state} = LocalDoc.encode_state_as_update(doc)
       {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(), state)
 
-      {doc, update} = LocalDoc.transaction_with_update(doc, &LocalDoc.text_delete(&1, "t", 0, 1))
+      {doc, update} = LocalDoc.transaction_with_update(doc, &LocalDoc.Text.delete(&1, @t, 0, 1))
       {:ok, peer} = LocalDoc.apply_update(peer, update)
-      assert LocalDoc.text_to_string(peer, "t") == "bc"
+      assert LocalDoc.Text.to_string(peer, @t) == "bc"
 
       assert {_, nil} = LocalDoc.transaction_with_update(doc, & &1)
-      assert {_, nil} = LocalDoc.transaction_with_update(doc, &LocalDoc.map_delete(&1, "m", "k"))
+      assert {_, nil} = LocalDoc.transaction_with_update(doc, &LocalDoc.Map.delete(&1, @m, "k"))
     end
 
     test "is the update a Yex.Doc in the same state broadcasts" do
       {:ok, state} =
         LocalDoc.new(client_id: 7)
-        |> LocalDoc.text_insert("t", 0, "abcdef")
-        |> LocalDoc.text_delete("t", 1, 1)
+        |> LocalDoc.Text.insert(@t, 0, "abcdef")
+        |> LocalDoc.Text.delete(@t, 1, 1)
         |> LocalDoc.encode_state_as_update()
 
       doc = Yex.Doc.with_options(%Yex.Doc.Options{client_id: 8})
@@ -90,7 +99,7 @@ defmodule Yex.LocalDocTest do
       {:ok, local} = LocalDoc.apply_update(LocalDoc.new(client_id: 8), state)
 
       assert {_, ^broadcast} =
-               LocalDoc.transaction_with_update(local, &LocalDoc.text_insert(&1, "t", 2, "Z"))
+               LocalDoc.transaction_with_update(local, &LocalDoc.Text.insert(&1, @t, 2, "Z"))
     end
   end
 
@@ -111,72 +120,107 @@ defmodule Yex.LocalDocTest do
     {:ok, u} = Yex.encode_state_as_update(source)
     {:ok, doc} = LocalDoc.apply_update(LocalDoc.new(), u)
 
-    list = LocalDoc.array_to_list(doc, "a")
-    assert List.last(list) == %{"nested" => "hi"}
-    assert LocalDoc.array_length(doc, "a") == length(list)
+    list = LocalDoc.Array.to_list(doc, @a)
+    assert %LocalDoc.Map{} = List.last(list)
+    assert LocalDoc.to_json(doc, @a) == [1.0, nil, %{"x" => [1.0]}, %{"nested" => "hi"}]
+    assert LocalDoc.Array.length(doc, @a) == length(list)
 
     for i <- -6..6,
-        do: assert(LocalDoc.array_fetch(doc, "a", i) == Enum.fetch(list, i))
+        do: assert(LocalDoc.Array.fetch(doc, @a, i) == Enum.fetch(list, i))
 
-    map = LocalDoc.map_to_map(doc, "m")
-    assert map == %{"nil" => nil, "k" => "new", "arr" => [1.0, true]}
+    map = LocalDoc.Map.to_map(doc, @m)
+    assert %{"nil" => nil, "k" => "new", "arr" => %LocalDoc.Array{}} = map
+    assert LocalDoc.to_json(doc, @m)["arr"] == [1.0, true]
 
     for k <- ["nil", "k", "arr", "gone", "never"] do
-      assert LocalDoc.map_fetch(doc, "m", k) == Map.fetch(map, k)
-      assert LocalDoc.map_get(doc, "m", k, :none) == Map.get(map, k, :none)
-      assert LocalDoc.map_has_key?(doc, "m", k) == Map.has_key?(map, k)
+      assert LocalDoc.Map.fetch(doc, @m, k) == Map.fetch(map, k)
+      assert LocalDoc.Map.get(doc, @m, k, :none) == Map.get(map, k, :none)
+      assert LocalDoc.Map.has_key?(doc, @m, k) == Map.has_key?(map, k)
     end
 
-    assert LocalDoc.array_get(doc, "a", 99, :none) == :none
-    assert LocalDoc.array_fetch(doc, "missing", 0) == :error
-    assert LocalDoc.array_length(doc, "missing") == 0
-    assert LocalDoc.map_fetch(doc, "missing", "k") == :error
+    assert LocalDoc.Array.get(doc, @a, 99, :none) == :none
+    none = LocalDoc.array("none")
+    assert LocalDoc.Array.fetch(doc, none, 0) == :error
+    assert LocalDoc.Array.length(doc, none) == 0
+    assert LocalDoc.Map.fetch(doc, LocalDoc.map("none"), "k") == :error
   end
 
-  defp copy(doc, opts \\ []) do
+  defp copy(doc) do
     {:ok, u} = LocalDoc.encode_state_as_update(doc)
-    {:ok, copy} = LocalDoc.apply_update(LocalDoc.new(opts), u)
+    {:ok, copy} = LocalDoc.apply_update(LocalDoc.new(), u)
     copy
   end
 
-  test "nested types are edited by reference" do
+  test "nested types come out as their own struct and are edited through it" do
     doc =
       LocalDoc.new()
-      |> LocalDoc.map_set("m", "list", Yex.ArrayPrelim.from([1]))
-      |> LocalDoc.map_set("m", "plain", 1)
+      |> LocalDoc.Map.set(@m, "list", Yex.ArrayPrelim.from([1]))
+      |> LocalDoc.Map.set(@m, "plain", 1)
 
-    {:ok, list} = LocalDoc.fetch_ref(doc, "m", "list")
-    assert {:nested, _, _} = list
-    assert LocalDoc.fetch_ref(doc, "m", "plain") == :error
-    assert LocalDoc.fetch_ref(doc, "m", "none") == :error
-    assert LocalDoc.resolve(doc, list) == {:ok, list}
+    assert {:ok, %LocalDoc.Array{id: {:nested, _, _} = id} = list} =
+             LocalDoc.Map.fetch(doc, @m, "list")
 
-    {doc, item} = LocalDoc.array_insert_and_get(doc, list, -1, Yex.MapPrelim.from(%{}))
-    doc = LocalDoc.map_set(doc, item, "done", true)
-    assert LocalDoc.fetch_ref(doc, list, 1) == {:ok, item}
-    assert LocalDoc.to_json(doc, "m") == %{"list" => [1.0, %{"done" => true}], "plain" => 1.0}
+    assert LocalDoc.resolve(doc, id) == {:ok, list}
+    assert LocalDoc.Map.to_map(doc, @m) == %{"list" => list, "plain" => 1.0}
+
+    {doc, %LocalDoc.Map{} = item} =
+      LocalDoc.Array.insert_and_get(doc, list, -1, Yex.MapPrelim.from(%{}))
+
+    doc = LocalDoc.Map.set(doc, item, "done", true)
+    assert LocalDoc.Array.to_list(doc, list) == [1.0, item]
+    assert LocalDoc.to_json(doc, @m) == %{"list" => [1.0, %{"done" => true}], "plain" => 1.0}
     assert LocalDoc.json_path(doc, "$.m.list[1].done") == {:ok, [true]}
-    assert LocalDoc.json_path(doc, "$.m.list[1]") == {:ok, [%{"done" => true}]}
+    assert LocalDoc.json_path(doc, "$.m.list[1]") == {:ok, [item]}
 
-    # the reference means the same type in another replica
-    assert LocalDoc.map_to_map(copy(doc), item) == %{"done" => true}
+    # the struct means the same type in another replica
+    assert LocalDoc.Map.to_map(copy(doc), item) == %{"done" => true}
 
-    doc = LocalDoc.map_delete(doc, "m", "list")
+    doc = LocalDoc.Map.delete(doc, @m, "list")
     refute LocalDoc.alive?(doc, list)
-    assert LocalDoc.resolve(doc, list) == {:error, :deleted}
+    assert LocalDoc.resolve(doc, id) == {:error, :deleted}
 
     assert_raise Yex.DeletedSharedTypeError, "Array has been deleted", fn ->
-      LocalDoc.array_push(doc, list, 1)
+      LocalDoc.Array.push(doc, list, 1)
     end
   end
 
-  test "formatted text, embeds and sticky indexes" do
+  test "a type is only accepted as what it is" do
+    doc = LocalDoc.new() |> LocalDoc.Text.insert(@t, 0, "x")
+
+    # not the module's struct (apply/3 hides the mistake from the compiler)
+    for {mod, fun, args} <- [
+          {LocalDoc.Map, :set, [doc, @t, "k", 1]},
+          {LocalDoc.Map, :set, [doc, "m", "k", 1]},
+          {LocalDoc.Map, :set, [doc, @m, :k, 1]},
+          {LocalDoc.Text, :insert, [doc, @a, 0, "x"]},
+          {LocalDoc, :to_json, [doc, "t"]},
+          {LocalDoc, :observe, [doc, %Yex.Text{doc: nil, reference: <<0, "t">>}]}
+        ],
+        do: assert_raise(FunctionClauseError, fn -> apply(mod, fun, args) end)
+
+    # the root exists as another kind
+    message = ~s({:root, "t"} is a Text, not a Map)
+
+    assert_raise ArgumentError, message, fn ->
+      LocalDoc.Map.set(doc, LocalDoc.map("t"), "k", 1)
+    end
+
+    assert_raise ArgumentError, message, fn -> LocalDoc.Map.to_map(doc, LocalDoc.map("t")) end
+
+    # a root that only arrived through an update takes the kind it is first used as
+    assert LocalDoc.roots(copy(doc)) == [{"t", :untyped}]
+    assert LocalDoc.Text.to_string(copy(doc), @t) == "x"
+
+    assert_raise MatchError, fn -> LocalDoc.transaction(doc, fn _ -> :ok end) end
+  end
+
+  test "formatted text, embeds, snapshots and sticky indexes" do
     doc =
       LocalDoc.new(skip_gc: true)
-      |> LocalDoc.text_insert("t", 0, "hello")
-      |> LocalDoc.text_format("t", 0, 2, %{"bold" => true})
-      |> LocalDoc.text_insert("t", -1, "!", %{"em" => true})
-      |> LocalDoc.text_insert_embed("t", -1, %{"img" => "x"})
+      |> LocalDoc.Text.insert(@t, 0, "hello")
+      |> LocalDoc.Text.format(@t, 0, 2, %{"bold" => true})
+      |> LocalDoc.Text.insert(@t, -1, "!", %{"em" => true})
+      |> LocalDoc.Text.insert_embed(@t, -1, %{"img" => "x"})
 
     expected = [
       %{insert: "he", attributes: %{"bold" => true}},
@@ -185,72 +229,77 @@ defmodule Yex.LocalDocTest do
       %{insert: %{"img" => "x"}}
     ]
 
-    assert LocalDoc.text_to_delta(doc, "t") == expected
+    assert LocalDoc.Text.to_delta(doc, @t) == expected
 
-    sticky = LocalDoc.sticky_index(doc, "t", 3, :after)
-    snapshot = LocalDoc.snapshot(doc)
-    doc = LocalDoc.text_apply_delta(doc, "t", [%{insert: "ab"}, %{delete: 1}])
+    sticky = LocalDoc.sticky_index(doc, @t, 3, :after)
+    %Yex.Snapshot{} = snapshot = LocalDoc.snapshot(doc)
+    doc = LocalDoc.Text.apply_delta(doc, @t, [%{insert: "ab"}, %{delete: 1}])
     assert {:ok, %{index: 4}} = LocalDoc.sticky_index_offset(doc, sticky)
 
-    assert LocalDoc.text_to_delta(doc, "t", snapshot, nil) == expected
+    assert LocalDoc.Text.to_delta(doc, @t, snapshot, nil) == expected
     {:ok, old} = LocalDoc.encode_state_from_snapshot(doc, snapshot)
     {:ok, old} = LocalDoc.apply_update(LocalDoc.new(), old)
-    assert LocalDoc.text_to_delta(old, "t") == expected
+    assert LocalDoc.Text.to_delta(old, @t) == expected
   end
 
-  test "xml nodes are references" do
-    doc = LocalDoc.new()
+  test "xml nodes" do
+    alias LocalDoc.{XmlElement, XmlFragment, XmlText}
+
     p = Yex.XmlElementPrelim.new("p", [Yex.XmlTextPrelim.from("hi")])
-    {doc, p} = LocalDoc.xml_insert_and_get(doc, "x", 0, p)
-    doc = LocalDoc.xml_set_attribute(doc, p, "id", "1")
-    doc = LocalDoc.xml_insert(doc, "x", -1, Yex.XmlElementPrelim.new("hr", []))
+    {doc, %XmlElement{} = p} = XmlFragment.insert_and_get(LocalDoc.new(), @x, 0, p)
+    doc = XmlElement.set_attribute(doc, p, "id", "1")
+    doc = XmlFragment.insert(doc, @x, -1, Yex.XmlElementPrelim.new("hr", []))
 
-    [^p, hr] = LocalDoc.xml_children(doc, "x")
-    [text] = LocalDoc.xml_children(doc, p)
-    doc = LocalDoc.text_insert(doc, text, -1, "!")
+    [^p, %XmlElement{} = hr] = XmlFragment.children(doc, @x)
+    [%XmlText{} = text] = XmlElement.children(doc, p)
+    doc = XmlText.insert(doc, text, -1, "!")
 
-    assert LocalDoc.xml_to_string(doc, "x") == ~s(<p id="1">hi!</p><hr></hr>)
-    assert LocalDoc.xml_descendants(doc, "x") == [p, text, hr]
-    assert LocalDoc.xml_query(doc, "x", "HR") == [hr]
-    assert LocalDoc.xml_child_index(doc, "x", hr) == 1
-    assert LocalDoc.xml_child_index(doc, "x", text) == nil
-    assert LocalDoc.xml_fetch(doc, "x", -1) == {:ok, hr}
-    assert LocalDoc.xml_fetch(doc, "x", 2) == :error
-    assert LocalDoc.xml_sibling(doc, p, :next) == hr
-    assert LocalDoc.xml_sibling(doc, p, :previous) == nil
-    assert LocalDoc.xml_parent(doc, text) == p
-    assert LocalDoc.xml_tag(doc, p) == "p"
-    assert LocalDoc.xml_attributes(doc, p) == %{"id" => "1"}
-    assert LocalDoc.xml_delete(doc, "x", 0, 1) |> LocalDoc.xml_to_string("x") == "<hr></hr>"
+    assert XmlFragment.to_string(doc, @x) == ~s(<p id="1">hi!</p><hr></hr>)
+    assert XmlElement.to_string(doc, p) == ~s(<p id="1">hi!</p>)
+    assert XmlText.to_string(doc, text) == "hi!"
+    assert XmlFragment.descendants(doc, @x) == [p, text, hr]
+    assert XmlFragment.elements(doc, @x, "HR") == [hr]
+    assert XmlFragment.child_index(doc, @x, hr) == 1
+    assert XmlFragment.child_index(doc, @x, text) == nil
+    assert XmlFragment.fetch(doc, @x, -1) == {:ok, hr}
+    assert XmlFragment.fetch(doc, @x, 2) == :error
+    assert XmlElement.next_sibling(doc, p) == hr
+    assert XmlElement.previous_sibling(doc, p) == nil
+    assert XmlText.parent(doc, text) == p
+    assert XmlElement.parent(doc, p) == @x
+    assert XmlElement.tag(doc, p) == "p"
+    assert XmlElement.attributes(doc, p) == %{"id" => "1"}
+    assert XmlElement.attribute(doc, p, "none") == nil
+    assert doc |> XmlFragment.delete(@x, 0, 1) |> XmlFragment.to_string(@x) == "<hr></hr>"
   end
 
   test "events are taken from the document and nothing is sent" do
-    {doc, _} = LocalDoc.observe(LocalDoc.new(), "m", :shallow)
-    {doc, deep} = LocalDoc.observe_deep(doc, "m", :deep)
+    {doc, _} = LocalDoc.observe(LocalDoc.new(), @m, :shallow)
+    {doc, deep} = LocalDoc.observe_deep(doc, @m, :deep)
     {doc, _} = LocalDoc.monitor(doc, :update_v1, :update)
 
     {doc, update} =
       LocalDoc.transaction_with_update(doc, :me, fn d ->
-        LocalDoc.map_set(d, "m", "t", Yex.TextPrelim.from("a"))
+        LocalDoc.Map.set(d, @m, "t", Yex.TextPrelim.from("a"))
       end)
 
     {doc, events} = LocalDoc.take_events(doc)
 
     assert [
-             {:shallow, %Yex.MapEvent{target: {:root, "m"}, keys: keys}, :me},
+             {:shallow, %Yex.MapEvent{target: @m, keys: keys}, :me},
              {:deep, [%Yex.MapEvent{path: []}], :me},
              {:update, ^update, :me}
            ] = events
 
-    assert keys == %{"t" => %{action: :add, new_value: "a"}}
+    assert keys == %{"t" => %{action: :add, new_value: LocalDoc.Map.get(doc, @m, "t")}}
 
-    {:ok, t} = LocalDoc.fetch_ref(doc, "m", "t")
-    doc = LocalDoc.text_insert(doc, t, 1, "b")
+    {:ok, %LocalDoc.Text{} = t} = LocalDoc.Map.fetch(doc, @m, "t")
+    doc = LocalDoc.Text.insert(doc, t, 1, "b")
 
     assert {doc, [{:deep, [%Yex.TextEvent{target: ^t, path: ["t"]}], nil}, {:update, _, nil}]} =
              LocalDoc.take_events(doc)
 
-    doc = doc |> LocalDoc.unsubscribe(deep) |> LocalDoc.text_insert(t, 0, "c")
+    doc = doc |> LocalDoc.unsubscribe(deep) |> LocalDoc.Text.insert(t, 0, "c")
     assert {doc, [{:update, _, nil}]} = LocalDoc.take_events(doc)
     assert {_, []} = LocalDoc.take_events(doc)
     refute_received _
@@ -258,13 +307,13 @@ defmodule Yex.LocalDocTest do
 
   test "undo tracks its scope and origins" do
     opts = %Yex.UndoManager.Options{tracked_origins: [:me], capture_timeout: 0}
-    {doc, um} = LocalDoc.undo_manager(LocalDoc.new(), "t", opts)
+    {doc, um} = LocalDoc.undo_manager(LocalDoc.new(), @t, opts)
     {doc, _} = LocalDoc.observe_undo(doc, um, :undo)
 
     doc =
       doc
-      |> LocalDoc.transaction(:me, &LocalDoc.text_insert(&1, "t", 0, "mine"))
-      |> LocalDoc.transaction(:other, &LocalDoc.text_insert(&1, "t", 0, "theirs "))
+      |> LocalDoc.transaction(:me, &LocalDoc.Text.insert(&1, @t, 0, "mine"))
+      |> LocalDoc.transaction(:other, &LocalDoc.Text.insert(&1, @t, 0, "theirs "))
 
     assert LocalDoc.undo_stack_sizes(doc, um) == %{undo: 1, redo: 0}
 
@@ -276,13 +325,13 @@ defmodule Yex.LocalDocTest do
     assert LocalDoc.undo_get_meta(doc, um, -1) == {:error, :not_found}
 
     {undone, true} = LocalDoc.undo(doc, um)
-    assert LocalDoc.text_to_string(undone, "t") == "theirs "
+    assert LocalDoc.Text.to_string(undone, @t) == "theirs "
     assert {^undone, false} = LocalDoc.undo(undone, um)
     {redone, true} = LocalDoc.redo(undone, um)
-    assert LocalDoc.text_to_string(redone, "t") == "theirs mine"
+    assert LocalDoc.Text.to_string(redone, @t) == "theirs mine"
 
     # the document is a value: the one before the undo is untouched
-    assert LocalDoc.text_to_string(doc, "t") == "theirs mine"
+    assert LocalDoc.Text.to_string(doc, @t) == "theirs mine"
     assert LocalDoc.undo_clear(doc, um) |> LocalDoc.undo_stack_sizes(um) == %{undo: 0, redo: 0}
 
     assert_raise Yex.TransactionAcqError, fn ->
@@ -304,43 +353,50 @@ defmodule Yex.LocalDocTest do
     assert Process.info(self(), :links) == {:links, links}
     assert Process.info(self(), :monitored_by) == {:monitored_by, monitors}
 
-    assert LocalDoc.subdocs(doc) == [%{"guid" => "sub-1"}]
-    assert LocalDoc.map_get(doc, "m", "sub") == %{"guid" => "sub-1"}
-    assert {doc, [{:sub, %{added: [%{"guid" => "sub-1"}]}, _}]} = LocalDoc.take_events(doc)
+    assert LocalDoc.subdocs(doc) == [%LocalDoc.Subdoc{guid: "sub-1"}]
+    assert LocalDoc.Map.get(doc, @m, "sub") == %LocalDoc.Subdoc{guid: "sub-1"}
 
-    doc = LocalDoc.map_delete(doc, "m", "sub")
-    assert {_, [{:sub, %{removed: [%{"guid" => "sub-1"}]}, _}]} = LocalDoc.take_events(doc)
+    assert {doc, [{:sub, %{added: [%LocalDoc.Subdoc{guid: "sub-1"}]}, _}]} =
+             LocalDoc.take_events(doc)
+
+    doc = LocalDoc.Map.delete(doc, @m, "sub")
+
+    assert {_, [{:sub, %{removed: [%LocalDoc.Subdoc{guid: "sub-1"}]}, _}]} =
+             LocalDoc.take_events(doc)
 
     assert_raise ArgumentError, ~r/only be inserted into another Yex.Doc/, fn ->
-      LocalDoc.map_set(doc, "m", "sub", Yex.Doc.new())
+      LocalDoc.Map.set(doc, @m, "sub", Yex.Doc.new())
     end
   end
 
   test "v2 updates and pending structs" do
-    doc = LocalDoc.new() |> LocalDoc.text_insert("t", 0, "one")
+    doc = LocalDoc.new() |> LocalDoc.Text.insert(@t, 0, "one")
     {:ok, sv} = LocalDoc.encode_state_vector(doc, :v2)
-    doc = LocalDoc.text_insert(doc, "t", 3, " two")
+    doc = LocalDoc.Text.insert(doc, @t, 3, " two")
     {:ok, all} = LocalDoc.encode_state_as_update(doc, nil, :v2)
     {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(), all, :v2)
-    assert LocalDoc.text_to_string(peer, "t") == "one two"
+    assert LocalDoc.Text.to_string(peer, @t) == "one two"
 
     {:ok, diff} = LocalDoc.encode_state_as_update(doc, sv, :v2)
     {:ok, waiting} = LocalDoc.apply_update(LocalDoc.new(), diff, :v2)
-    assert LocalDoc.text_to_string(waiting, "t") == ""
+    assert LocalDoc.Text.to_string(waiting, @t) == ""
     assert is_binary(LocalDoc.pending_update(waiting))
     assert LocalDoc.pending_delete_set(waiting) == nil
     assert {pruned, <<_, _::binary>>} = LocalDoc.prune_pending(waiting)
     assert {^pruned, nil} = LocalDoc.prune_pending(pruned)
     {:ok, waiting} = LocalDoc.apply_update(waiting, all, :v2)
-    assert LocalDoc.text_to_string(waiting, "t") == "one two"
+    assert LocalDoc.Text.to_string(waiting, @t) == "one two"
     assert LocalDoc.pending_update(waiting) == nil
   end
 
   test "weak links quote a range" do
-    doc = LocalDoc.new() |> LocalDoc.text_insert("t", 0, "hello world")
-    {doc, link} = LocalDoc.array_insert_and_get(doc, "a", 0, LocalDoc.text_quote(doc, "t", 0, 5))
-    doc = LocalDoc.text_insert(doc, "t", 1, "_")
-    assert LocalDoc.weak_to_string(doc, link) == "h_ello"
-    assert LocalDoc.text_quote(doc, "t", 50, 1) == {:error, :out_of_bounds}
+    doc = LocalDoc.new() |> LocalDoc.Text.insert(@t, 0, "hello world")
+
+    {doc, link} =
+      LocalDoc.Array.insert_and_get(doc, @a, 0, LocalDoc.Text.quote_range(doc, @t, 0, 5))
+
+    doc = LocalDoc.Text.insert(doc, @t, 1, "_")
+    assert LocalDoc.WeakLink.to_string(doc, link) == "h_ello"
+    assert LocalDoc.Text.quote_range(doc, @t, 50, 1) == {:error, :out_of_bounds}
   end
 end

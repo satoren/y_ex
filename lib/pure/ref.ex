@@ -9,6 +9,10 @@ defmodule Yex.Pure.Ref do
   def decode(<<1, c::64, k::32>>), do: {:item, {c, k}}
   def decode(_), do: raise(ArgumentError, "invalid shared type reference")
 
+  def valid?(<<0, _::binary>>), do: true
+  def valid?(<<1, _::64, _::32>>), do: true
+  def valid?(_), do: false
+
   @doc "The id a `t:Yex.SharedType.branch_id/0` stands for; raises when it is malformed."
   def from_branch_id!({:root, name}) when is_binary(name) do
     if String.valid?(name),

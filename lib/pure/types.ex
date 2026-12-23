@@ -1,6 +1,7 @@
 defmodule Yex.Pure.Types do
   @moduledoc false
   # Operations on shared types (list / map semantics) over the pure store.
+  alias Yex.LocalDoc
   alias Yex.Pure.{Store, Content}
 
   # ------------------------------------------------------------------ inputs
@@ -101,13 +102,10 @@ defmodule Yex.Pure.Types do
   def out_any(v), do: v
 
   @doc """
-  Elixir value for item content at unit `i`. Nested shared types and documents come out as
-  handles of `doc` (a `%Yex.Doc{}`), or as JSON values when `doc` is nil.
+  Elixir value for item content at unit `i`. Nested shared types come out as handles of
+  `doc` (a `%Yex.Doc{}`), or as `Yex.LocalDoc` ones when `doc` is nil.
   """
-  def out_value(s, doc, it, i \\ 0)
-  def out_value(s, nil, it, i), do: item_json(s, it, i)
-
-  def out_value(s, doc, it, i) do
+  def out_value(s, doc, it, i \\ 0) do
     case it.content do
       {:type, _, _} -> out_type(s, doc, {:item, it.id})
       {:doc, _, _} -> Yex.Pure.Subdocs.out(s, doc, it)
@@ -116,8 +114,20 @@ defmodule Yex.Pure.Types do
     end
   end
 
-  @doc "The shared type `bid0` as a handle of `doc`, or as its `Yex.SharedType` branch id when nil."
-  def out_type(_s, nil, bid0), do: Yex.Pure.Ref.to_branch_id(bid0)
+  def out_type(s, nil, bid0) do
+    id = Yex.Pure.Ref.to_branch_id(bid0)
+
+    case Store.branch(s, bid0) do
+      %{kind: :text} -> %LocalDoc.Text{id: id}
+      %{kind: :array} -> %LocalDoc.Array{id: id}
+      %{kind: :map} -> %LocalDoc.Map{id: id}
+      %{kind: :xml_element} -> %LocalDoc.XmlElement{id: id}
+      %{kind: :xml_fragment} -> %LocalDoc.XmlFragment{id: id}
+      %{kind: :xml_text} -> %LocalDoc.XmlText{id: id}
+      %{kind: :weak_link} -> %LocalDoc.WeakLink{id: id}
+      _ -> %Yex.UndefinedRef{doc: nil}
+    end
+  end
 
   def out_type(s, doc, bid0) do
     b = Store.branch(s, bid0)
@@ -132,14 +142,6 @@ defmodule Yex.Pure.Types do
       :xml_text -> %Yex.XmlText{doc: doc, reference: bid}
       :weak_link -> %Yex.WeakLink{doc: doc, reference: bid}
       _ -> %Yex.UndefinedRef{doc: doc}
-    end
-  end
-
-  @doc "Like out_value/4, but a nested shared type is always a reference (see out_type/3)."
-  def out_ref(s, doc, it, i \\ 0) do
-    case it.content do
-      {:type, _, _} -> out_type(s, doc, {:item, it.id})
-      _ -> out_value(s, doc, it, i)
     end
   end
 

@@ -5,11 +5,11 @@ defmodule Yex.Nif do
   # raise `Yex.Pure.NotImplementedError` (see the bottom of the module).
 
   #
-  # What works on a document is in `Yex.LocalDoc`; the functions here run it inside the
+  # What works on a document is in `Yex.LocalDoc` and `Yex.Pure.Ops`; the functions here run it inside the
   # document's process and give nested types out as handles of the calling `%Yex.Doc{}`.
 
   alias Yex.LocalDoc
-  alias Yex.Pure.{Decode, DocProc, Lib0, Ref, Store, Types, Update}
+  alias Yex.Pure.{Decode, DocProc, Lib0, Ops, Ref, Store, Types, Update}
 
   def dirty_cutoff(), do: 16_384
   def dirty_encode_items(), do: 16_384
@@ -71,15 +71,15 @@ defmodule Yex.Nif do
   defp new_doc(opts),
     do: %Yex.Doc{reference: DocProc.start(LocalDoc.new(opts)), worker_pid: nil}
 
-  def doc_get_or_insert_text(doc, txn, name), do: write(doc, txn, &LocalDoc.root(&1, name, :text))
+  def doc_get_or_insert_text(doc, txn, name), do: write(doc, txn, &Ops.root(&1, name, :text))
 
   def doc_get_or_insert_array(doc, txn, name),
-    do: write(doc, txn, &LocalDoc.root(&1, name, :array))
+    do: write(doc, txn, &Ops.root(&1, name, :array))
 
-  def doc_get_or_insert_map(doc, txn, name), do: write(doc, txn, &LocalDoc.root(&1, name, :map))
+  def doc_get_or_insert_map(doc, txn, name), do: write(doc, txn, &Ops.root(&1, name, :map))
 
   def doc_get_or_insert_xml_fragment(doc, txn, name),
-    do: write(doc, txn, &LocalDoc.root(&1, name, :xml_fragment))
+    do: write(doc, txn, &Ops.root(&1, name, :xml_fragment))
 
   def doc_root_refs(doc, txn), do: read(doc, txn, &LocalDoc.roots/1)
 
@@ -122,7 +122,7 @@ defmodule Yex.Nif do
 
   defp subscribe_type(%{doc: doc} = t, txn, kind, pid, ref, metadata) do
     sub = %{kind: kind, pid: pid, metadata: metadata, buffer: nil, ref: ref, doc: doc}
-    id = write(doc, txn, &LocalDoc.subscribe(&1, t, sub))
+    id = write(doc, txn, &Ops.subscribe(&1, t, sub))
     %Yex.Subscription{reference: id, doc: doc}
   end
 
@@ -232,184 +232,180 @@ defmodule Yex.Nif do
 
   for kind <- [:text, :xml_text] do
     def unquote(:"#{kind}_insert")(t, txn, index, content),
-      do: edit(t, txn, &LocalDoc.text_insert(&1, t, index, content))
+      do: edit(t, txn, &Ops.text_insert(&1, t, index, content))
 
     def unquote(:"#{kind}_insert_with_attributes")(t, txn, index, content, attr),
-      do: edit(t, txn, &LocalDoc.text_insert(&1, t, index, content, attr))
+      do: edit(t, txn, &Ops.text_insert(&1, t, index, content, attr))
 
     def unquote(:"#{kind}_insert_embed")(t, txn, index, embed),
-      do: edit(t, txn, &LocalDoc.text_insert_embed(&1, t, index, embed))
+      do: edit(t, txn, &Ops.text_insert_embed(&1, t, index, embed))
 
     def unquote(:"#{kind}_insert_embed_with_attributes")(t, txn, index, embed, attr),
-      do: edit(t, txn, &LocalDoc.text_insert_embed(&1, t, index, embed, attr))
+      do: edit(t, txn, &Ops.text_insert_embed(&1, t, index, embed, attr))
 
     def unquote(:"#{kind}_delete")(t, txn, index, len),
-      do: edit(t, txn, &LocalDoc.text_delete(&1, t, index, len))
+      do: edit(t, txn, &Ops.text_delete(&1, t, index, len))
 
     def unquote(:"#{kind}_format")(t, txn, index, len, attr),
-      do: edit(t, txn, &LocalDoc.text_format(&1, t, index, len, attr))
+      do: edit(t, txn, &Ops.text_format(&1, t, index, len, attr))
 
     def unquote(:"#{kind}_apply_delta")(t, txn, delta),
-      do: edit(t, txn, &LocalDoc.text_apply_delta(&1, t, delta))
+      do: edit(t, txn, &Ops.text_apply_delta(&1, t, delta))
 
-    def unquote(:"#{kind}_to_delta")(t, txn), do: read(t, txn, &LocalDoc.text_to_delta(&1, t))
+    def unquote(:"#{kind}_to_delta")(t, txn), do: read(t, txn, &Ops.text_to_delta(&1, t))
 
     def unquote(:"#{kind}_to_delta_with_snapshots")(t, txn, hi, lo),
-      do: read(t, txn, &LocalDoc.text_to_delta(&1, t, hi, lo))
+      do: read(t, txn, &Ops.text_to_delta(&1, t, hi, lo))
 
-    def unquote(:"#{kind}_length")(t, txn), do: read(t, txn, &LocalDoc.text_length(&1, t))
+    def unquote(:"#{kind}_length")(t, txn), do: read(t, txn, &Ops.text_length(&1, t))
 
     def unquote(:"#{kind}_quote")(t, txn, index, length),
-      do: read(t, txn, &LocalDoc.text_quote(&1, t, index, length))
+      do: read(t, txn, &Ops.text_quote(&1, t, index, length))
   end
 
-  def text_to_string(t, txn), do: read(t, txn, &LocalDoc.text_to_string(&1, t))
+  def text_to_string(t, txn), do: read(t, txn, &Ops.text_to_string(&1, t))
 
   # ------------------------------------------------------------------ array
 
   def array_insert(a, txn, index, value),
-    do: edit(a, txn, &LocalDoc.array_insert(&1, a, index, value))
+    do: edit(a, txn, &Ops.array_insert(&1, a, index, value))
 
   def array_insert_list(a, txn, index, values),
-    do: edit(a, txn, &LocalDoc.array_insert_list(&1, a, index, values))
+    do: edit(a, txn, &Ops.array_insert_list(&1, a, index, values))
 
   def array_insert_and_get(a, txn, index, value),
-    do: write(a, txn, &LocalDoc.array_insert_and_get(&1, a, index, value))
+    do: write(a, txn, &Ops.array_insert_and_get(&1, a, index, value))
 
-  def array_length(a, txn), do: read(a, txn, &LocalDoc.array_length(&1, a))
-  def array_to_list(a, txn), do: read(a, txn, &LocalDoc.array_to_list(&1, a))
+  def array_length(a, txn), do: read(a, txn, &Ops.array_length(&1, a))
+  def array_to_list(a, txn), do: read(a, txn, &Ops.array_to_list(&1, a))
 
   def array_slice(a, txn, start, amount, step) do
     read(a, txn, fn doc ->
       doc
-      |> LocalDoc.array_to_list(a)
+      |> Ops.array_to_list(a)
       |> Enum.drop(start)
       |> Enum.take(amount)
       |> Enum.take_every(step)
     end)
   end
 
-  def array_get(a, txn, index), do: read(a, txn, &LocalDoc.array_fetch(&1, a, index))
+  def array_get(a, txn, index), do: read(a, txn, &Ops.array_fetch(&1, a, index))
 
   def array_delete_range(a, txn, index, length),
-    do: edit(a, txn, &LocalDoc.array_delete(&1, a, index, length))
+    do: edit(a, txn, &Ops.array_delete(&1, a, index, length))
 
   def array_to_json(a, txn, limit),
-    do: read_within(a, txn, limit, &LocalDoc.to_json(&1, a))
+    do: read_within(a, txn, limit, &Ops.to_json(&1, a))
 
-  def array_to_json_dirty(a, txn), do: read(a, txn, &LocalDoc.to_json(&1, a))
+  def array_to_json_dirty(a, txn), do: read(a, txn, &Ops.to_json(&1, a))
 
   def array_quote(a, txn, index, length),
-    do: read(a, txn, &LocalDoc.array_quote(&1, a, index, length))
+    do: read(a, txn, &Ops.array_quote(&1, a, index, length))
 
   # ------------------------------------------------------------------ map
 
-  def map_set(m, txn, key, value), do: edit(m, txn, &LocalDoc.map_set(&1, m, key, value))
-  def map_size(m, txn), do: read(m, txn, &LocalDoc.map_size(&1, m))
-  def map_get(m, txn, key), do: read(m, txn, &LocalDoc.map_fetch(&1, m, key))
-  def map_contains_key(m, txn, key), do: read(m, txn, &LocalDoc.map_has_key?(&1, m, key))
-  def map_delete(m, txn, key), do: edit(m, txn, &LocalDoc.map_delete(&1, m, key))
+  def map_set(m, txn, key, value), do: edit(m, txn, &Ops.map_set(&1, m, key, value))
+  def map_size(m, txn), do: read(m, txn, &Ops.map_size(&1, m))
+  def map_get(m, txn, key), do: read(m, txn, &Ops.map_fetch(&1, m, key))
+  def map_contains_key(m, txn, key), do: read(m, txn, &Ops.map_has_key?(&1, m, key))
+  def map_delete(m, txn, key), do: edit(m, txn, &Ops.map_delete(&1, m, key))
 
   def map_clear(m, txn, limit) do
     write(m, txn, fn doc ->
       if LocalDoc.clock_sum(doc) > limit,
         do: {doc, :dirty},
-        else: {LocalDoc.map_clear(doc, m), :ok}
+        else: {Ops.map_clear(doc, m), :ok}
     end)
   end
 
-  def map_clear_dirty(m, txn), do: edit(m, txn, &LocalDoc.map_clear(&1, m))
-  def map_to_map(m, txn), do: read(m, txn, &LocalDoc.map_to_map(&1, m))
-  def map_keys(m, txn), do: read(m, txn, &LocalDoc.map_keys(&1, m))
+  def map_clear_dirty(m, txn), do: edit(m, txn, &Ops.map_clear(&1, m))
+  def map_to_map(m, txn), do: read(m, txn, &Ops.map_to_map(&1, m))
+  def map_keys(m, txn), do: read(m, txn, &Ops.map_keys(&1, m))
   def map_values(m, txn), do: m |> map_to_map(txn) |> Map.values()
 
-  def map_to_json(m, txn, limit), do: read_within(m, txn, limit, &LocalDoc.to_json(&1, m))
-  def map_to_json_dirty(m, txn), do: read(m, txn, &LocalDoc.to_json(&1, m))
-  def map_link(m, txn, key), do: read(m, txn, &LocalDoc.map_link(&1, m, key))
+  def map_to_json(m, txn, limit), do: read_within(m, txn, limit, &Ops.to_json(&1, m))
+  def map_to_json_dirty(m, txn), do: read(m, txn, &Ops.to_json(&1, m))
+  def map_link(m, txn, key), do: read(m, txn, &Ops.map_link(&1, m, key))
 
   # ------------------------------------------------------------------ shared types
 
   def shared_type_branch_id(t), do: Ref.to_branch_id(bid(t))
-  def shared_type_alive(t, txn), do: read(t, txn, &LocalDoc.alive?(&1, t))
-  def shared_type_resolve(doc, txn, id), do: read(doc, txn, &LocalDoc.resolve(&1, id))
+  def shared_type_alive(t, txn), do: read(t, txn, &Ops.alive?(&1, t))
+  def shared_type_resolve(doc, txn, id), do: read(doc, txn, &Ops.resolve(&1, id))
 
   # ------------------------------------------------------------------ xml
 
   for kind <- [:fragment, :element] do
     def unquote(:"xml_#{kind}_insert")(x, txn, index, value),
-      do: edit(x, txn, &LocalDoc.xml_insert(&1, x, index, value))
+      do: edit(x, txn, &Ops.xml_insert(&1, x, index, value))
 
     def unquote(:"xml_#{kind}_insert_and_get")(x, txn, index, value),
-      do: write(x, txn, &LocalDoc.xml_insert_and_get(&1, x, index, value))
+      do: write(x, txn, &Ops.xml_insert_and_get(&1, x, index, value))
 
-    def unquote(:"xml_#{kind}_length")(x, txn), do: read(x, txn, &LocalDoc.xml_length(&1, x))
+    def unquote(:"xml_#{kind}_length")(x, txn), do: read(x, txn, &Ops.xml_length(&1, x))
 
     def unquote(:"xml_#{kind}_get")(x, txn, index),
-      do: read(x, txn, &LocalDoc.xml_fetch(&1, x, index))
+      do: read(x, txn, &Ops.xml_fetch(&1, x, index))
 
     def unquote(:"xml_#{kind}_delete_range")(x, txn, index, length),
-      do: edit(x, txn, &LocalDoc.xml_delete(&1, x, index, length))
+      do: edit(x, txn, &Ops.xml_delete(&1, x, index, length))
 
     def unquote(:"xml_#{kind}_to_string")(x, txn),
-      do: read(x, txn, &LocalDoc.xml_to_string(&1, x))
+      do: read(x, txn, &Ops.xml_to_string(&1, x))
 
-    def unquote(:"xml_#{kind}_parent")(x, txn), do: read(x, txn, &LocalDoc.xml_parent(&1, x))
+    def unquote(:"xml_#{kind}_parent")(x, txn), do: read(x, txn, &Ops.xml_parent(&1, x))
 
     def unquote(:"xml_#{kind}_children")(x, txn, limit) do
       read(x, txn, fn doc ->
-        if LocalDoc.xml_length(doc, x) > limit, do: :dirty, else: LocalDoc.xml_children(doc, x)
+        if Ops.xml_length(doc, x) > limit, do: :dirty, else: Ops.xml_children(doc, x)
       end)
     end
 
     def unquote(:"xml_#{kind}_children_dirty")(x, txn),
-      do: read(x, txn, &LocalDoc.xml_children(&1, x))
+      do: read(x, txn, &Ops.xml_children(&1, x))
 
     def unquote(:"xml_#{kind}_tree_walker")(x, txn),
-      do: read(x, txn, &LocalDoc.xml_descendants(&1, x))
+      do: read(x, txn, &Ops.xml_descendants(&1, x))
 
     def unquote(:"xml_#{kind}_child_index")(x, txn, node) do
-      node = node_id(x.doc, node)
-      read(x, txn, &LocalDoc.xml_child_index(&1, x, node))
+      # nil for anything but a node of the same document
+      with %{doc: %Yex.Doc{reference: ref}, reference: node_ref} <- node,
+           true <- ref == x.doc.reference and Ref.valid?(node_ref) do
+        read(x, txn, &Ops.xml_child_index(&1, x, node))
+      else
+        _ -> nil
+      end
     end
 
     def unquote(:"xml_#{kind}_query_selector")(x, txn, tag, first_only) do
       limit = if first_only, do: 1, else: :all
-      read(x, txn, &LocalDoc.xml_query(&1, x, tag, limit))
+      read(x, txn, &Ops.xml_query(&1, x, tag, limit))
     end
   end
 
-  # nil for anything but a node of the same document
-  defp node_id(%{reference: ref}, %{doc: %Yex.Doc{reference: ref}, reference: node_ref}) do
-    Ref.to_branch_id(Ref.decode(node_ref))
-  rescue
-    ArgumentError -> nil
-  end
-
-  defp node_id(_doc, _node), do: nil
-
   for kind <- [:element, :text] do
     def unquote(:"xml_#{kind}_insert_attribute")(x, txn, key, value),
-      do: edit(x, txn, &LocalDoc.xml_set_attribute(&1, x, key, value))
+      do: edit(x, txn, &Ops.xml_set_attribute(&1, x, key, value))
 
     def unquote(:"xml_#{kind}_remove_attribute")(x, txn, key),
-      do: edit(x, txn, &LocalDoc.xml_delete_attribute(&1, x, key))
+      do: edit(x, txn, &Ops.xml_delete_attribute(&1, x, key))
 
     def unquote(:"xml_#{kind}_get_attribute")(x, txn, key),
-      do: read(x, txn, &LocalDoc.xml_attribute(&1, x, key))
+      do: read(x, txn, &Ops.xml_attribute(&1, x, key))
 
     def unquote(:"xml_#{kind}_get_attributes")(x, txn),
-      do: read(x, txn, &LocalDoc.xml_attributes(&1, x))
+      do: read(x, txn, &Ops.xml_attributes(&1, x))
 
     def unquote(:"xml_#{kind}_next_sibling")(x, txn),
-      do: read(x, txn, &LocalDoc.xml_sibling(&1, x, :next))
+      do: read(x, txn, &Ops.xml_sibling(&1, x, :next))
 
     def unquote(:"xml_#{kind}_prev_sibling")(x, txn),
-      do: read(x, txn, &LocalDoc.xml_sibling(&1, x, :previous))
+      do: read(x, txn, &Ops.xml_sibling(&1, x, :previous))
   end
 
-  def xml_element_get_tag(x, txn), do: read(x, txn, &LocalDoc.xml_tag(&1, x))
-  def xml_text_parent(x, txn), do: read(x, txn, &LocalDoc.xml_parent(&1, x))
-  def xml_text_to_string(x, txn), do: read(x, txn, &LocalDoc.xml_to_string(&1, x))
+  def xml_element_get_tag(x, txn), do: read(x, txn, &Ops.xml_tag(&1, x))
+  def xml_text_parent(x, txn), do: read(x, txn, &Ops.xml_parent(&1, x))
+  def xml_text_to_string(x, txn), do: read(x, txn, &Ops.xml_to_string(&1, x))
 
   # ------------------------------------------------------------------ event buffers
 
@@ -864,12 +860,12 @@ defmodule Yex.Nif do
   def sticky_index_new(%mod{} = t, txn, index, assoc)
       when assoc in [:before, :after] and is_integer(index) and
              mod in [Yex.Text, Yex.Array, Yex.XmlText, Yex.XmlFragment, Yex.XmlElement],
-      do: read(t, txn, &LocalDoc.sticky_index(&1, t, index, assoc))
+      do: read(t, txn, &Ops.sticky_index(&1, t, index, assoc))
 
   def sticky_index_new(_, _, _, _), do: raise(ArgumentError, "argument error")
 
   def sticky_index_get_offset(%Yex.StickyIndex{doc: doc} = si, txn),
-    do: read(doc, txn, &LocalDoc.sticky_index_offset(&1, si))
+    do: read(doc, txn, &Ops.sticky_index_offset(&1, si))
 
   def sticky_index_encode(si), do: sticky_index_encode_v1(si)
   def sticky_index_decode(doc, bin), do: sticky_index_decode_v1(doc, bin)
@@ -911,7 +907,7 @@ defmodule Yex.Nif do
   alias Yex.Pure.Snapshot, as: Snap
 
   def transaction_snapshot(doc, txn),
-    do: {:ok, %Yex.Snapshot{doc: doc, reference: read(doc, txn, &LocalDoc.snapshot/1)}}
+    do: {:ok, read(doc, txn, &LocalDoc.snapshot/1)}
 
   def snapshot_decode_v1(bytes), do: snapshot_decode(bytes, false)
   def snapshot_decode_v2(bytes), do: snapshot_decode(bytes, true)
@@ -927,10 +923,11 @@ defmodule Yex.Nif do
   def snapshot_encode_v2(ref), do: {:ok, Snap.encode(Snap.from_ref(ref), true)}
 
   def transaction_encode_state_from_snapshot_v1(doc, txn, ref),
-    do: read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, ref))
+    do: read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, %Yex.Snapshot{reference: ref}))
 
   def transaction_encode_state_from_snapshot_v2(doc, txn, ref),
-    do: read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, ref, :v2))
+    do:
+      read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, %Yex.Snapshot{reference: ref}, :v2))
 
   # ------------------------------------------------------------------ undo manager
 
@@ -962,7 +959,7 @@ defmodule Yex.Nif do
       {:error, "Invalid origin term"}
     else
       DocProc.any(doc.reference, fn local ->
-        {local, um} = LocalDoc.undo_manager(%{local | handle: doc}, scope, options)
+        {local, um} = Ops.undo_manager(%{local | handle: doc}, scope, options)
         {{:ok, um}, local}
       end)
     end
@@ -991,7 +988,7 @@ defmodule Yex.Nif do
 
   def undo_manager_expand_scope(%Yex.UndoManager{doc: doc} = um, scope) do
     same_doc!(doc, scope)
-    um(um, &{LocalDoc.undo_expand_scope(&1, um, scope), :ok})
+    um(um, &{Ops.undo_expand_scope(&1, um, scope), :ok})
   end
 
   def undo_manager_stop_capturing(um), do: um(um, &{LocalDoc.undo_stop_capturing(&1, um), :ok})
@@ -1023,10 +1020,10 @@ defmodule Yex.Nif do
 
   # ------------------------------------------------------------------ weak links
 
-  def weak_string(w, txn), do: read(w, txn, &LocalDoc.weak_to_string(&1, w))
-  def weak_unquote(w, txn), do: read(w, txn, &LocalDoc.weak_unquote(&1, w))
-  def weak_deref(w, txn), do: read(w, txn, &LocalDoc.weak_deref(&1, w))
-  def weak_as_prelim(w, txn), do: read(w, txn, &LocalDoc.weak_as_prelim(&1, w))
+  def weak_string(w, txn), do: read(w, txn, &Ops.weak_to_string(&1, w))
+  def weak_unquote(w, txn), do: read(w, txn, &Ops.weak_unquote(&1, w))
+  def weak_deref(w, txn), do: read(w, txn, &Ops.weak_deref(&1, w))
+  def weak_as_prelim(w, txn), do: read(w, txn, &Ops.weak_as_prelim(&1, w))
 
   # ------------------------------------------------------------------ json path
 
