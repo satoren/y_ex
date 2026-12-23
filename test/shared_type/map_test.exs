@@ -419,6 +419,21 @@ defmodule Yex.MapTest do
 
       assert %MapPrelim{} = Yex.Output.as_prelim(map)
     end
+
+    test "copies a map that holds a text with an embedded shared type", %{doc: doc, map: map} do
+      text = Map.set_and_get(map, "text", Yex.TextPrelim.from("ab"))
+      Yex.Text.insert_embed(text, 1, MapPrelim.from(%{"type" => "paragraph"}))
+
+      prelim = Map.as_prelim(map)
+      assert %{"text" => %Yex.TextPrelim{delta: [_, %{insert: %MapPrelim{}}, _]}} = prelim.map
+
+      copy = Map.set_and_get(Doc.get_map(doc, "other"), "copy", prelim)
+
+      assert [%{insert: "a"}, %{insert: %Yex.Map{} = embed}, %{insert: "b"}] =
+               Yex.Text.to_delta(Map.fetch!(copy, "text"))
+
+      assert %{"type" => "paragraph"} == Map.to_map(embed)
+    end
   end
 
   describe "Enumerable protocol" do

@@ -8,19 +8,18 @@ defmodule Yex.ArrayPushTest do
   defp store(%Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s, s} end)
 
   test "arrays grown by pushes encode like a single insert" do
-    doc = Doc.new()
+    doc = Doc.with_options(%Doc.Options{client_id: 1})
     a = Doc.get_array(doc, "a")
     for i <- 1..600, do: Array.push(a, i)
 
     s = store(doc)
     assert [{:any_chunks, _, 600}] = for({_, it} <- s.items, do: elem(it, 9))
 
-    flat = Doc.new()
+    flat = Doc.with_options(%Doc.Options{client_id: 1})
     Array.insert_list(Doc.get_array(flat, "a"), 0, Enum.to_list(1..600))
     {:ok, flat_u} = Yex.encode_state_as_update(flat)
     {:ok, u} = Yex.encode_state_as_update(doc)
-    # same struct layout as one insert (only the client id differs)
-    assert byte_size(u) == byte_size(flat_u)
+    assert u == flat_u
 
     # splitting a chunked list (insert and delete in the middle)
     Array.insert(a, 300, "x")

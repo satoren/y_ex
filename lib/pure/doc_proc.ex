@@ -8,15 +8,21 @@ defmodule Yex.Pure.DocProc do
   use GenServer
 
   @idle 5_000
+  # how long a process that nobody uses any more stays, in ms
+  @linger 30_000
 
   alias Yex.LocalDoc
   alias Yex.Pure.{EventBuffer, Store}
 
-  @doc "Starts the process holding `doc` (a LocalDoc or its store)."
-  def start(%Store{} = store), do: start(%LocalDoc{store: store})
+  @doc """
+  Starts the process holding `doc` (a LocalDoc or its store) for `owner`. It stops
+  some time after the owner and every other process that has called it are gone.
+  """
+  def start(doc, owner \\ self())
+  def start(%Store{} = store, owner), do: start(%LocalDoc{store: store}, owner)
 
-  def start(%LocalDoc{} = doc) do
-    {:ok, pid} = GenServer.start(__MODULE__, {doc, self()})
+  def start(%LocalDoc{} = doc, owner) do
+    {:ok, pid} = GenServer.start(__MODULE__, {doc, owner})
     pid
   end
 
@@ -84,16 +90,16 @@ defmodule Yex.Pure.DocProc do
 
   @impl true
   def init({doc, owner}) do
-    Process.monitor(owner)
-    {:ok, put_in(doc.store.host, self())}
+    {:ok, %{doc | store: add_owner(%{doc.store | host: self()}, owner)}}
   end
 
   @impl true
-  # A NIF resource lived as long as something referenced it. A process cannot know that,
-  # so a document process stays alive after its creator exits (known limitation of the
-  # experiment) and only hibernates when idle.
+  # A NIF resource lived as long as something referenced it. A process cannot see who holds
+  # its handle, but a `%Yex.Doc{}` only works through its worker process, so the processes
+  # that call here (the owners) are the ones that can use the document. It stops when it has
+  # had none for a while: a document returned by a task is first used after the task exited.
   def handle_info({:DOWN, mon, :process, pid, _}, doc) do
-    s = drop_owner(doc.store, pid)
+    s = doc.store |> drop_owner(pid) |> drop_parent(pid)
 
     case s.txn do
       %{owner_mon: ^mon} ->
@@ -107,6 +113,16 @@ defmodule Yex.Pure.DocProc do
     end
   end
 
+  # the parent document has replaced this subdocument
+  def handle_info({:release, pid}, doc),
+    do: {:noreply, %{doc | store: drop_owner(doc.store, pid)}, @idle}
+
+  def handle_info(:stop_if_unused, %{store: %{extra: %{owners: owners}}} = doc)
+      when owners == %{} do
+    Yex.Pure.Subdocs.clear_parent(self())
+    {:stop, :normal, doc}
+  end
+
   def handle_info(:timeout, doc), do: {:noreply, doc, :hibernate}
 
   def handle_info(_, doc), do: {:noreply, doc, @idle}
@@ -114,6 +130,7 @@ defmodule Yex.Pure.DocProc do
   @impl true
   def handle_call(msg, {pid, _} = from, doc) do
     Process.put(:yex_pure_caller, pid)
+    doc = %{doc | store: add_owner(doc.store, pid)}
 
     try do
       {r, doc2} = handle(msg, from, doc)
@@ -133,6 +150,23 @@ defmodule Yex.Pure.DocProc do
       else: track_owner(s2, pid, Map.keys(s.subs), Map.keys(ums))
   end
 
+  @doc "Has the calling process receive `:stop_if_unused` in a while; restarts a running wait."
+  def linger do
+    timer = Process.get(:yex_pure_linger)
+    if timer, do: Process.cancel_timer(timer)
+    Process.put(:yex_pure_linger, Process.send_after(self(), :stop_if_unused, @linger))
+  end
+
+  # owners: pid => {monitor, its subscriptions, its undo managers}
+  defp add_owner(%{extra: %{owners: owners}} = s, pid) when is_map_key(owners, pid), do: s
+
+  defp add_owner(s, pid) do
+    owners = Map.get(s.extra, :owners, %{})
+    put_owners(s, Map.put(owners, pid, {Process.monitor(pid), [], []}))
+  end
+
+  defp put_owners(s, owners), do: %{s | extra: Map.put(s.extra, :owners, owners)}
+
   # NIF subscriptions and undo managers were freed with the last term referencing them,
   # usually when the process that made them exited. Approximate that: whatever a call
   # registers belongs to the caller. When the caller goes down its subscriptions are
@@ -144,36 +178,34 @@ defmodule Yex.Pure.DocProc do
     if new_subs == [] and new_ums == [] do
       s
     else
-      owners = Map.get(s.extra, :owners, %{})
-
-      {mon, old_subs, old_ums} =
-        case owners do
-          %{^pid => e} -> e
-          _ -> {Process.monitor(pid), [], []}
-        end
-
-      e = {mon, new_subs ++ old_subs, new_ums ++ old_ums}
-      %{s | extra: Map.put(s.extra, :owners, Map.put(owners, pid, e))}
+      %{^pid => {mon, old_subs, old_ums}} = owners = s.extra.owners
+      put_owners(s, Map.put(owners, pid, {mon, new_subs ++ old_subs, new_ums ++ old_ums}))
     end
   end
+
+  @doc "Tells the document process `pid` that the calling process no longer uses it."
+  def release(pid), do: send(pid, {:release, self()})
 
   defp drop_owner(s, pid) do
-    owners = Map.get(s.extra, :owners, %{})
-
-    case owners do
-      %{^pid => {_mon, subs, ums}} ->
-        s = Yex.Pure.Undo.orphan(s, ums)
-
-        %{
-          s
-          | subs: Map.drop(s.subs, subs),
-            extra: Map.put(s.extra, :owners, Map.delete(owners, pid))
-        }
-
-      _ ->
+    case Map.pop(s.extra.owners, pid) do
+      {nil, _} ->
         s
+
+      {{mon, subs, ums}, owners} ->
+        Process.demonitor(mon, [:flush])
+        if owners == %{}, do: linger()
+        s = Yex.Pure.Undo.orphan(s, ums)
+        put_owners(%{s | subs: Map.drop(s.subs, subs)}, owners)
     end
   end
+
+  # a subdocument outliving its parent goes on as a document of its own
+  defp drop_parent(%{extra: %{parent: {pid, _id}}} = s, pid) do
+    Yex.Pure.Subdocs.clear_parent(self())
+    %{s | extra: Map.delete(s.extra, :parent)}
+  end
+
+  defp drop_parent(s, _pid), do: s
 
   defp handle({:write, ref, fun}, _from, doc) do
     check_lock!(doc, ref)

@@ -344,6 +344,97 @@ defmodule YexXmlTextTest do
                %{insert: "World", attributes: %{"italic" => true, "color" => "red"}}
              ] = prelim.delta
     end
+
+    test "copies an embedded shared type as a prelim", %{
+      xml_text: text,
+      xml_fragment: f
+    } do
+      XmlText.insert(text, 0, "hello")
+      XmlText.insert_embed(text, 2, Yex.MapPrelim.from(%{"type" => "paragraph"}), %{"b" => true})
+      XmlText.insert_attribute(text, "k", "v")
+
+      prelim = XmlText.as_prelim(text)
+
+      assert [
+               %{insert: "he"},
+               %{insert: %Yex.MapPrelim{map: %{"type" => "paragraph"}}, attributes: attributes},
+               %{insert: "llo"}
+             ] = prelim.delta
+
+      assert %{"b" => true} == attributes
+
+      copy = XmlFragment.push_and_get(f, prelim)
+      assert %{"k" => "v"} == XmlText.get_attributes(copy)
+
+      assert [%{insert: "he"}, %{insert: %Yex.Map{} = copied, attributes: ^attributes}, _] =
+               XmlText.to_delta(copy)
+
+      assert %{"type" => "paragraph"} == Yex.Map.to_map(copied)
+
+      # The copy is independent of the original.
+      Yex.Map.set(copied, "type", "changed")
+      assert [_, %{insert: original}, _] = XmlText.to_delta(text)
+      assert %{"type" => "paragraph"} == Yex.Map.to_map(original)
+    end
+
+    test "copies every kind of embedded shared type", %{xml_text: text} do
+      XmlText.insert(text, 0, "hello")
+
+      child = %{
+        XmlTextPrelim.from([%{insert: Yex.MapPrelim.from(%{"cell" => 1})}])
+        | attributes: %{"id" => "c"}
+      }
+
+      embeds = [
+        Yex.MapPrelim.from(%{"flow" => child}),
+        Yex.ArrayPrelim.from([Yex.MapPrelim.from(%{"a" => 1})]),
+        Yex.TextPrelim.from("text"),
+        XmlTextPrelim.from("xml text"),
+        Yex.XmlElementPrelim.new("div", [XmlTextPrelim.from("child")], %{"href" => "x"}),
+        Yex.XmlFragmentPrelim.new([Yex.XmlElementPrelim.empty("p")])
+      ]
+
+      Enum.each(embeds, &XmlText.insert_embed(text, 0, &1))
+
+      prelim = XmlText.as_prelim(text)
+
+      assert [
+               %Yex.XmlFragmentPrelim{},
+               %Yex.XmlElementPrelim{},
+               %XmlTextPrelim{},
+               %Yex.TextPrelim{},
+               %Yex.ArrayPrelim{},
+               %Yex.MapPrelim{
+                 map: %{"flow" => %XmlTextPrelim{delta: [%{insert: %Yex.MapPrelim{}}]}}
+               },
+               "hello"
+             ] = Enum.map(prelim.delta, & &1.insert)
+
+      other = Doc.new()
+      copy = XmlFragment.push_and_get(Doc.get_xml_fragment(other, "xml"), prelim)
+
+      # Copying the copy gives the same prelim, so nothing was lost on the way.
+      assert prelim == XmlText.as_prelim(copy)
+
+      assert [
+               %Yex.XmlFragment{} = fragment,
+               %Yex.XmlElement{} = element,
+               %XmlText{} = xml_text,
+               %Yex.Text{} = plain,
+               %Yex.Array{},
+               %Yex.Map{} = map,
+               "hello"
+             ] = Enum.map(XmlText.to_delta(copy), & &1.insert)
+
+      assert "<p></p>" == XmlFragment.to_string(fragment)
+      assert "<div href=\"x\">child</div>" == Yex.XmlElement.to_string(element)
+      assert "xml text" == XmlText.to_string(xml_text)
+      assert "text" == Yex.Text.to_string(plain)
+      flow = Yex.Map.fetch!(map, "flow")
+      assert %{"id" => "c"} == XmlText.get_attributes(flow)
+      assert [%{insert: %Yex.Map{} = cell}] = XmlText.to_delta(flow)
+      assert %{"cell" => 1.0} == Yex.Map.to_map(cell)
+    end
   end
 
   describe "quote" do

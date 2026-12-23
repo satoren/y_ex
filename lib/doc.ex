@@ -129,7 +129,7 @@ defmodule Yex.Doc do
   """
   @spec new(pid()) :: Yex.Doc.t()
   def new(worker_pid \\ self()) do
-    Yex.Nif.doc_new() |> Map.put(:worker_pid, worker_pid)
+    Yex.Nif.doc_new(worker_pid) |> Map.put(:worker_pid, worker_pid)
   end
 
   @doc """
@@ -142,7 +142,7 @@ defmodule Yex.Doc do
   """
   @spec with_options(Options.t(), pid()) :: Yex.Doc.t()
   def with_options(%Options{} = option, worker_pid \\ self()) do
-    Yex.Nif.doc_with_options(option) |> Map.put(:worker_pid, worker_pid)
+    Yex.Nif.doc_with_options(option, worker_pid) |> Map.put(:worker_pid, worker_pid)
   end
 
   @doc """

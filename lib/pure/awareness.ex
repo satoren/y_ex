@@ -1,11 +1,12 @@
 defmodule Yex.Pure.Awareness do
   @moduledoc false
-  # Port of yrs sync::Awareness. One process per awareness instance.
+  # Port of yrs sync::Awareness. One process per awareness instance; like a document's (see
+  # `Yex.Pure.DocProc`) it stops some time after its creator and all its callers are gone.
   use GenServer
   alias Yex.Pure.{Lib0, Types, DocProc}
 
   def start(client_id) do
-    {:ok, pid} = GenServer.start(__MODULE__, client_id)
+    {:ok, pid} = GenServer.start(__MODULE__, {client_id, self()})
     pid
   end
 
@@ -17,12 +18,32 @@ defmodule Yex.Pure.Awareness do
   end
 
   @impl true
-  def init({client_id, doc}),
-    do: {:ok, %{client_id: client_id, doc: doc, states: %{}, subs: %{}, next: 1}}
+  def init({{client_id, doc}, creator}) do
+    st = %{client_id: client_id, doc: doc, states: %{}, subs: %{}, next: 1, owners: %{}}
+    {:ok, add_owner(st, creator)}
+  end
+
+  defp add_owner(%{owners: owners} = st, pid) when is_map_key(owners, pid), do: st
+
+  defp add_owner(st, pid),
+    do: %{st | owners: Map.put(st.owners, pid, Process.monitor(pid))}
+
+  @impl true
+  def handle_info({:DOWN, _mon, :process, pid, _}, st) do
+    owners = Map.delete(st.owners, pid)
+    if owners == %{}, do: DocProc.linger()
+    {:noreply, %{st | owners: owners}}
+  end
+
+  def handle_info(:stop_if_unused, %{owners: owners} = st) when owners == %{},
+    do: {:stop, :normal, st}
+
+  def handle_info(_, st), do: {:noreply, st}
 
   @impl true
   def handle_call({:run, fun}, {pid, _}, st) do
     Process.put(:yex_pure_caller, pid)
+    st = add_owner(st, pid)
 
     try do
       {r, st2} = fun.(st)
