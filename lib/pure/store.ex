@@ -35,6 +35,8 @@ defmodule Yex.Pure.Store do
             dsx: {%{}, []},
             # client => sorted [{clock, len}] holes left by structs integrated past a gap
             skips: %{},
+            # how many characters were split in two, see marks/2
+            breaks: 0,
             # search markers: bid => [{index, item_id, attrs}], see marker/3
             marks: %{}
 
@@ -107,13 +109,23 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  def marks(%{marks: marks}, bid), do: Map.get(marks, bid, [])
+  @doc """
+  The markers of `bid`, to be put back by insert_marks/6 and the like after an edit. Not
+  if that split a character: its halves are wider than it was, which moves what follows.
+  """
+  def marks(%{breaks: breaks} = s, bid), do: {breaks, marks_list(s, bid)}
+
+  @doc "The markers of `bid` as a list."
+  def marks_list(%{marks: marks}, bid), do: Map.get(marks, bid, [])
+
+  defp held(%{breaks: breaks}, {breaks, list}), do: list
+  defp held(_s, _), do: []
 
   def put_marks(%{marks: marks} = s, bid, []), do: %{s | marks: Map.delete(marks, bid)}
   def put_marks(%{marks: marks} = s, bid, list), do: %{s | marks: Map.put(marks, bid, list)}
 
   def add_marker(%{items: items} = s, bid, {vi, _, _} = m),
-    do: put_marks(s, bid, [m | keep_marks(marks(s, bid), items, vi, @max_marks - 1)])
+    do: put_marks(s, bid, [m | keep_marks(marks_list(s, bid), items, vi, @max_marks - 1)])
 
   defp keep_marks(_, _items, _vi, 0), do: []
   defp keep_marks([], _items, _vi, _n), do: []
@@ -128,7 +140,7 @@ defmodule Yex.Pure.Store do
   is dropped), plus `new` in front when given. One pass, capped.
   """
   def insert_marks(%{items: items} = s, bid, marks, at, n, new) do
-    shifted = shift_ins(marks, items, at, n, @max_marks - 1)
+    shifted = shift_ins(held(s, marks), items, at, n, @max_marks - 1)
     put_marks(s, bid, if(new, do: [new | shifted], else: shifted))
   end
 
@@ -153,7 +165,7 @@ defmodule Yex.Pure.Store do
   `keep_after` false only the ones before `at` stay.
   """
   def delete_marks(%{items: items} = s, bid, marks, at, d, keep_after),
-    do: put_marks(s, bid, shift_del(marks, items, at, d, keep_after, false))
+    do: put_marks(s, bid, shift_del(held(s, marks), items, at, d, keep_after, false))
 
   defp shift_del([], _items, _at, _d, _ka, _seen), do: []
 
@@ -166,6 +178,38 @@ defmodule Yex.Pure.Store do
       true -> [{at, id, a} | shift_del(t, items, at, d, ka, true)]
     end
   end
+
+  @doc """
+  Marks the place `index` (formats `attrs`), right after the struct `left`. The marker goes
+  to `left`, as what follows may get merged into it at commit. `text?`: `index` counts in
+  the document's offset unit rather than in clocks.
+  """
+  def mark_after(s, _bid, nil, _index, _attrs, _text?), do: s
+
+  def mark_after(s, bid, left, index, attrs, text?) do
+    case item(s, left) do
+      # the formats before it are not known
+      itm(content: {:format, _, _}, right: nil) ->
+        s
+
+      itm(content: {:format, _, _}, right: right) when index > 0 ->
+        add_marker(s, bid, {index, right, attrs})
+
+      it ->
+        size =
+          cond do
+            itm(it, :deleted) or not countable?(it) -> 0
+            text? -> Yex.Pure.Text.index_len(s, it)
+            true -> itm(it, :len)
+          end
+
+        if index > size, do: add_marker(s, bid, {index - size, left, attrs}), else: s
+    end
+  end
+
+  @doc "Markers after a change of the formats of `[at, stop]`: the ones outside it stay."
+  def format_marks(s, bid, marks, at, stop),
+    do: put_marks(s, bid, Enum.filter(held(s, marks), fn {vi, _, _} -> vi < at or vi > stop end))
 
   def clear_marks(%{marks: marks} = s, bid) when is_map_key(marks, bid),
     do: %{s | marks: Map.delete(marks, bid)}
@@ -431,6 +475,7 @@ defmodule Yex.Pure.Store do
 
   def split_item(s, itm(id: {c, k}) = left, diff) do
     {lc, rc} = Content.split(itm(left, :content), diff)
+    s = if broken?(itm(left, :content), lc, rc), do: broke(s, itm(left, :parent)), else: s
     lu = Content.ulen(lc)
     ru = Content.ulen(rc)
 
@@ -474,6 +519,16 @@ defmodule Yex.Pure.Store do
 
     s = add_merge(s, itm(right, :id))
     {s, itm(left, :id), itm(right, :id)}
+  end
+
+  defp broken?({:string, u}, {:string, a}, {:string, b}),
+    do: byte_size(u) != byte_size(a) + byte_size(b)
+
+  defp broken?(_, _, _), do: false
+
+  defp broke(s, bid) do
+    s = put_marks(%{s | breaks: s.breaks + 1}, bid, [])
+    if s.txn, do: put_in(s.txn.marks0, Map.delete(s.txn.marks0, bid)), else: s
   end
 
   defp add_struct_raw(s, itm(id: {client, clock} = id) = it) do

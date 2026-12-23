@@ -11,6 +11,8 @@ defmodule Yex.Pure.Txn do
           origin: origin,
           before_state: Store.public_sv(s),
           before_sv: s.sv,
+          # search markers as they were: events find their way with them (Events)
+          marks0: s.marks,
           ds: %{},
           changed: %{},
           merge: [],

@@ -231,6 +231,14 @@ defmodule Yex.Pure.Ops do
   def array_to_list(%LocalDoc{handle: h} = doc, type),
     do: look(doc, type, &Types.list_values(&1, h, &2))
 
+  @doc "`fetch.(doc, type, index)` and the document with a search marker where that was."
+  def fetch_marked(%LocalDoc{store: s} = doc, type, index, fetch) do
+    {s, bid} = open(s, type)
+    at = if index < 0, do: Types.list_length(s, bid) + index, else: index
+    doc = %{doc | store: Types.mark_found(s, bid, at, Types.list_get(s, bid, at))}
+    {fetch.(doc, type, index), doc}
+  end
+
   def array_fetch(%LocalDoc{handle: h} = doc, type, index) when is_integer(index) do
     look(doc, type, fn s, bid ->
       case list_get(s, bid, index) do

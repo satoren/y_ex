@@ -30,6 +30,13 @@ defmodule Yex.Nif do
 
   defp read(%{doc: doc}, txn, fun), do: read(doc, txn, fun)
 
+  # an element of a list, leaving a search marker there
+  defp fetch(%{doc: %{reference: pid} = doc} = type, txn, index, fun) do
+    DocProc.read_marking(pid, txn, fn local ->
+      Ops.fetch_marked(%{local | handle: doc}, type, index, fun)
+    end)
+  end
+
   # fun.(doc) -> {doc, value}
   defp write(%Yex.Doc{reference: pid} = doc, txn, fun) do
     DocProc.write(pid, txn, fn local ->
@@ -291,7 +298,7 @@ defmodule Yex.Nif do
     end)
   end
 
-  def array_get(a, txn, index), do: read(a, txn, &Ops.array_fetch(&1, a, index))
+  def array_get(a, txn, index), do: fetch(a, txn, index, &Ops.array_fetch/3)
 
   def array_delete_range(a, txn, index, length),
     do: edit(a, txn, &Ops.array_delete(&1, a, index, length))
@@ -347,7 +354,7 @@ defmodule Yex.Nif do
     def unquote(:"xml_#{kind}_length")(x, txn), do: read(x, txn, &Ops.xml_length(&1, x))
 
     def unquote(:"xml_#{kind}_get")(x, txn, index),
-      do: read(x, txn, &Ops.xml_fetch(&1, x, index))
+      do: fetch(x, txn, index, &Ops.xml_fetch/3)
 
     def unquote(:"xml_#{kind}_delete_range")(x, txn, index, length),
       do: edit(x, txn, &Ops.xml_delete(&1, x, index, length))

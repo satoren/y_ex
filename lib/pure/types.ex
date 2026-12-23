@@ -362,12 +362,16 @@ defmodule Yex.Pure.Types do
       s
     else
       b = Store.branch(s, bid)
-      {id, rem} = if index == 0, do: {b.start, 0}, else: list_start(s, bid, b, index)
+      {id, rem} = list_from(s, bid, b, index)
       {s, start} = skip_to(s, id, rem)
       marks = Store.marks(s, bid)
-      s = delete_n(s, start, length)
+      {s, next} = delete_n(s, start, length)
       d = total - list_length(s, bid)
-      Store.delete_marks(s, bid, marks, index, d, true)
+      s = Store.delete_marks(s, bid, marks, index, d, true)
+
+      # what followed the range now starts at `index`: the next delete there finds it
+      # without passing the deleted structs again
+      if index > 0 and next != nil, do: Store.add_marker(s, bid, {index, next, nil}), else: s
     end
   end
 
@@ -388,8 +392,9 @@ defmodule Yex.Pure.Types do
     end
   end
 
-  defp delete_n(s, _id, 0), do: s
-  defp delete_n(s, nil, _), do: s
+  # returns {s, id of the struct after the last one deleted}
+  defp delete_n(s, id, 0), do: {s, id}
+  defp delete_n(s, nil, _), do: {s, nil}
 
   defp delete_n(s, id, n) do
     it = Store.item(s, id)
@@ -411,16 +416,34 @@ defmodule Yex.Pure.Types do
     end
   end
 
+  # Like list_start/4, for a walk to the unit at `index` rather than the place before it:
+  # it may also start right at a marker of `index`, past deleted structs.
+  defp list_from(_s, _bid, b, 0), do: {b.start, 0}
+
+  defp list_from(s, bid, b, index) do
+    case Store.markers_around(s, bid, index) do
+      {_, {^index, id, _}} -> {id, 0}
+      _ -> list_start(s, bid, b, index)
+    end
+  end
+
   @doc "Returns {item, offset} for list index or nil."
   def list_get(s, bid, index) do
     b = Store.branch(s, bid)
 
-    cond do
-      index < 0 or b == nil -> nil
-      index == 0 -> get_at(s, b.start, 0)
-      true -> (fn {id, rem} -> get_at(s, id, rem) end).(list_start(s, bid, b, index))
+    if index < 0 or b == nil or index >= b.len do
+      nil
+    else
+      {id, rem} = list_from(s, bid, b, index)
+      get_at(s, id, rem)
     end
   end
+
+  @doc "Remembers where `found`, the result of list_get/3 for `index`, is."
+  def mark_found(s, bid, index, {it, offset}) when index > offset,
+    do: Store.add_marker(s, bid, {index - offset, itm(it, :id), nil})
+
+  def mark_found(s, _bid, _index, _found), do: s
 
   defp get_at(_s, nil, _), do: nil
 
