@@ -1,6 +1,6 @@
 # Yex.LocalDoc (pure backend, no processes): the scenarios of pure_vs_nif.exs that
 # it covers, under the same names so the numbers line up.
-#   mix run benchmark/local_doc.exs
+#   mix run benchmark/local_doc.exs   (Benchee, same output and settings as pure_vs_nif.exs)
 defmodule LocalDocBench do
   alias Yex.LocalDoc, as: L
 
@@ -166,26 +166,59 @@ defmodule LocalDocBench do
       end,
       fn {d2, us} -> Enum.reduce(us, d2, fn u, d -> elem(L.apply_update(d, u), 1) end) end
     )
+
+    run_jobs()
   end
 
-  # Every sample runs in a process of its own, collected after the setup. In one shared
-  # process the garbage collector would also be timed copying whatever earlier samples and
-  # the setup left on the heap, which hits `LocalDoc` hardest as its document lives there.
-  defp measure(name, runs, setup, fun) do
-    sample(setup, fun)
-    times = for _ <- 1..runs, do: sample(setup, fun)
-    IO.puts("#{name}\t#{times |> Enum.sort() |> Enum.at(div(runs, 2))}")
+  # Each call adds a Benchee job and run_jobs/0 runs them all. The setup runs before
+  # every sample, outside the measured time, followed by a garbage collection so that
+  # its garbage is not collected during the sample. Processes that the setup or the
+  # sample started (documents) are killed after it, as samples run one after another
+  # in the same process.
+  defp measure(name, _runs, setup, fun) do
+    job =
+      {fn input -> fun.(input) end,
+       before_each: fn _ ->
+         Process.put(:bench_procs, MapSet.new(Process.list()))
+         input = setup.()
+         :erlang.garbage_collect()
+         input
+       end,
+       after_each: fn _ ->
+         before = Process.get(:bench_procs)
+
+         for pid <- Process.list(),
+             pid != self(),
+             not MapSet.member?(before, pid),
+             do: Process.exit(pid, :kill)
+       end}
+
+    Process.put(:bench_jobs, [{name, job} | Process.get(:bench_jobs, [])])
   end
 
-  defp sample(setup, fun) do
-    fn ->
-      st = setup.()
-      :erlang.garbage_collect()
-      {t, _} = :timer.tc(fun, [st])
-      t
+  # Prints "name<TAB>median_us<TAB>std_dev_percent<TAB>samples" lines, in order.
+  defp run_jobs do
+    jobs = Process.get(:bench_jobs, []) |> Enum.reverse()
+    warmup = String.to_integer(System.get_env("BENCH_WARMUP", "1"))
+    time = String.to_integer(System.get_env("BENCH_TIME", "5"))
+
+    suite =
+      Benchee.run(Elixir.Map.new(jobs),
+        warmup: warmup,
+        time: time,
+        formatters: [],
+        print: [fast_warning: false, configuration: false, benchmarking: false]
+      )
+
+    by_name = Elixir.Map.new(suite.scenarios, &{&1.name, &1.run_time_data.statistics})
+
+    for {name, _} <- jobs do
+      st = by_name[name]
+
+      IO.puts(
+        "#{name}\t#{round(st.median / 1000)}\t#{Float.round(st.std_dev_ratio * 100, 1)}\t#{st.sample_size}"
+      )
     end
-    |> Task.async()
-    |> Task.await(:infinity)
   end
 end
 
