@@ -79,8 +79,26 @@ defmodule LocalDocBench do
       fn u -> L.apply_update(L.new(), u) end
     )
 
+    measure("encode_state_as_update_v2 (large doc)", 7, big_doc, fn d ->
+      L.encode_state_as_update(d, nil, :v2)
+    end)
+
+    measure(
+      "apply_update v2 (large doc, into empty)",
+      7,
+      fn ->
+        {:ok, u} = L.encode_state_as_update(big_doc.(), nil, :v2)
+        u
+      end,
+      fn u -> L.apply_update(L.new(), u, :v2) end
+    )
+
     measure("read: Text.to_string x100 (large doc)", 7, big_doc, fn d ->
       for _ <- 1..100, do: L.Text.to_string(d, text)
+    end)
+
+    measure("read: Map.to_map + Array.to_list x100", 7, big_doc, fn d ->
+      for _ <- 1..100, do: {L.Map.to_map(d, map), L.Array.to_list(d, array)}
     end)
 
     measure(
