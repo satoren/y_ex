@@ -349,11 +349,18 @@ defmodule Yex.DocServerTest do
   test "sync step1 against a doc above the dirty item limit" do
     {:ok, pid} = DocServerTestModule.start_link([])
     server_doc = GenServer.call(pid, :get_doc)
-    map = Doc.get_map(server_doc, "m")
 
-    Doc.transaction(server_doc, fn ->
+    # Built in a doc of this process and sent over in one update: 16k calls into
+    # the server's process can pass the 5 s call timeout on a busy macOS runner.
+    source = Doc.new()
+    map = Doc.get_map(source, "m")
+
+    Doc.transaction(source, fn ->
       for i <- 1..(Yex.Nif.dirty_encode_items() + 1), do: Yex.Map.set(map, "k#{i}", i)
     end)
+
+    {:ok, filled} = Yex.encode_state_as_update(source)
+    :ok = Yex.apply_update(server_doc, filled)
 
     {:ok, sv} = Yex.encode_state_vector(Doc.new())
 
