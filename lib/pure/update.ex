@@ -409,22 +409,16 @@ defmodule Yex.Pure.Update do
   transaction). Structs and deletions that cannot be applied yet are kept as pending.
   """
   def apply(%Store{} = s, structs_by_client, ds) do
-    {queues, had_pending} =
-      case s.pending do
-        nil ->
-          {structs_by_client, false}
+    queues = Map.new(structs_by_client, fn {c, l} -> {c, in_order(l)} end)
 
-        pend ->
-          {Map.merge(pend, structs_by_client, fn _, a, b -> a ++ b end), true}
-      end
-
+    # Pending structs are kept in clock order, so the new ones usually go in front or
+    # behind them whole: re-sorting everything on each update made a stream of updates
+    # arriving in reverse quadratic.
     queues =
-      Map.new(queues, fn {c, l} ->
-        if sorted_no_skip?(l, -1),
-          do: {c, l},
-          else:
-            {c, l |> Enum.reject(&(&1.kind == :skip)) |> Enum.sort_by(fn %{id: {_, k}} -> k end)}
-      end)
+      case s.pending do
+        nil -> queues
+        pend -> Map.merge(pend, queues, fn _, a, b -> join_in_order(a, b) end)
+      end
 
     {s, rest} = integrate_loop(s, queues)
     rest = rest |> Enum.reject(fn {_, l} -> l == [] end) |> Map.new()
@@ -437,9 +431,38 @@ defmodule Yex.Pure.Update do
         pds -> Map.merge(pds, ds, fn _, a, b -> a ++ b end)
       end
 
-    _ = had_pending
     {s, unapplied} = apply_ds(s, all_ds)
     %{s | pending_ds: if(unapplied == %{}, do: nil, else: unapplied)}
+  end
+
+  defp in_order(l) do
+    if sorted_no_skip?(l, -1),
+      do: l,
+      else: l |> Enum.reject(&(&1.kind == :skip)) |> Enum.sort_by(fn %{id: {_, k}} -> k end)
+  end
+
+  # two lists in clock order (no skips) as one
+  defp join_in_order([], b), do: b
+  defp join_in_order(a, []), do: a
+
+  defp join_in_order([%{id: {_, a0}} | _] = a, [%{id: {_, b0}} | _] = b) do
+    %{id: {_, bn}} = List.last(b)
+
+    cond do
+      bn < a0 ->
+        b ++ a
+
+      b0 > last_clock(a) ->
+        a ++ b
+
+      true ->
+        :lists.merge(fn %{id: {_, x}}, %{id: {_, y}} -> x <= y end, a, b)
+    end
+  end
+
+  defp last_clock(a) do
+    %{id: {_, k}} = List.last(a)
+    k
   end
 
   # decoded updates are normally already in clock order with no skips

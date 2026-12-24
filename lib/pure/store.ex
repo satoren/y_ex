@@ -272,11 +272,22 @@ defmodule Yex.Pure.Store do
 
   def add_skip(s, c, k, l) do
     ranges = merge_ranges([{k, l} | Map.get(s.skips, c, [])])
-    %{s | skips: Map.put(s.skips, c, ranges)}
+    %{touch(s, c) | skips: Map.put(s.skips, c, ranges)}
   end
+
+  @doc """
+  Notes that the client's state (or holes) changed in the open transaction, so that a
+  commit looks at those clients alone (Txn.merge_all).
+  """
+  def touch(%{txn: %{touched: t} = txn} = s, c) when not is_map_key(t, c),
+    do: %{s | txn: %{txn | touched: Map.put(t, c, true)}}
+
+  def touch(s, _c), do: s
 
   @doc "Removes `[k, k + l)` from the client's holes."
   def fill_skip(s, c, k, l) do
+    s = touch(s, c)
+
     case s.skips do
       %{^c => ranges} ->
         e = k + l
@@ -390,10 +401,10 @@ defmodule Yex.Pure.Store do
   def add_struct(%{items: items} = s, itm(id: {client, clock} = id, len: len) = it) do
     stop = clock + len
 
-    sv =
+    {s, sv} =
       case s.sv do
-        %{^client => st} = sv when st >= stop -> sv
-        sv -> Map.put(sv, client, stop)
+        %{^client => st} = sv when st >= stop -> {s, sv}
+        sv -> {touch(s, client), Map.put(sv, client, stop)}
       end
 
     # the index holds exactly the keys of `items`, so a known id is already indexed
@@ -655,7 +666,7 @@ defmodule Yex.Pure.Store do
           b = %{b | len: b.len + plen, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
 
           %{
-            s
+            touch(s, c)
             | items: Map.put(s.items, lid, merged),
               sv: Map.put(s.sv, c, stop + plen),
               branches: Map.put(s.branches, bid, b)

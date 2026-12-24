@@ -15,6 +15,8 @@ defmodule Yex.Pure.Txn do
           marks0: s.marks,
           ds: %{},
           changed: %{},
+          # clients whose state or holes changed, see Store.touch/2
+          touched: %{},
           merge: [],
           format_cleanup: MapSet.new(),
           subdocs_added: [],
@@ -142,7 +144,8 @@ defmodule Yex.Pure.Txn do
     s = if ds == %{}, do: s, else: merge_deleted(s, t, ds, after_state)
 
     s =
-      Enum.reduce(after_state, s, fn {client, clock}, s ->
+      Enum.reduce(t.touched, s, fn {client, _}, s ->
+        clock = Map.get(after_state, client, 0)
         before = Map.get(t.before_state, client, 0)
 
         if before == clock do
