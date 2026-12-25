@@ -213,9 +213,37 @@ defmodule Yex.Pure.Store do
     do: put_marks(s, bid, Enum.filter(held(s, marks), fn {vi, _, _} -> vi < at or vi > stop end))
 
   def clear_marks(%{marks: marks} = s, bid) when is_map_key(marks, bid),
-    do: %{s | marks: Map.delete(marks, bid)}
+    do: drop_string(%{s | marks: Map.delete(marks, bid)}, bid)
 
-  def clear_marks(s, _bid), do: s
+  def clear_marks(s, bid), do: drop_string(s, bid)
+
+  # Two caches live in `extra` rather than in fields of their own, as every edit copies the
+  # store several times and each field adds to that:
+  #   strs: bid => the text's string, dropped on any change of it
+  #   dsb: {dsx, v1 binary | nil, v2 binary | nil}, `dsx` encoded (see Update.ds_bin/2)
+
+  @doc "The string kept for the text `bid`, or nil."
+  def kept_string(%{extra: %{strs: %{} = strs}}, bid), do: Map.get(strs, bid)
+  def kept_string(_s, _bid), do: nil
+
+  def keep_string(%{extra: extra} = s, bid, str),
+    do: %{s | extra: Map.put(extra, :strs, extra |> Map.get(:strs, %{}) |> Map.put(bid, str))}
+
+  @doc "Drops the string kept for `bid`, when there is one."
+  def drop_string(%{extra: %{strs: strs} = extra} = s, bid) when is_map_key(strs, bid),
+    do: %{s | extra: %{extra | strs: Map.delete(strs, bid)}}
+
+  def drop_string(s, _bid), do: s
+
+  @doc "`s` with the caches and search markers of `from`, the same document after a read."
+  def keep_caches(%{extra: extra} = s, %{extra: extra, marks: marks}), do: %{s | marks: marks}
+
+  def keep_caches(%{extra: extra} = s, %{extra: from} = s2) do
+    case Map.take(from, [:strs, :dsb]) do
+      none when none == %{} -> %{s | marks: s2.marks}
+      caches -> %{s | marks: s2.marks, extra: Map.merge(extra, caches)}
+    end
+  end
 
   def put_branch(s, bid, b), do: %{s | branches: Map.put(s.branches, bid, b)}
 
@@ -547,6 +575,8 @@ defmodule Yex.Pure.Store do
     do: {s, itm(left, :id), itm(left, :right)}
 
   def split_item(s, itm(id: {c, k}) = left, diff) do
+    # splitting a surrogate pair changes how the text reads: drop its cached string
+    s = drop_string(s, itm(left, :parent))
     {lc, rc} = Content.split(itm(left, :content), diff)
     s = if broken?(itm(left, :content), lc, rc), do: broke(s, itm(left, :parent)), else: s
     lu = Content.ulen(lc)
@@ -736,6 +766,8 @@ defmodule Yex.Pure.Store do
           b = branch(s, bid)
           b = %{b | len: b.len + plen, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
 
+          s = drop_string(s, bid)
+
           %{
             touch(s, c)
             | items: Map.put(s.items, lid, merged),
@@ -872,6 +904,7 @@ defmodule Yex.Pure.Store do
             branches: Map.put(branches, parent, b),
             marks: marks
         }
+        |> drop_string(parent)
         |> integrate_content(it)
         |> add_changed(parent, nil)
 

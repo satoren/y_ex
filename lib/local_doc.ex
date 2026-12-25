@@ -302,11 +302,21 @@ defmodule Yex.LocalDoc do
   defp decode_sv(bin, :v1), do: Decode.guard(fn -> {:ok, elem(Update.decode_sv(bin), 0)} end)
   defp decode_sv(bin, :v2), do: Decode.guard(fn -> {:ok, UpdateV2.decode_sv_framed(bin)} end)
 
+  @doc false
+  # Encodes the delete set once for the updates that follow, see `Yex.Pure.Update.ds_bin/2`.
+  def cache_delete_set(%__MODULE__{store: s} = doc, version),
+    do: %{doc | store: elem(Update.ds_bin(s, version == :v2), 1)}
+
   @doc "Applies an update. The document is unchanged when this returns an error."
   @spec apply_update(t(), binary(), version()) :: {:ok, t()} | {:error, term()}
-  def apply_update(%__MODULE__{} = doc, update, version \\ :v1) do
-    decode = if version == :v2, do: &UpdateV2.decode/1, else: &Update.decode/1
+  def apply_update(%__MODULE__{store: s} = doc, update, version \\ :v1) do
+    case Update.load_into_empty(s, update, version) do
+      {:ok, s} -> {:ok, %{doc | store: s}}
+      :fallback -> integrate_update(doc, update, version)
+    end
+  end
 
+  defp integrate_update(%__MODULE__{} = doc, update, version) do
     Decode.guard(fn ->
       {:ok,
        Ops.write(doc, fn s ->
@@ -318,11 +328,18 @@ defmodule Yex.LocalDoc do
              s
 
            :fallback ->
-             {structs, ds, _rest} = Weak.check_update!(decode.(update))
+             {{structs, ds, _rest}, s} = decode_new(s, update, version)
              Update.apply(s, structs, ds)
          end
        end)}
     end)
+  end
+
+  # a delete set equal to our own is skipped
+  defp decode_new(s, update, version) do
+    {known, s} = if byte_size(update) < 64, do: {"", s}, else: Update.ds_bin(s, version == :v2)
+    decode = if version == :v2, do: &UpdateV2.decode/2, else: &Update.decode/2
+    {Weak.check_update!(decode.(update, known)), s}
   end
 
   @doc "The received structs still waiting for others they depend on, as a v1 update, or nil."

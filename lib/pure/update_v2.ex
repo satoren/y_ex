@@ -8,7 +8,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   import Bitwise
   import Yex.Pure.Item
-  alias Yex.Pure.{Lib0, Content, Update, Store}
+  alias Yex.Pure.{Lib0, Content, Native, Update, Store}
 
   # ================================================================== lib0 signed varint
 
@@ -191,6 +191,25 @@ defmodule Yex.Pure.UpdateV2 do
   def encode_state_as_update(%Store{} = s, remote_sv) do
     specs = Update.client_specs(s, remote_sv)
 
+    ds = Update.store_ds_bin(s, true)
+
+    native =
+      if Update.few?(s, specs) do
+        :fallback
+      else
+        wanted = Update.wanted(s, specs)
+        Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds, wanted)
+      end
+
+    case native do
+      {:ok, bin} -> bin
+      :fallback -> encode_state_as_update_elixir(s, specs, {:encoded, ds})
+    end
+  end
+
+  @doc false
+  # The Elixir encoder: the reference for the NIF, and its fallback.
+  def encode_state_as_update_elixir(s, specs, ds) do
     clients =
       for {c, clock} <- specs, into: %{} do
         # entries are written as they come (see write_struct/2), without an extra pass
@@ -199,11 +218,11 @@ defmodule Yex.Pure.UpdateV2 do
         {c, structs}
       end
 
-    encode_decoded(clients, {:encoded, store_ds(s)}, true)
+    encode_decoded_elixir(clients, ds, true)
   end
 
-  # The store's delete set in one pass over it (see Store.reduce_ds/3).
-  defp store_ds(s) do
+  @doc "The store's delete set (v2) in one pass over it (see Store.reduce_ds/3)."
+  def store_ds(s) do
     entries =
       Store.reduce_ds(s, fn _ -> {<<>>, 0} end, fn {bin, cur}, k, l ->
         {bin |> Update.put_uint(k - cur) |> Update.put_uint(l - 1), k + l}
@@ -247,6 +266,22 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   def encode_decoded(clients, ds, sorted \\ false) do
+    list =
+      clients
+      |> Enum.reject(fn {_, l} -> l == [] end)
+      |> Enum.sort_by(fn {c, _} -> -c end)
+      |> Enum.map(fn {c, structs} ->
+        {c, if(sorted, do: structs, else: Enum.sort_by(structs, fn %{id: {_, k}} -> k end))}
+      end)
+
+    case Native.encode_decoded_v2(list, encode_ds(ds)) do
+      {:ok, bin} -> bin
+      :fallback -> encode_decoded_elixir(list, ds, true)
+    end
+  end
+
+  @doc false
+  def encode_decoded_elixir(clients, ds, sorted \\ false) do
     clients =
       clients
       |> Enum.reject(fn {_, l} -> l == [] end)
@@ -400,6 +435,14 @@ defmodule Yex.Pure.UpdateV2 do
 
   @doc "v2 delete set bytes"
   def encode_ds(ds) do
+    case Native.encode_ds(ds, [], true) do
+      {:ok, bin} -> bin
+      :fallback -> encode_ds_elixir(ds)
+    end
+  end
+
+  @doc false
+  def encode_ds_elixir(ds) do
     [io, :rest] = write_ds(new_enc(), ds)
     IO.iodata_to_binary(io)
   end
@@ -559,7 +602,16 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   @doc "Decodes a v2 update into {structs_by_client, delete_set, rest}. Throws on bad input."
-  def decode(bin) do
+  def decode(bin, known \\ "") do
+    case Native.decode_v2(bin, known) do
+      {:ok, decoded} -> decoded
+      :fallback -> decode_elixir(bin, known)
+    end
+  end
+
+  @doc false
+  # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
+  def decode_elixir(bin, known \\ "") do
     d = new_dec(bin)
     {n, d} = rd_rest(d, &Lib0.read_var_uint/1)
 
@@ -574,7 +626,7 @@ defmodule Yex.Pure.UpdateV2 do
         {Map.update(acc, client, structs, &(&1 ++ structs)), d}
       end)
 
-    {ds, rest} = decode_ds(d.rest)
+    {ds, rest} = decode_ds(d.rest, known)
     {clients, ds, rest}
   end
 
@@ -728,6 +780,13 @@ defmodule Yex.Pure.UpdateV2 do
 
       {Map.update(acc, client, Enum.reverse(ranges), &(&1 ++ Enum.reverse(ranges))), r}
     end)
+  end
+
+  # as Yex.Pure.Update.decode_ds/2
+  defp decode_ds(bin, known) do
+    if known != "" and String.starts_with?(bin, known),
+      do: {%{}, binary_part(bin, byte_size(known), byte_size(bin) - byte_size(known))},
+      else: decode_ds(bin)
   end
 
   @doc "yrs StateVector::encode_v2: the v1 bytes behind the v2 framing (empty columns)."

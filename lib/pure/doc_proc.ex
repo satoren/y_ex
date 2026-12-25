@@ -48,8 +48,11 @@ defmodule Yex.Pure.DocProc do
   @doc "Runs `fun.(doc)`, which returns the reply. Raises like `write/3`."
   def read(pid, txn, fun), do: call(pid, {:read, txn_ref(txn), fun})
 
-  @doc "Like `read/3`, but `fun` returns `{reply, doc}`: that doc's search markers are kept."
-  def read_marking(pid, txn, fun), do: call(pid, {:read_marking, txn_ref(txn), fun})
+  @doc """
+  Like `read/3`, but `fun` returns `{reply, doc}`: the caches and search markers of that doc
+  are kept.
+  """
+  def read_cached(pid, txn, fun), do: call(pid, {:read_cached, txn_ref(txn), fun})
 
   @doc "Like `write/3`, whether or not a transaction is open."
   def any(pid, fun), do: call(pid, {:any, fun})
@@ -220,10 +223,10 @@ defmodule Yex.Pure.DocProc do
     {fun.(doc), doc}
   end
 
-  defp handle({:read_marking, ref, fun}, _from, %{store: s} = doc) do
+  defp handle({:read_cached, ref, fun}, _from, %{store: s} = doc) do
     check_lock!(doc, ref)
-    {r, %{store: %{marks: marks}}} = fun.(doc)
-    {r, %{doc | store: %{s | marks: marks}}}
+    {r, %{store: s2}} = fun.(doc)
+    {r, %{doc | store: Store.keep_caches(s, s2)}}
   end
 
   defp handle({:any, fun}, _from, doc), do: fun.(doc)
