@@ -19,9 +19,13 @@ defmodule Yex.Pure.Awareness do
 
   @impl true
   def init({{client_id, doc}, creator}) do
-    st = %{client_id: client_id, doc: doc, states: %{}, subs: %{}, next: 1, owners: %{}}
-    {:ok, add_owner(st, creator)}
+    {:ok, add_owner(%{new_state(client_id) | doc: doc}, creator)}
   end
+
+  @doc false
+  # The state of an awareness held as a value, outside a process (Yex.LocalDocServer).
+  def new_state(client_id),
+    do: %{client_id: client_id, doc: nil, states: %{}, subs: %{}, next: 1, owners: %{}}
 
   defp add_owner(%{owners: owners} = st, pid) when is_map_key(owners, pid), do: st
 
@@ -165,6 +169,16 @@ defmodule Yex.Pure.Awareness do
   end
 
   def apply_update(st, entries, origin) do
+    {st, change, update} = apply_entries(st, entries)
+    if change, do: deliver_all(st, :awareness_change, change, origin)
+    if update, do: deliver_all(st, :awareness_update, update, origin)
+    st
+  end
+
+  @doc false
+  # The state after `entries`, with the summaries of the change and of the update, each nil
+  # when there is none to report.
+  def apply_entries(st, entries) do
     t = now()
 
     {st, added, updated, changed, removed} =
@@ -199,24 +213,14 @@ defmodule Yex.Pure.Awareness do
       end)
 
     if added != [] or updated != [] or removed != [] do
-      if added != [] or changed != [] or removed != [] do
-        deliver_all(
-          st,
-          :awareness_change,
-          %{added: added, updated: changed, removed: removed},
-          origin
-        )
-      end
+      change =
+        if added != [] or changed != [] or removed != [],
+          do: %{added: added, updated: changed, removed: removed}
 
-      deliver_all(
-        st,
-        :awareness_update,
-        %{added: added, updated: updated, removed: removed},
-        origin
-      )
+      {st, change, %{added: added, updated: updated, removed: removed}}
+    else
+      {st, nil, nil}
     end
-
-    st
   end
 
   def states(st) do

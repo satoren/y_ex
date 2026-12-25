@@ -11,6 +11,7 @@ defmodule Yex.LocalDoc.Text do
   """
 
   alias Yex.LocalDoc
+  alias Yex.LocalDoc.Text.Index
   alias Yex.Pure.Ops
 
   @enforce_keys [:id]
@@ -75,6 +76,29 @@ defmodule Yex.LocalDoc.Text do
   def quote_range(%LocalDoc{} = doc, %__MODULE__{} = text, index, length)
       when is_integer(index) and is_integer(length),
       do: Ops.text_quote(doc, text, index, length)
+
+  @doc """
+  An index of the text as it is in `doc`, for reading many positions of the same
+  document quickly with `slice/3` and `sticky_index/3`. See `Yex.LocalDoc.Text.Index`.
+  """
+  @spec index(LocalDoc.t(), t()) :: Index.t()
+  def index(%LocalDoc{} = doc, %__MODULE__{} = text), do: Ops.text_index(doc, text)
+
+  @doc """
+  The text of `length` units from `from`, through an index made by `index/2`, cut short
+  at the end of the text. Embeds are left out.
+  """
+  @spec slice(Index.t(), non_neg_integer(), non_neg_integer()) :: String.t()
+  def slice(%Index{} = index, from, length)
+      when is_integer(from) and from >= 0 and is_integer(length) and length >= 0,
+      do: Index.slice(index, from, length)
+
+  @doc """
+  `Yex.LocalDoc.sticky_index/4` for the text, through an index made by `index/2`.
+  """
+  @spec sticky_index(Index.t(), integer(), :before | :after) :: Yex.StickyIndex.t()
+  def sticky_index(%Index{} = index, i, assoc) when is_integer(i) and assoc in [:before, :after],
+    do: Ops.text_index_sticky(index, i, assoc)
 
   @spec to_string(LocalDoc.t(), t()) :: String.t()
   def to_string(%LocalDoc{} = doc, %__MODULE__{} = text), do: Ops.text_to_string(doc, text)

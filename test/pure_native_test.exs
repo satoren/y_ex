@@ -20,8 +20,7 @@ defmodule Yex.Pure.NativeTest do
     specs =
       Enum.map(clients, fn {c, _} ->
         clock = max(Elixir.Map.get(sv, c, 0), Store.first_clock(s, c) || 0)
-        lo = with {_, k} <- Store.find_start(s, {c, clock}), do: k, else: (_ -> clock)
-        {c, clock, lo}
+        {c, clock}
       end)
 
     {specs, IO.iodata_to_binary(Update.encode_structs_elixir(s, specs))}
@@ -40,13 +39,20 @@ defmodule Yex.Pure.NativeTest do
 
     for sv <- svs do
       {specs, expected} = elixir_encode(s, sv)
-      assert {:ok, ^expected} = Native.encode_structs(s.items, s.index, specs)
+
+      assert {:ok, ^expected} =
+               Native.encode_structs(s.items, s.index, Update.native_specs(s, specs))
 
       ds = Store.ds_from_store(s)
       expected_v2 = UpdateV2.encode_state_as_update_elixir(s, specs, ds)
 
       assert {:ok, ^expected_v2} =
-               Native.encode_store_v2(s.items, s.index, specs, UpdateV2.encode_ds(ds))
+               Native.encode_store_v2(
+                 s.items,
+                 s.index,
+                 Update.native_specs(s, specs),
+                 UpdateV2.encode_ds(ds)
+               )
     end
   end
 
@@ -224,6 +230,30 @@ defmodule Yex.Pure.NativeTest do
     assert {^structs, ^ds, ^rest} = Update.decode(u1, other1)
   end
 
+  test "a kept text string follows remote edits" do
+    a = Doc.with_options(%Yex.Doc.Options{client_id: 1})
+    b = Doc.with_options(%Yex.Doc.Options{client_id: 2})
+    ta = Doc.get_text(a, "t")
+    tb = Doc.get_text(b, "t")
+    :rand.seed(:exsss, {4, 5, 6})
+
+    for i <- 1..300 do
+      {:ok, sv} = Yex.encode_state_vector(b)
+      len = Text.length(ta)
+
+      case :rand.uniform(4) do
+        1 when len > 5 -> Text.delete(ta, :rand.uniform(len - 3), 2)
+        2 when len > 5 -> Text.format(ta, :rand.uniform(len - 3), 2, %{"b" => i})
+        _ -> Text.insert(ta, :rand.uniform(len + 1) - 1, "<#{i}>")
+      end
+
+      {:ok, u} = Yex.encode_state_as_update(a, sv)
+      :ok = Yex.apply_update(b, u)
+      kept = Text.to_string(tb)
+      assert kept == Text.to_string(ta)
+    end
+  end
+
   test "peers with different deletions converge through apply_update" do
     a = Doc.with_options(%Yex.Doc.Options{client_id: 1})
     b = Doc.with_options(%Yex.Doc.Options{client_id: 2})
@@ -324,9 +354,12 @@ defmodule Yex.Pure.NativeTest do
     Map.set(m, "big", Enum.into(1..40, %{}, &{"key#{&1}", &1}))
     s = store(doc)
     {specs, expected} = elixir_encode(s, %{})
-    assert Native.encode_structs(s.items, s.index, specs) == :fallback
+    assert Native.encode_structs(s.items, s.index, Update.native_specs(s, specs)) == :fallback
     ds_bin = UpdateV2.encode_ds(Store.ds_from_store(s))
-    assert Native.encode_store_v2(s.items, s.index, specs, ds_bin) == :fallback
+
+    assert Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds_bin) ==
+             :fallback
+
     assert IO.iodata_to_binary(Update.encode_structs(s, %{})) == expected
     {:ok, update} = Yex.encode_state_as_update(doc)
     assert_same_decoding(update)

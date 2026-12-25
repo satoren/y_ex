@@ -182,6 +182,7 @@ defmodule Yex.Pure.Text do
   defp update_attrs(attrs, k, nil), do: Map.delete(attrs, k)
   defp update_attrs(attrs, k, v), do: Map.put(attrs, k, v)
 
+  # one struct on; `index` counts what is visible
   def forward(_s, %{right: nil} = pos), do: pos
 
   def forward(s, pos) do
@@ -190,8 +191,9 @@ defmodule Yex.Pure.Text do
     pos =
       if not itm(it, :deleted) do
         case itm(it, :content) do
-          {:string, _} -> %{pos | index: pos.index + itm(it, :len)}
+          {:string, _} -> %{pos | index: pos.index + index_len(s, it)}
           {:embed, _} -> %{pos | index: pos.index + itm(it, :len)}
+          {:type, _, _} -> %{pos | index: pos.index + itm(it, :len)}
           {:format, k, v} -> %{pos | attrs: update_attrs(pos.attrs, k, v)}
           _ -> pos
         end
@@ -229,8 +231,7 @@ defmodule Yex.Pure.Text do
           end
 
         attrs ->
-          {s, _pos, _id} = insert_at(s, bid, pos, {:string, u}, attrs)
-          s
+          s |> insert_marked(bid, pos, {:string, u}, attrs) |> elem(0)
       end
     end
   end
@@ -246,13 +247,23 @@ defmodule Yex.Pure.Text do
 
     case attrs do
       nil ->
+        marks = Store.marks(s, bid)
+        before = length(s, bid)
         {s, _} = Types.create_item(s, bid, pos.left, pos.right, input)
-        s
+        shift_marks(s, bid, marks, pos.index, length(s, bid) - before, nil)
 
       attrs ->
-        {s, _pos, _id} = insert_at(s, bid, pos, input, attrs)
-        s
+        s |> insert_marked(bid, pos, input, attrs) |> elem(0)
     end
+  end
+
+  # insert_at/5, keeping the markers: past the insert the formats are what they were
+  defp insert_marked(s, bid, pos, input, attrs) do
+    marks = Store.marks(s, bid)
+    before = length(s, bid)
+    {s, new_pos, _id} = insert_at(s, bid, pos, input, attrs)
+    s = shift_marks(s, bid, marks, pos.index, length(s, bid) - before, nil)
+    {mark_start(s, bid, pos), new_pos}
   end
 
   defp skip_deleted(_s, %{right: nil} = pos), do: pos
@@ -339,15 +350,7 @@ defmodule Yex.Pure.Text do
 
   def delete(s, bid, index, len) do
     {s, pos} = find_position(s, bid, index)
-    marks = Store.marks(s, bid)
-    at = pos.index
-    before = length(s, bid)
-    {s, _pos, formats_kept} = remove(s, pos, len, bid)
-    d = before - length(s, bid)
-
-    # Markers before the range still hold. Past it they moved back by the deleted
-    # length, unless a format struct went too (their attributes may have changed).
-    Store.delete_marks(s, bid, marks, at, d, formats_kept)
+    s |> remove(pos, len, bid) |> elem(0)
   end
 
   # After a plain text insert of `n` units at `index`: structs past it moved by `n`,
@@ -355,16 +358,23 @@ defmodule Yex.Pure.Text do
   defp shift_marks(s, bid, marks, index, n, new),
     do: Store.insert_marks(s, bid, marks, index, n, if(index > 0, do: new))
 
-  defp remove(s, pos, len) do
-    {s, pos, _} = remove(s, pos, len, nil)
-    {s, pos}
+  defp remove(s, pos, len, bid) do
+    marks = Store.marks(s, bid)
+    before = length(s, bid)
+    {s, new_pos, formats_kept} = remove_range(s, pos, len, bid)
+    d = before - length(s, bid)
+
+    # Markers before the range still hold. Past it they moved back by the deleted
+    # length, unless a format struct went too (their attributes may have changed).
+    s = Store.delete_marks(s, bid, marks, pos.index, d, formats_kept)
+    {mark_start(s, bid, pos), new_pos}
   end
 
-  # The third element tells whether no format struct was deleted (known only with `bid`).
-  defp remove(s, pos, len, bid) do
+  # The third element tells whether no format struct was deleted.
+  defp remove_range(s, pos, len, bid) do
     start = pos.right
     start_attrs = pos.attrs
-    {s, pos, remaining} = remove_loop(s, pos, len)
+    {s, pos, remaining} = remove_loop(s, pos, len, bid)
 
     if remaining > 0 do
       raise ArgumentError, "Index out of bounds"
@@ -372,46 +382,56 @@ defmodule Yex.Pure.Text do
 
     if start != nil do
       # a probe marker: any delete in the branch drops the markers
-      s = if bid, do: Store.put_marks(s, bid, [{-1, nil, nil}]), else: s
+      s = Store.put_marks(s, bid, [{-1, nil, nil}])
       s = clean_format_gap(s, start, pos.right, start_attrs, pos.attrs)
-      {s, pos, bid != nil and Store.marks(s, bid) != []}
+      {s, pos, Store.marks_list(s, bid) != []}
     else
-      {s, pos, bid != nil}
+      {s, pos, true}
     end
   end
 
-  defp remove_loop(s, %{right: nil} = pos, rem), do: {s, pos, rem}
-  defp remove_loop(s, pos, 0), do: {s, pos, 0}
+  # Whole structs are deleted without touching the branch's lengths, which are taken
+  # off once at the end: `taken` is {len, ilen} so far.
+  defp remove_loop(s, pos, remaining, bid), do: remove_loop(s, pos, remaining, bid, {0, 0})
 
-  defp remove_loop(s, pos, remaining) do
+  defp remove_loop(s, %{right: nil} = pos, rem, bid, taken),
+    do: {take_len(s, bid, taken), pos, rem}
+
+  defp remove_loop(s, pos, 0, bid, taken), do: {take_len(s, bid, taken), pos, 0}
+
+  defp remove_loop(s, pos, remaining, bid, {dl, di} = taken) do
     it = Store.item(s, pos.right)
 
-    {s, remaining} =
-      if (not itm(it, :deleted) and match?({k, _} when k in [:string, :embed], itm(it, :content))) or
-           (not itm(it, :deleted) and match?({:type, _, _}, itm(it, :content))) do
-        clen = index_len(s, it)
+    if (not itm(it, :deleted) and
+          match?({k, _} when k in [:string, :embed], itm(it, :content))) or
+         (not itm(it, :deleted) and match?({:type, _, _}, itm(it, :content))) do
+      clen = index_len(s, it)
 
-        {s, remaining} =
-          if remaining < clen do
-            off =
-              case itm(it, :content) do
-                {:string, u} -> block_offset(s, u, remaining)
-                _ -> remaining
-              end
-
-            {s, _, _} = Store.split_item(s, it, off)
-            {s, 0}
-          else
-            {s, remaining - clen}
+      if remaining < clen do
+        off =
+          case itm(it, :content) do
+            {:string, u} -> block_offset(s, u, remaining)
+            _ -> remaining
           end
 
-        {Store.delete(s, itm(it, :id)), remaining}
+        {s, _, _} = Store.split_item(s, it, off)
+        s = Store.delete(s, itm(it, :id))
+        remove_loop(s, forward(s, pos), 0, bid, taken)
       else
-        {s, remaining}
+        s = Store.delete_uncounted(s, it)
+        # what forward/2 does past a deleted struct
+        pos = %{pos | left: pos.right, right: itm(it, :right)}
+        remove_loop(s, pos, remaining - clen, bid, {dl + itm(it, :len), di + clen})
       end
-
-    remove_loop(s, forward(s, pos), remaining)
+    else
+      remove_loop(s, forward(s, pos), remaining, bid, taken)
+    end
   end
+
+  defp take_len(s, _bid, {0, 0}), do: s
+
+  defp take_len(s, bid, {dl, di}),
+    do: Store.update_branch(s, bid, fn b -> %{b | len: b.len - dl, ilen: b.ilen - di} end)
 
   defp clean_format_gap(s, start, end_id, start_attrs, end_attrs) do
     {end_id, end_attrs} = advance_end(s, end_id, end_attrs)
@@ -462,7 +482,19 @@ defmodule Yex.Pure.Text do
     s
   end
 
+  # Formats change only from here to the next visible unit after the range: the markers
+  # before and after that still hold.
   defp insert_format(s, bid, pos, len, attrs) do
+    marks = Store.marks(s, bid)
+    {s, new_pos} = do_insert_format(s, bid, pos, len, attrs)
+    s = Store.format_marks(s, bid, marks, pos.index, new_pos.index)
+    {mark_start(s, bid, pos), new_pos}
+  end
+
+  # where an edit started: the next one is often near
+  defp mark_start(s, bid, pos), do: Store.mark_after(s, bid, pos.left, pos.index, pos.attrs, true)
+
+  defp do_insert_format(s, bid, pos, len, attrs) do
     pos = minimize_attr_changes(s, pos, attrs)
     {s, pos, neg} = insert_attributes(s, bid, pos, attrs)
     {s, pos, neg} = format_loop(s, pos, len, attrs, neg)
@@ -506,7 +538,9 @@ defmodule Yex.Pure.Text do
               end
 
             {s, l, r} = Store.split_item(s, it, off)
-            {s, %{pos | left: l, right: r, index: pos.index + off}, neg}
+
+            {s, %{pos | left: l, right: r, index: pos.index + index_len(s, Store.item(s, l))},
+             neg}
           else
             format_loop(s, forward(s, pos), len - clen, attrs, neg)
           end
@@ -564,11 +598,16 @@ defmodule Yex.Pure.Text do
           acc
 
         {:insert, input, attrs}, {s, pos} ->
-          {s, pos, _} = insert_at(s, bid, pos, input, attrs)
-          {s, pos}
+          insert_marked(s, bid, pos, input, attrs)
 
         {:delete, n}, {s, pos} ->
-          remove(s, pos, n)
+          remove(s, pos, n, bid)
+
+        {:retain, n, attrs}, {s, pos} when attrs == %{} and n > 0 ->
+          # passes over the text only: search markers know the way
+          if pos.index + n <= length(s, bid),
+            do: find_position(s, bid, pos.index + n),
+            else: insert_format(s, bid, pos, n, attrs)
 
         {:retain, n, attrs}, {s, pos} ->
           insert_format(s, bid, pos, n, attrs)

@@ -349,11 +349,18 @@ defmodule Yex.DocServerTest do
   test "sync step1 against a doc above the dirty item limit" do
     {:ok, pid} = DocServerTestModule.start_link([])
     server_doc = GenServer.call(pid, :get_doc)
-    map = Doc.get_map(server_doc, "m")
 
-    Doc.transaction(server_doc, fn ->
+    # Built in a doc of this process and sent over in one update: 16k calls into
+    # the server's process can pass the 5 s call timeout on a busy macOS runner.
+    source = Doc.new()
+    map = Doc.get_map(source, "m")
+
+    Doc.transaction(source, fn ->
       for i <- 1..(Yex.Nif.dirty_encode_items() + 1), do: Yex.Map.set(map, "k#{i}", i)
     end)
+
+    {:ok, filled} = Yex.encode_state_as_update(source)
+    :ok = Yex.apply_update(server_doc, filled)
 
     {:ok, sv} = Yex.encode_state_vector(Doc.new())
 
@@ -1026,8 +1033,8 @@ defmodule Yex.DocServerTest do
         DocServerEventOrderModule.start_link(assigns: %{test_process: self(), init_change: :stop})
 
       assert_receive {:update_v1, :stop}
-      assert_receive {:terminate, :normal}, 1_000
-      assert_receive {:EXIT, ^pid, :normal}, 1_000
+      assert_receive {:terminate, :normal}, 10_000
+      assert_receive {:EXIT, ^pid, :normal}, 10_000
     end
 
     test "failing on termination do not keep the module's terminate from running" do
@@ -1036,7 +1043,7 @@ defmodule Yex.DocServerTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           catch_exit(GenServer.call(pid, :change_with_failing_handler_then_raise))
-          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 1_000
+          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 10_000
         end)
 
       assert log =~ "handler failed"
@@ -1070,7 +1077,7 @@ defmodule Yex.DocServerTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           catch_exit(GenServer.call(pid, :three_changes_then_raise))
-          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 1_000
+          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 10_000
         end)
 
       assert_received {:update_v1, :mark}
@@ -1086,7 +1093,7 @@ defmodule Yex.DocServerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         assert :done = GenServer.call(pid, :failing_change_then_stop)
-        assert_receive {:DOWN, ^ref, :process, ^pid, :requested}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, :requested}, 10_000
       end)
 
       assert_received {:terminate, :requested}
@@ -1104,7 +1111,9 @@ defmodule Yex.DocServerTest do
          fn ->
            for i <- 1..2_500,
                do: Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
-         end}
+         end},
+        # thousands of transactions in one call: slow macOS runners pass the 5 s default
+        60_000
       )
 
       for i <- 1..2_500, do: assert(next_report() == {:update_v1, i})
@@ -1129,10 +1138,13 @@ defmodule Yex.DocServerTest do
                for i <- 1..2_500,
                    do:
                      Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
-             end}
+             end},
+            # thousands of transactions in one call: slow macOS runners pass the 5 s default
+            60_000
           )
 
-          assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 1_000
+          # terminate/2 handles the 2,500 events first: slow runners (OTP 25) need longer
+          assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 10_000
         end)
 
         assert_received {:update_v1, unquote(failing)}
@@ -1155,11 +1167,13 @@ defmodule Yex.DocServerTest do
 
            for i <- 1..3_000,
                do: Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
-         end}
+         end},
+        # thousands of transactions in one call: slow macOS runners pass the 5 s default
+        60_000
       )
 
       assert_receive {:update_v1, :stop}
-      assert_receive {:EXIT, ^pid, :normal}, 1_000
+      assert_receive {:EXIT, ^pid, :normal}, 10_000
       assert_received {:terminate, :normal}
       refute_received {:update_v1, _}
     end
@@ -1171,7 +1185,7 @@ defmodule Yex.DocServerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         Doc.transaction(doc, :bad_extra, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
-        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 10_000
         assert message =~ "bad return from update_v1 handler: {:noreply,"
       end)
     end
@@ -1200,7 +1214,7 @@ defmodule Yex.DocServerTest do
       ExUnit.CaptureLog.capture_log(fn ->
         Doc.transaction(doc, :bad_return, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
         # A crashing process formats its crash report before it exits: give it time.
-        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 10_000
         assert message =~ "bad return from update_v1 handler: :not_a_result"
       end)
     end

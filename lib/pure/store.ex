@@ -8,6 +8,7 @@ defmodule Yex.Pure.Store do
 
   alias Yex.Pure.{ClockIndex, Content}
   import Yex.Pure.Item
+  @compile {:inline, item: 2, touch: 2, countable?: 1, get_state: 2, branch: 2}
 
   defstruct client_id: 0,
             guid: nil,
@@ -37,6 +38,8 @@ defmodule Yex.Pure.Store do
             dsb: nil,
             # client => sorted [{clock, len}] holes left by structs integrated past a gap
             skips: %{},
+            # how many characters were split in two, see marks/2
+            breaks: 0,
             # search markers: bid => [{index, item_id, attrs}], see marker/3
             marks: %{},
             # bid => the text's string, dropped with the markers on any change
@@ -111,13 +114,23 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  def marks(%{marks: marks}, bid), do: Map.get(marks, bid, [])
+  @doc """
+  The markers of `bid`, to be put back by insert_marks/6 and the like after an edit. Not
+  if that split a character: its halves are wider than it was, which moves what follows.
+  """
+  def marks(%{breaks: breaks} = s, bid), do: {breaks, marks_list(s, bid)}
+
+  @doc "The markers of `bid` as a list."
+  def marks_list(%{marks: marks}, bid), do: Map.get(marks, bid, [])
+
+  defp held(%{breaks: breaks}, {breaks, list}), do: list
+  defp held(_s, _), do: []
 
   def put_marks(%{marks: marks} = s, bid, []), do: %{s | marks: Map.delete(marks, bid)}
   def put_marks(%{marks: marks} = s, bid, list), do: %{s | marks: Map.put(marks, bid, list)}
 
   def add_marker(%{items: items} = s, bid, {vi, _, _} = m),
-    do: put_marks(s, bid, [m | keep_marks(marks(s, bid), items, vi, @max_marks - 1)])
+    do: put_marks(s, bid, [m | keep_marks(marks_list(s, bid), items, vi, @max_marks - 1)])
 
   defp keep_marks(_, _items, _vi, 0), do: []
   defp keep_marks([], _items, _vi, _n), do: []
@@ -132,7 +145,7 @@ defmodule Yex.Pure.Store do
   is dropped), plus `new` in front when given. One pass, capped.
   """
   def insert_marks(%{items: items} = s, bid, marks, at, n, new) do
-    shifted = shift_ins(marks, items, at, n, @max_marks - 1)
+    shifted = shift_ins(held(s, marks), items, at, n, @max_marks - 1)
     put_marks(s, bid, if(new, do: [new | shifted], else: shifted))
   end
 
@@ -157,7 +170,7 @@ defmodule Yex.Pure.Store do
   `keep_after` false only the ones before `at` stay.
   """
   def delete_marks(%{items: items} = s, bid, marks, at, d, keep_after),
-    do: put_marks(s, bid, shift_del(marks, items, at, d, keep_after, false))
+    do: put_marks(s, bid, shift_del(held(s, marks), items, at, d, keep_after, false))
 
   defp shift_del([], _items, _at, _d, _ka, _seen), do: []
 
@@ -170,6 +183,38 @@ defmodule Yex.Pure.Store do
       true -> [{at, id, a} | shift_del(t, items, at, d, ka, true)]
     end
   end
+
+  @doc """
+  Marks the place `index` (formats `attrs`), right after the struct `left`. The marker goes
+  to `left`, as what follows may get merged into it at commit. `text?`: `index` counts in
+  the document's offset unit rather than in clocks.
+  """
+  def mark_after(s, _bid, nil, _index, _attrs, _text?), do: s
+
+  def mark_after(s, bid, left, index, attrs, text?) do
+    case item(s, left) do
+      # the formats before it are not known
+      itm(content: {:format, _, _}, right: nil) ->
+        s
+
+      itm(content: {:format, _, _}, right: right) when index > 0 ->
+        add_marker(s, bid, {index, right, attrs})
+
+      it ->
+        size =
+          cond do
+            itm(it, :deleted) or not countable?(it) -> 0
+            text? -> Yex.Pure.Text.index_len(s, it)
+            true -> itm(it, :len)
+          end
+
+        if index > size, do: add_marker(s, bid, {index - size, left, attrs}), else: s
+    end
+  end
+
+  @doc "Markers after a change of the formats of `[at, stop]`: the ones outside it stay."
+  def format_marks(s, bid, marks, at, stop),
+    do: put_marks(s, bid, Enum.filter(held(s, marks), fn {vi, _, _} -> vi < at or vi > stop end))
 
   def clear_marks(%{marks: marks, strs: strs} = s, _bid)
       when map_size(marks) == 0 and map_size(strs) == 0,
@@ -236,11 +281,27 @@ defmodule Yex.Pure.Store do
 
   def add_skip(s, c, k, l) do
     ranges = merge_ranges([{k, l} | Map.get(s.skips, c, [])])
-    %{s | skips: Map.put(s.skips, c, ranges)}
+    %{touch(s, c) | skips: Map.put(s.skips, c, ranges)}
   end
+
+  @doc """
+  Notes that the client's state (or holes) changed in the open transaction, so that a
+  commit looks at those clients alone (Txn.merge_all).
+  """
+  def touch(%{txn: %{touched: t} = txn} = s, c) when not is_map_key(t, c),
+    do: %{s | txn: %{txn | touched: Map.put(t, c, true)}}
+
+  def touch(s, _c), do: s
+
+  defp touched_txn(%{touched: t} = txn, c) when not is_map_key(t, c),
+    do: %{txn | touched: Map.put(t, c, true)}
+
+  defp touched_txn(txn, _c), do: txn
 
   @doc "Removes `[k, k + l)` from the client's holes."
   def fill_skip(s, c, k, l) do
+    s = touch(s, c)
+
     case s.skips do
       %{^c => ranges} ->
         e = k + l
@@ -282,6 +343,32 @@ defmodule Yex.Pure.Store do
   The items come along so that encoding looks each one up only once.
   """
   def client_entries_from(s, c, clock) do
+    stop = Map.get(s.sv, c, 0)
+
+    # structs usually tile the clocks: step from one to the next, fetching each once
+    with true <- clock < stop,
+         {_, k} = id <- find_start(s, {c, clock}),
+         itm(len: len) = it = :erlang.map_get(id, s.items),
+         rest when is_list(rest) <- items_up_to(s.items, c, k + len, stop, []) do
+      [{:item, it, clock - k} | rest]
+    else
+      _ -> client_entries_indexed(s, c, clock)
+    end
+  end
+
+  defp items_up_to(_items, _c, k, stop, acc) when k >= stop, do: :lists.reverse(acc)
+
+  defp items_up_to(items, c, k, stop, acc) do
+    case items do
+      %{{^c, ^k} => itm(len: len) = it} ->
+        items_up_to(items, c, k + len, stop, [{:item, it, 0} | acc])
+
+      _ ->
+        :hole
+    end
+  end
+
+  defp client_entries_indexed(s, c, clock) do
     ids =
       case client_structs_from(s, c, clock) do
         [] ->
@@ -351,18 +438,26 @@ defmodule Yex.Pure.Store do
 
   def put_item(s, itm(id: id) = it), do: %{s | items: Map.put(s.items, id, it)}
 
-  def add_struct(%{items: items} = s, itm(id: {client, clock} = id, len: len) = it) do
+  def add_struct(%{items: items} = s, it) do
+    {items, index, sv, txn, dsx} = struct_fields(s, items, it, false)
+    %{s | items: items, index: index, sv: sv, txn: txn, dsx: dsx}
+  end
+
+  # What adding struct `it` to `items` changes in the store, so callers can write the
+  # store once.
+  # `new?`: the caller knows `items` has no struct at `it`'s id
+  defp struct_fields(s, items, itm(id: {client, clock} = id, len: len) = it, new?) do
     stop = clock + len
 
-    sv =
+    {txn, sv} =
       case s.sv do
-        %{^client => st} = sv when st >= stop -> sv
-        sv -> Map.put(sv, client, stop)
+        %{^client => st} = sv when st >= stop -> {s.txn, sv}
+        sv -> {touched_txn(s.txn, client), Map.put(sv, client, stop)}
       end
 
     # the index holds exactly the keys of `items`, so a known id is already indexed
-    if Map.has_key?(items, id) do
-      %{s | items: Map.put(items, id, it), sv: sv}
+    if not new? and Map.has_key?(items, id) do
+      {Map.put(items, id, it), s.index, sv, txn, s.dsx}
     else
       idx =
         case s.index do
@@ -370,14 +465,14 @@ defmodule Yex.Pure.Store do
           _ -> ClockIndex.new()
         end
 
-      s = if itm(it, :deleted), do: note_deleted(s, client, clock, len), else: s
+      dsx =
+        case s.dsx do
+          {ds, pend} when itm(it, :deleted) and len > 0 -> {ds, [{client, clock, len} | pend]}
+          dsx -> dsx
+        end
 
-      %{
-        s
-        | items: Map.put(items, id, it),
-          index: Map.put(s.index, client, ClockIndex.insert(idx, clock)),
-          sv: sv
-      }
+      {Map.put(items, id, it), Map.put(s.index, client, ClockIndex.insert(idx, clock)), sv, txn,
+       dsx}
     end
   end
 
@@ -411,18 +506,40 @@ defmodule Yex.Pure.Store do
   def client_structs_between(s, client, from, to) do
     with %{^client => idx} <- s.index,
          {_, lo} <- find_start(s, {client, from}) do
-      upper = if to == nil, do: nil, else: to - 1
+      # structs usually tile the clocks: step from one to the next, and ask the index
+      # only past a hole
+      case structs_up_to(s.items, client, lo, to, Map.get(s.sv, client, 0), []) do
+        :hole ->
+          upper = if to == nil, do: nil, else: to - 1
 
-      ClockIndex.fold_desc(idx, upper, [], fn
-        k, acc when k >= lo -> {:cont, [{client, k} | acc]}
-        _, acc -> {:halt, acc}
-      end)
+          ClockIndex.fold_desc(idx, upper, [], fn
+            k, acc when k >= lo -> {:cont, [{client, k} | acc]}
+            _, acc -> {:halt, acc}
+          end)
+
+        ids ->
+          ids
+      end
     else
       _ -> []
     end
   end
 
+  # `stop` is the client's state: no struct starts at or past it
+  defp structs_up_to(_items, _c, k, to, stop, acc) when (to != nil and k >= to) or k >= stop,
+    do: :lists.reverse(acc)
+
+  defp structs_up_to(items, c, k, to, stop, acc) do
+    case items do
+      %{{^c, ^k} => itm(len: len)} -> structs_up_to(items, c, k + len, to, stop, [{c, k} | acc])
+      _ -> :hole
+    end
+  end
+
   @doc "Clock of the client's first struct, or nil."
+  # most clients still have their struct at clock 0 (merges and gc keep it)
+  def first_clock(%{items: items}, client) when is_map_key(items, {client, 0}), do: 0
+
   def first_clock(s, client) do
     case s.index do
       %{^client => idx} -> ClockIndex.min(idx)
@@ -441,6 +558,7 @@ defmodule Yex.Pure.Store do
     # splitting a surrogate pair changes how the text reads: drop its cached string
     s = if map_size(s.strs) > 0, do: %{s | strs: Map.delete(s.strs, itm(left, :parent))}, else: s
     {lc, rc} = Content.split(itm(left, :content), diff)
+    s = if broken?(itm(left, :content), lc, rc), do: broke(s, itm(left, :parent)), else: s
     lu = Content.ulen(lc)
     ru = Content.ulen(rc)
 
@@ -486,6 +604,16 @@ defmodule Yex.Pure.Store do
     {s, itm(left, :id), itm(right, :id)}
   end
 
+  defp broken?({:string, u}, {:string, a}, {:string, b}),
+    do: byte_size(u) != byte_size(a) + byte_size(b)
+
+  defp broken?(_, _, _), do: false
+
+  defp broke(s, bid) do
+    s = put_marks(%{s | breaks: s.breaks + 1}, bid, [])
+    if s.txn, do: put_in(s.txn.marks0, Map.delete(s.txn.marks0, bid)), else: s
+  end
+
   defp add_struct_raw(s, itm(id: {client, clock} = id) = it) do
     idx = Map.get_lazy(s.index, client, &ClockIndex.new/0)
 
@@ -510,6 +638,30 @@ defmodule Yex.Pure.Store do
       it = item(s, start)
       {s, _l, r} = split_item(s, it, k - sk)
       {s, r}
+    end
+  end
+
+  @doc "clean_start/2 that also returns the item: `{s, start_id, item, split?}`."
+  def clean_start_item(%{items: items} = s, id) do
+    case items do
+      %{^id => it} ->
+        {s, id, it, false}
+
+      _ ->
+        {s, sid} = clean_start(s, id)
+        {s, sid, item(s, sid), true}
+    end
+  end
+
+  @doc "clean_end/2 that also returns the item: `{s, start_id, item}`."
+  def clean_end_item(%{items: items} = s, id) do
+    case items do
+      %{^id => itm(len: 1) = it} ->
+        {s, id, it}
+
+      _ ->
+        {s, lid} = clean_end(s, id)
+        {s, lid, item(s, lid)}
     end
   end
 
@@ -540,7 +692,11 @@ defmodule Yex.Pure.Store do
       parent: parent,
       parent_sub: parent_sub,
       content: content,
-      ulen: Content.ulen(content)
+      ulen:
+        case content do
+          {:string, str} -> byte_size(str)
+          _ -> nil
+        end
     )
   end
 
@@ -591,7 +747,7 @@ defmodule Yex.Pure.Store do
           b = %{b | len: b.len + plen, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
 
           %{
-            s
+            touch(s, c)
             | items: Map.put(s.items, lid, merged),
               sv: Map.put(s.sv, c, stop + plen),
               branches: Map.put(s.branches, bid, b),
@@ -656,7 +812,111 @@ defmodule Yex.Pure.Store do
     {add_struct(s, gc), itm(it, :id)}
   end
 
-  def integrate(%{items: items} = s, it, 0) do
+  # A list struct that goes exactly where its left and right neighbours say (no
+  # concurrent struct in between): the usual remote insert. Same result as the general
+  # clause below, with the store written once.
+  def integrate(
+        %{items: items, branches: branches} = s,
+        itm(parent: parent, parent_sub: nil, left: l, right: r) = it,
+        0
+      )
+      when is_map_key(branches, parent) and
+             ((l != nil and is_map_key(items, l)) or (l == nil and r != nil)) do
+    left_it = if l, do: Map.fetch!(items, l)
+    right_it = if r, do: Map.get(items, r)
+    integrate_between(s, it, left_it, right_it, false)
+  end
+
+  def integrate(s, it, 0), do: integrate_general(s, it)
+
+  @doc """
+  `integrate(s, it, 0)` for a new struct whose left and right neighbours the caller
+  has already looked up (`left_it` / `right_it`, the items now at `it`'s left and right
+  ids, nil for none).
+  """
+  def integrate_new(
+        %{branches: branches} = s,
+        itm(parent: parent, parent_sub: nil, left: l, right: r) = it,
+        left_it,
+        right_it
+      )
+      when is_map_key(branches, parent) and (l != nil or r != nil),
+      do: integrate_between(s, it, left_it, right_it, true)
+
+  def integrate_new(s, it, _left_it, _right_it), do: integrate(s, it, 0)
+
+  defp integrate_between(%{branches: branches} = s, it, left_it, right_it, new?) do
+    itm(id: id, parent: parent, right: r) = it
+    b = Map.fetch!(branches, parent)
+
+    if (left_it != nil and itm(left_it, :right) == r) or (left_it == nil and b.start == r) do
+      items = s.items
+
+      items =
+        if left_it, do: Map.put(items, itm(left_it, :id), itm(left_it, right: id)), else: items
+
+      items = if r, do: Map.put(items, r, itm(right_it, left: id)), else: items
+      start = if left_it, do: b.start, else: id
+
+      b =
+        case len_add(s, it) do
+          nil -> %{b | start: start}
+          {l, il} -> %{b | start: start, len: b.len + l, ilen: b.ilen + il}
+        end
+
+      {items, index, sv, txn, dsx} = struct_fields(s, items, it, new?)
+
+      marks =
+        case s.marks do
+          %{^parent => _} = marks -> Map.delete(marks, parent)
+          marks -> marks
+        end
+
+      strs =
+        case s.strs do
+          %{^parent => _} = strs -> Map.delete(strs, parent)
+          strs -> strs
+        end
+
+      s =
+        %{
+          s
+          | items: items,
+            index: index,
+            sv: sv,
+            txn: txn,
+            dsx: dsx,
+            branches: Map.put(branches, parent, b),
+            marks: marks,
+            strs: strs
+        }
+        |> integrate_content(it)
+        |> add_changed(parent, nil)
+
+      parent_deleted =
+        case b.item do
+          nil -> false
+          pid -> itm(item(s, pid), :deleted)
+        end
+
+      {if(parent_deleted, do: delete(s, id), else: s), id}
+    else
+      integrate_general(s, it)
+    end
+  end
+
+  # what a live struct adds to its list's length and index length, nil when nothing
+  defp len_add(_s, itm(deleted: true)), do: nil
+  defp len_add(%{offset_kind: :utf16}, itm(content: {:string, _}, len: l)), do: {l, l}
+
+  defp len_add(_s, itm(content: {:string, _}, len: l, ulen: u)) when is_integer(u),
+    do: {l, u}
+
+  defp len_add(s, it) do
+    if countable?(it), do: {itm(it, :len), Yex.Pure.Text.index_len(s, it)}
+  end
+
+  defp integrate_general(%{items: items} = s, it) do
     parent = itm(it, :parent)
     s = if itm(it, :parent_sub) == nil, do: clear_marks(s, parent), else: s
     b = branch(s, parent)
@@ -889,13 +1149,26 @@ defmodule Yex.Pure.Store do
           s
         end
 
-      {c, k} = itm(it, :id)
-      s = put_item(note_deleted(s, c, k, itm(it, :len)), itm(it, deleted: true))
-      {c, k} = itm(it, :id)
-      s = add_to_ds(s, c, k, itm(it, :len))
-      s = add_changed(s, itm(it, :parent), itm(it, :parent_sub))
-      delete_content(s, it)
+      delete_rest(s, it)
     end
+  end
+
+  @doc """
+  delete/2 for `it`, a visible struct of a list just read, leaving the branch's lengths
+  to the caller, which takes off a whole run of deletions at once.
+  """
+  def delete_uncounted(s, it) do
+    s = clear_marks(s, itm(it, :parent))
+    delete_rest(s, it)
+  end
+
+  defp delete_rest(s, it) do
+    {c, k} = itm(it, :id)
+    len = itm(it, :len)
+    s = put_item(note_deleted(s, c, k, len), itm(it, deleted: true))
+    s = add_to_ds(s, c, k, len)
+    s = add_changed(s, itm(it, :parent), itm(it, :parent_sub))
+    delete_content(s, it)
   end
 
   defp delete_content(s, itm(content: {:type, _, _}, id: id)) do
@@ -1042,6 +1315,68 @@ defmodule Yex.Pure.Store do
       Map.put(acc, c, merged)
     end)
   end
+
+  @doc """
+  Folds the store's delete set without building it: for each client with deletions,
+  in descending client order, calls `put.(acc, clock, len)` for its ranges in clock
+  order (pending deletions merged in on the fly) starting from `client_acc.(client)`,
+  and returns `[{client, count, acc}]`. Encoders use it to write the delete set in one
+  pass: on a fragmented document the set has thousands of ranges, and a read of a
+  `Yex.LocalDoc` cannot keep a folded copy for the next one.
+  """
+  def reduce_ds(%{dsx: {ds, pend}}, client_acc, put) do
+    pend_by =
+      case pend do
+        [] -> %{}
+        _ -> Enum.group_by(pend, &elem(&1, 0), fn {_, k, l} -> {k, l} end)
+      end
+
+    clients = Map.keys(ds) |> Enum.concat(Map.keys(pend_by)) |> Enum.uniq() |> Enum.sort(:desc)
+
+    for c <- clients,
+        {n, acc} = reduce_client_ds(Map.get(ds, c, []), Map.get(pend_by, c), c, client_acc, put),
+        n > 0,
+        do: {c, n, acc}
+  end
+
+  defp reduce_client_ds(old, pend, c, client_acc, put) do
+    added = if pend, do: Enum.sort(pend), else: []
+
+    try do
+      fold_ranges(old, added, nil, 0, client_acc.(c), put)
+    catch
+      # not sorted: a delete set that was never normalized
+      :unsorted -> fold_ranges(merge_ranges(old ++ added), [], nil, 0, client_acc.(c), put)
+    end
+  end
+
+  # Walks two sorted range lists as one, merging overlapping and adjacent ranges; `cur`
+  # is the range being built.
+  defp fold_ranges([{k, l} | a], [{k2, _} | _] = b, cur, n, acc, put) when k <= k2,
+    do: fold_take(k, l, a, b, cur, n, acc, put)
+
+  defp fold_ranges(a, [{k, l} | b], cur, n, acc, put), do: fold_take(k, l, a, b, cur, n, acc, put)
+
+  defp fold_ranges([{k, l} | a], [], cur, n, acc, put),
+    do: fold_take(k, l, a, [], cur, n, acc, put)
+
+  defp fold_ranges([], [], nil, n, acc, _put), do: {n, acc}
+  defp fold_ranges([], [], {ck, cl}, n, acc, put), do: {n + 1, put.(acc, ck, cl)}
+
+  defp fold_take(_k, l, a, b, cur, n, acc, put) when l <= 0,
+    do: fold_ranges(a, b, cur, n, acc, put)
+
+  defp fold_take(k, l, a, b, nil, n, acc, put), do: fold_ranges(a, b, {k, l}, n, acc, put)
+
+  defp fold_take(k, l, a, b, {ck, cl}, n, acc, put) when k >= ck do
+    if k <= ck + cl do
+      fold_ranges(a, b, {ck, max(cl, k + l - ck)}, n, acc, put)
+    else
+      fold_ranges(a, b, {k, l}, n + 1, put.(acc, ck, cl), put)
+    end
+  end
+
+  defp fold_take(_k, _l, _a, _b, _cur, _n, _acc, _put), do: throw(:unsorted)
 
   @doc "Delete set recomputed by walking every struct (reference for ds_from_store/1)."
   def ds_from_walk(%{items: items} = s) do

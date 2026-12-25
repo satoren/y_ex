@@ -10,6 +10,7 @@ defmodule Yex.LocalDoc.Array do
   """
 
   alias Yex.LocalDoc
+  alias Yex.LocalDoc.Array.Index
   alias Yex.Pure.Ops
 
   @enforce_keys [:id]
@@ -56,10 +57,39 @@ defmodule Yex.LocalDoc.Array do
   def fetch(%LocalDoc{} = doc, %__MODULE__{} = array, index) when is_integer(index),
     do: Ops.array_fetch(doc, array, index)
 
-  @doc "Like `fetch/3`, returning the value or `default`."
+  @doc """
+  An index of the array as it is in `doc`, for reading many elements of the same
+  document quickly with `fetch/2` and `get/3`. See `Yex.LocalDoc.Array.Index`.
+  """
+  @spec index(LocalDoc.t(), t()) :: Index.t()
+  def index(%LocalDoc{} = doc, %__MODULE__{} = array), do: Ops.array_index(doc, array)
+
+  @doc "Like `fetch/3`, through an index made by `index/2`."
+  @spec fetch(Index.t(), integer()) :: {:ok, LocalDoc.value()} | :error
+  def fetch(%Index{} = index, i) when is_integer(i), do: Index.fetch(index, i)
+
+  @doc """
+  The value at `index`, or `default` (nil when not given) when out of bounds:
+  `get(doc, array, index)` reads `doc` like `fetch/3`, `get(index, i)` reads an index
+  made by `index/2` like `fetch/2`.
+  """
+  @spec get(Index.t(), integer()) :: LocalDoc.value() | nil
+  def get(%Index{} = index, i), do: get(index, i, nil)
+
+  @spec get(Index.t(), integer(), default) :: LocalDoc.value() | default when default: term()
+  @spec get(LocalDoc.t(), t(), integer()) :: LocalDoc.value() | nil
+  def get(%Index{} = index, i, default) when is_integer(i) do
+    case Index.fetch(index, i) do
+      {:ok, value} -> value
+      :error -> default
+    end
+  end
+
+  def get(%LocalDoc{} = doc, %__MODULE__{} = array, index), do: get(doc, array, index, nil)
+
   @spec get(LocalDoc.t(), t(), integer(), default) :: LocalDoc.value() | default
         when default: term()
-  def get(%LocalDoc{} = doc, %__MODULE__{} = array, index, default \\ nil) do
+  def get(%LocalDoc{} = doc, %__MODULE__{} = array, index, default) do
     case fetch(doc, array, index) do
       {:ok, value} -> value
       :error -> default

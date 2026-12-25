@@ -29,11 +29,18 @@ defmodule Yex.Nif do
 
   defp read(%{doc: doc}, txn, fun), do: read(doc, txn, fun)
 
-  # fun.(doc) -> {value, doc}, of which only the caches are kept
+  # fun.(doc) -> {value, doc}, of which only the caches and search markers are kept
   defp read_cached(%Yex.Doc{reference: pid} = doc, txn, fun),
     do: DocProc.read_cached(pid, txn, fn local -> fun.(%{local | handle: doc}) end)
 
   defp read_cached(%{doc: doc}, txn, fun), do: read_cached(doc, txn, fun)
+
+  # an element of a list, leaving a search marker there
+  defp fetch(%{doc: %{reference: pid} = doc} = type, txn, index, fun) do
+    DocProc.read_cached(pid, txn, fn local ->
+      Ops.fetch_marked(%{local | handle: doc}, type, index, fun)
+    end)
+  end
 
   # fun.(doc) -> {doc, value}
   defp write(%Yex.Doc{reference: pid} = doc, txn, fun) do
@@ -297,7 +304,7 @@ defmodule Yex.Nif do
     end)
   end
 
-  def array_get(a, txn, index), do: read(a, txn, &Ops.array_fetch(&1, a, index))
+  def array_get(a, txn, index), do: fetch(a, txn, index, &Ops.array_fetch/3)
 
   def array_delete_range(a, txn, index, length),
     do: edit(a, txn, &Ops.array_delete(&1, a, index, length))
@@ -353,7 +360,7 @@ defmodule Yex.Nif do
     def unquote(:"xml_#{kind}_length")(x, txn), do: read(x, txn, &Ops.xml_length(&1, x))
 
     def unquote(:"xml_#{kind}_get")(x, txn, index),
-      do: read(x, txn, &Ops.xml_fetch(&1, x, index))
+      do: fetch(x, txn, index, &Ops.xml_fetch/3)
 
     def unquote(:"xml_#{kind}_delete_range")(x, txn, index, length),
       do: edit(x, txn, &Ops.xml_delete(&1, x, index, length))
@@ -630,6 +637,27 @@ defmodule Yex.Nif do
     end
   end
 
+  @doc false
+  # The update of a sync message applied in a transaction of its own with `origin`: one
+  # call to the document's process instead of the three of Yex.Doc.transaction/3 around
+  # apply_sync_update_payload_v1/3.
+  def apply_sync_update_payload_v1_in_transaction(doc, payload, origin) do
+    case Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
+      {:ok, update} ->
+        write(doc, nil, fn local ->
+          local = LocalDoc.begin_transaction(local, origin)
+
+          case LocalDoc.apply_update(local, update) do
+            {:ok, local} -> {LocalDoc.commit_transaction(local), :ok}
+            error -> {LocalDoc.commit_transaction(local), error}
+          end
+        end)
+
+      err ->
+        err
+    end
+  end
+
   def apply_sync_update_payload_v1_dirty(doc, txn, payload),
     do: apply_sync_update_payload_v1(doc, txn, payload)
 
@@ -668,16 +696,26 @@ defmodule Yex.Nif do
     {LocalDoc.encode_state_as_update(local, sv, version), local}
   end
 
-  def encode_diff_and_state_vector_v1(doc, txn, sv, limit),
-    do: read_within(doc, txn, limit, &diff_and_state_vector(&1, sv))
+  def encode_diff_and_state_vector_v1(doc, txn, sv, limit) do
+    read_cached(doc, txn, fn local ->
+      if LocalDoc.clock_sum(local) > limit,
+        do: {:dirty, local},
+        else: diff_and_state_vector(local, sv)
+    end)
+  end
 
   def encode_diff_and_state_vector_v1_dirty(doc, txn, sv),
-    do: read(doc, txn, &diff_and_state_vector(&1, sv))
+    do: read_cached(doc, txn, &diff_and_state_vector(&1, sv))
 
   defp diff_and_state_vector(local, sv) do
-    with {:ok, diff} <- LocalDoc.encode_state_as_update(local, sv),
-         {:ok, local_sv} <- LocalDoc.encode_state_vector(local),
-         do: {:ok, diff, local_sv}
+    {diff, local} = encode_update(local, sv, :v1)
+
+    reply =
+      with {:ok, diff} <- diff,
+           {:ok, local_sv} <- LocalDoc.encode_state_vector(local),
+           do: {:ok, diff, local_sv}
+
+    {reply, local}
   end
 
   def merge_updates_v1(updates) do

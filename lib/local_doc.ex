@@ -144,8 +144,9 @@ defmodule Yex.LocalDoc do
     }
   end
 
+  # a guid only has to be unique, not secret: :rand is several times cheaper than :crypto
   defp uuid do
-    <<a::32, b::16, _::4, c::12, _::2, d::14, e::48>> = :crypto.strong_rand_bytes(16)
+    <<a::32, b::16, _::4, c::12, _::2, d::14, e::48>> = :rand.bytes(16)
     hex = Base.encode16(<<a::32, b::16, 4::4, c::12, 2::2, d::14, e::48>>, case: :lower)
     <<a::binary-8, b::binary-4, c::binary-4, d::binary-4, e::binary-12>> = hex
     <<a::binary, ?-, b::binary, ?-, c::binary, ?-, d::binary, ?-, e::binary>>
@@ -315,20 +316,30 @@ defmodule Yex.LocalDoc do
     end
   end
 
-  defp integrate_update(%__MODULE__{store: s} = doc, update, version) do
-    # a delete set equal to our own is skipped
-    {known, s} = Update.ds_bin(s, version == :v2)
-    doc = %{doc | store: s}
-    decode = if version == :v2, do: &UpdateV2.decode/2, else: &Update.decode/2
-
+  defp integrate_update(%__MODULE__{} = doc, update, version) do
     Decode.guard(fn ->
-      {structs, ds, _rest} = Weak.check_update!(decode.(update, known))
-
       {:ok,
        Ops.write(doc, fn s ->
-         Update.apply(%{s | txn: %{s.txn | local: false}}, structs, ds)
+         s = %{s | txn: %{s.txn | local: false}}
+
+         # a v1 sync message usually goes in as it is read
+         case if(version == :v2, do: :fallback, else: Update.apply_direct(s, update)) do
+           {:ok, s} ->
+             s
+
+           :fallback ->
+             {{structs, ds, _rest}, s} = decode_new(s, update, version)
+             Update.apply(s, structs, ds)
+         end
        end)}
     end)
+  end
+
+  # a delete set equal to our own is skipped
+  defp decode_new(s, update, version) do
+    {known, s} = if byte_size(update) < 64, do: {"", s}, else: Update.ds_bin(s, version == :v2)
+    decode = if version == :v2, do: &UpdateV2.decode/2, else: &Update.decode/2
+    {Weak.check_update!(decode.(update, known)), s}
   end
 
   @doc "The received structs still waiting for others they depend on, as a v1 update, or nil."
