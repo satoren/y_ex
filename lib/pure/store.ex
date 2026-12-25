@@ -405,13 +405,14 @@ defmodule Yex.Pure.Store do
   def put_item(s, itm(id: id) = it), do: %{s | items: Map.put(s.items, id, it)}
 
   def add_struct(%{items: items} = s, it) do
-    {items, index, sv, txn, dsx} = struct_fields(s, items, it)
+    {items, index, sv, txn, dsx} = struct_fields(s, items, it, false)
     %{s | items: items, index: index, sv: sv, txn: txn, dsx: dsx}
   end
 
   # What adding struct `it` to `items` changes in the store, so callers can write the
   # store once.
-  defp struct_fields(s, items, itm(id: {client, clock} = id, len: len) = it) do
+  # `new?`: the caller knows `items` has no struct at `it`'s id
+  defp struct_fields(s, items, itm(id: {client, clock} = id, len: len) = it, new?) do
     stop = clock + len
 
     {txn, sv} =
@@ -421,7 +422,7 @@ defmodule Yex.Pure.Store do
       end
 
     # the index holds exactly the keys of `items`, so a known id is already indexed
-    if Map.has_key?(items, id) do
+    if not new? and Map.has_key?(items, id) do
       {Map.put(items, id, it), s.index, sv, txn, s.dsx}
     else
       idx =
@@ -601,6 +602,30 @@ defmodule Yex.Pure.Store do
     end
   end
 
+  @doc "clean_start/2 that also returns the item: `{s, start_id, item, split?}`."
+  def clean_start_item(%{items: items} = s, id) do
+    case items do
+      %{^id => it} ->
+        {s, id, it, false}
+
+      _ ->
+        {s, sid} = clean_start(s, id)
+        {s, sid, item(s, sid), true}
+    end
+  end
+
+  @doc "clean_end/2 that also returns the item: `{s, start_id, item}`."
+  def clean_end_item(%{items: items} = s, id) do
+    case items do
+      %{^id => itm(len: 1) = it} ->
+        {s, id, it}
+
+      _ ->
+        {s, lid} = clean_end(s, id)
+        {s, lid, item(s, lid)}
+    end
+  end
+
   @doc "Returns {s, start_id} of an item that ends exactly at id."
   def clean_end(s, {_c, k} = id) do
     start = find_start(s, id) || raise "missing struct #{inspect(id)}"
@@ -752,17 +777,45 @@ defmodule Yex.Pure.Store do
   # clause below, with the store written once.
   def integrate(
         %{items: items, branches: branches} = s,
-        itm(id: id, parent: parent, parent_sub: nil, left: l, right: r) = it,
+        itm(parent: parent, parent_sub: nil, left: l, right: r) = it,
         0
       )
       when is_map_key(branches, parent) and
              ((l != nil and is_map_key(items, l)) or (l == nil and r != nil)) do
-    b = Map.fetch!(branches, parent)
     left_it = if l, do: Map.fetch!(items, l)
+    right_it = if r, do: Map.get(items, r)
+    integrate_between(s, it, left_it, right_it, false)
+  end
+
+  def integrate(s, it, 0), do: integrate_general(s, it)
+
+  @doc """
+  `integrate(s, it, 0)` for a new struct whose left and right neighbours the caller
+  has already looked up (`left_it` / `right_it`, the items now at `it`'s left and right
+  ids, nil for none).
+  """
+  def integrate_new(
+        %{branches: branches} = s,
+        itm(parent: parent, parent_sub: nil, left: l, right: r) = it,
+        left_it,
+        right_it
+      )
+      when is_map_key(branches, parent) and (l != nil or r != nil),
+      do: integrate_between(s, it, left_it, right_it, true)
+
+  def integrate_new(s, it, _left_it, _right_it), do: integrate(s, it, 0)
+
+  defp integrate_between(%{branches: branches} = s, it, left_it, right_it, new?) do
+    itm(id: id, parent: parent, right: r) = it
+    b = Map.fetch!(branches, parent)
 
     if (left_it != nil and itm(left_it, :right) == r) or (left_it == nil and b.start == r) do
-      items = if left_it, do: Map.put(items, l, itm(left_it, right: id)), else: items
-      items = if r, do: Map.put(items, r, itm(Map.fetch!(items, r), left: id)), else: items
+      items = s.items
+
+      items =
+        if left_it, do: Map.put(items, itm(left_it, :id), itm(left_it, right: id)), else: items
+
+      items = if r, do: Map.put(items, r, itm(right_it, left: id)), else: items
       start = if left_it, do: b.start, else: id
 
       b =
@@ -771,7 +824,7 @@ defmodule Yex.Pure.Store do
           {l, il} -> %{b | start: start, len: b.len + l, ilen: b.ilen + il}
         end
 
-      {items, index, sv, txn, dsx} = struct_fields(s, items, it)
+      {items, index, sv, txn, dsx} = struct_fields(s, items, it, new?)
 
       marks =
         case s.marks do
@@ -804,8 +857,6 @@ defmodule Yex.Pure.Store do
       integrate_general(s, it)
     end
   end
-
-  def integrate(s, it, 0), do: integrate_general(s, it)
 
   # what a live struct adds to its list's length and index length, nil when nothing
   defp len_add(_s, itm(deleted: true)), do: nil

@@ -755,20 +755,20 @@ defmodule Yex.Pure.Update do
   end
 
   defp integrate_struct(s, st, offset) do
-    {s, left} =
+    {s, left, left_it} =
       case st.origin do
-        nil -> {s, nil}
-        o -> Store.clean_end(s, o)
+        nil -> {s, nil, nil}
+        o -> Store.clean_end_item(s, o)
       end
 
-    {s, right} =
+    {s, right, right_it, split?} =
       case st.right_origin do
-        nil -> {s, nil}
-        ro -> Store.clean_start(s, ro)
+        nil -> {s, nil, nil, false}
+        ro -> Store.clean_start_item(s, ro)
       end
 
-    left_it = left && Store.item(s, left)
-    right_it = right && Store.item(s, right)
+    # a split at the right origin may have changed the left item too
+    left_it = if split? and left, do: Store.item(s, left), else: left_it
 
     {s, parent, parent_sub} =
       cond do
@@ -815,7 +815,13 @@ defmodule Yex.Pure.Update do
         st.len
       )
 
-    {s, _} = Store.integrate(s, it, offset)
+    # the struct is new here (it starts past the state or in a hole) and its neighbours
+    # are at hand
+    {s, _} =
+      if offset == 0,
+        do: Store.integrate_new(s, it, left_it, right_it),
+        else: Store.integrate(s, it, offset)
+
     s
   end
 
