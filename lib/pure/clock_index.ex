@@ -25,7 +25,9 @@ defmodule Yex.Pure.ClockIndex do
     b = k >>> @shift
 
     case buckets do
-      %{^b => list} -> {tree, Map.put(buckets, b, insert_desc(list, k))}
+      # the usual: past the bucket's largest start
+      %{^b => [h | _] = list} when k > h -> {tree, %{buckets | b => [k | list]}}
+      %{^b => list} -> {tree, %{buckets | b => insert_desc(list, k)}}
       _ -> {:gb_trees.insert(-b, true, tree), Map.put(buckets, b, [k])}
     end
   end
