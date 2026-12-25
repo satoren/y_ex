@@ -3,6 +3,8 @@ defmodule Yex.Pure.Txn do
   import Yex.Pure.Item
   alias Yex.Pure.{Store, Update, Events}
 
+  @no_cleanup MapSet.new()
+
   def begin(%Store{} = s, origin, ref) do
     %{
       s
@@ -18,7 +20,7 @@ defmodule Yex.Pure.Txn do
           # clients whose state or holes changed, see Store.touch/2
           touched: %{},
           merge: [],
-          format_cleanup: MapSet.new(),
+          format_cleanup: @no_cleanup,
           subdocs_added: [],
           subdocs_removed: [],
           subdocs_loaded: [],
@@ -55,8 +57,8 @@ defmodule Yex.Pure.Txn do
     changed? = after_state != t.before_state or s.sv != t.before_sv or ds != %{}
 
     # observer events (computed before gc)
-    s = Events.emit(s)
-    s = Yex.Pure.Undo.after_transaction(s)
+    quiet = map_size(s.subs) == 0 and not is_map_key(s.extra, :undo)
+    s = if quiet, do: s, else: s |> Events.emit() |> Yex.Pure.Undo.after_transaction()
 
     # update messages
     update =
@@ -71,7 +73,7 @@ defmodule Yex.Pure.Txn do
     s = %{s | txn: nil}
 
     s =
-      if changed? do
+      if changed? and not quiet do
         cleanup = fn ->
           %Yex.TransactionCleanupEvent{
             before_state: t.before_state,
