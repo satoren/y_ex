@@ -311,11 +311,93 @@ defmodule Yex.Pure.Update do
     specs = client_specs(s, remote_sv)
 
     Enum.reduce(specs, put_uint(<<>>, length(specs)), fn {c, clock}, acc ->
+      case walk_client(s, c, clock) do
+        {n, bin} ->
+          <<acc |> put_uint(n) |> put_uint(c) |> put_uint(clock)::binary, bin::binary>>
+
+        :hole ->
+          entries = Store.client_entries_from(s, c, clock)
+          acc = acc |> put_uint(length(entries)) |> put_uint(c) |> put_uint(clock)
+          put_entries(entries, acc)
+      end
+    end)
+  end
+
+  @doc false
+  # encode_structs/2 without the walk, for tests
+  def encode_structs_general(s, remote_sv) do
+    specs = client_specs(s, remote_sv)
+
+    Enum.reduce(specs, put_uint(<<>>, length(specs)), fn {c, clock}, acc ->
       entries = Store.client_entries_from(s, c, clock)
       acc = acc |> put_uint(length(entries)) |> put_uint(c) |> put_uint(clock)
       put_entries(entries, acc)
     end)
   end
+
+  # The client's structs from `clock` on, written as they are found by stepping from one
+  # to the next by clock (they tile the clocks unless there is a hole: then :hole, and
+  # the caller takes the general path). `{count, bytes}`.
+  defp walk_client(%{items: items} = s, c, clock) do
+    stop = Map.get(s.sv, c, 0)
+
+    case Store.find_start(s, {c, clock}) do
+      {_, k} = id when clock < stop ->
+        itm(len: len) = it = :erlang.map_get(id, items)
+        first = put_item(<<>>, it, clock - k)
+        walk_items(items, c, put_uint(<<>>, c), k + len, stop, first, 1)
+
+      _ ->
+        :hole
+    end
+  end
+
+  defp walk_items(_items, _c, _cb, k, stop, acc, n) when k >= stop, do: {n, acc}
+
+  defp walk_items(items, c, cb, k, stop, acc, n) do
+    case items do
+      %{{^c, ^k} => itm(len: len) = it} ->
+        walk_items(items, c, cb, k + len, stop, put_own_item(acc, it, c, cb), n + 1)
+
+      _ ->
+        :hole
+    end
+  end
+
+  # put_item/3 for a whole item, with the bytes of its own client id at hand: typing makes
+  # mostly strings whose origins are of the same client
+  defp put_own_item(
+         acc,
+         itm(origin: o, right_origin: ro, parent_sub: ps, content: {:string, str}) = it,
+         c,
+         cb
+       )
+       when o != nil or ro != nil do
+    info =
+      4 ||| if(o, do: 0x80, else: 0) ||| if(ro, do: 0x40, else: 0) |||
+        if(ps, do: 0x20, else: 0)
+
+    _ = it
+    acc = <<acc::binary, info>>
+
+    acc =
+      case o do
+        nil -> acc
+        {^c, k} -> put_uint(<<acc::binary, cb::binary>>, k)
+        {oc, k} -> acc |> put_uint(oc) |> put_uint(k)
+      end
+
+    acc =
+      case ro do
+        nil -> acc
+        {^c, k} -> put_uint(<<acc::binary, cb::binary>>, k)
+        {rc, k} -> acc |> put_uint(rc) |> put_uint(k)
+      end
+
+    <<put_uint(acc, byte_size(str))::binary, str::binary>>
+  end
+
+  defp put_own_item(acc, it, _c, _cb), do: put_item(acc, it, 0)
 
   defp put_entries([], acc), do: acc
   defp put_entries([{:item, it, off} | t], acc), do: put_entries(t, put_item(acc, it, off))
