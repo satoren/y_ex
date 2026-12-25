@@ -10,21 +10,28 @@ defmodule Yex.LocalDocServer.State do
         }
 
   @doc "Assigns `key` to `value` in `assigns`."
+  @spec assign(t(), term(), term()) :: t()
   def assign(%__MODULE__{assigns: a} = state, key, value),
     do: %{state | assigns: Map.put(a, key, value)}
+
+  @doc "Assigns each pair of `attrs` (a map or keyword list) in `assigns`."
+  @spec assign(t(), map() | keyword()) :: t()
+  def assign(%__MODULE__{assigns: a} = state, attrs),
+    do: %{state | assigns: Enum.into(attrs, a)}
 end
 
 defmodule Yex.LocalDocServer do
   @moduledoc """
-  Experimental: a `Yex.DocServer` whose process holds the document as a `Yex.LocalDoc`
-  value in its own state, instead of a `Yex.Doc` (a document process of its own).
+  A sync server like `Yex.DocServer`, whose process holds the document as a `Yex.LocalDoc`
+  value in its own state instead of a `Yex.Doc` (a document process of its own).
 
   A message is handled without calling another process: a client's update is applied to
   the value, and the update the transaction made goes straight to `handle_update_v1/3`.
-  The awareness is a value in the state too.
+  The awareness is a value in the state too. That makes a keystroke's update message about
+  twice as fast as with `Yex.DocServer`, and an awareness message about five times.
 
-  It speaks the same y-protocols messages as `Yex.DocServer` and returns the same replies
-  from `process_message_v1/3`. The callbacks differ: they get no `Yex.Doc` or
+  It speaks the same y-protocols messages as `Yex.DocServer` and `process_message_v1/3`
+  returns the same replies. The callbacks differ: they get no `Yex.Doc` or
   `Yex.Awareness`, since the document is `state.doc`.
 
       defmodule MyServer do
@@ -39,36 +46,68 @@ defmodule Yex.LocalDocServer do
           do: {:noreply, state}
       end
 
-  Changes made by the module itself go through `update_doc/3`, which runs the update
-  callback the same way.
+  The module changes the document with `update_doc/3`, and drops the awareness states of a
+  client that left with `remove_awareness_states/3`: both run the callbacks as a client's
+  message would. A callback returning `{:stop, reason, state}` stops the server once the
+  current message is handled; the callbacks after it for that message are skipped.
+
+  Options of `start_link/2` and `start/2`: `:doc_option`, a `Yex.Doc.Options` or a keyword
+  list for `Yex.LocalDoc.new/1`, and `:assigns`.
   """
 
-  alias Yex.LocalDoc
+  alias Yex.{LocalDoc, Sync}
   alias Yex.LocalDocServer.State
   alias Yex.Pure.{Awareness, Decode, Lib0}
 
+  require Logger
+
   @type summary :: %{added: [integer()], updated: [integer()], removed: [integer()]}
+  @type option :: {:doc_option, Yex.Doc.Options.t() | keyword()} | {:assigns, map()}
+  @type callback_result ::
+          {:noreply, State.t()}
+          | {:noreply, State.t(), timeout() | :hibernate}
+          | {:stop, reason :: term(), State.t()}
 
-  @callback init(arg :: term, state :: State.t()) :: {:ok, State.t()} | {:stop, term()}
+  @doc "Sets up the state, as `c:Yex.DocServer.init/2`."
+  @callback init(arg :: term, state :: State.t()) ::
+              {:ok, State.t()} | {:ok, State.t(), timeout() | :hibernate} | {:stop, term()}
+
+  @doc "A transaction changed the document: `update` holds what it changed (v1)."
   @callback handle_update_v1(update :: binary(), origin :: term(), state :: State.t()) ::
-              {:noreply, State.t()}
-  @callback handle_awareness_update(summary(), origin :: term(), state :: State.t()) ::
-              {:noreply, State.t()}
-  @callback handle_awareness_change(summary(), origin :: term(), state :: State.t()) ::
-              {:noreply, State.t()}
-  @callback handle_call(msg :: term, from :: GenServer.from(), state :: State.t()) ::
-              {:reply, term(), State.t()} | {:noreply, State.t()} | {:stop, term(), State.t()}
-  @callback handle_cast(msg :: term, state :: State.t()) ::
-              {:noreply, State.t()} | {:stop, term(), State.t()}
-  @callback handle_info(msg :: term, state :: State.t()) ::
-              {:noreply, State.t()} | {:stop, term(), State.t()}
+              callback_result()
 
-  @optional_callbacks handle_update_v1: 3,
+  @doc "The awareness changed: states were added, changed or removed."
+  @callback handle_awareness_change(summary(), origin :: term(), state :: State.t()) ::
+              callback_result()
+
+  @doc "An awareness update arrived: `updated` also lists states renewed unchanged."
+  @callback handle_awareness_update(summary(), origin :: term(), state :: State.t()) ::
+              callback_result()
+
+  @doc "See `c:GenServer.handle_call/3`."
+  @callback handle_call(msg :: term, from :: GenServer.from(), state :: State.t()) ::
+              {:reply, term(), State.t()}
+              | {:reply, term(), State.t(), timeout() | :hibernate}
+              | {:stop, term(), term(), State.t()}
+              | callback_result()
+
+  @doc "See `c:GenServer.handle_cast/2`."
+  @callback handle_cast(msg :: term, state :: State.t()) :: callback_result()
+
+  @doc "See `c:GenServer.handle_info/2`."
+  @callback handle_info(msg :: term, state :: State.t()) :: callback_result()
+
+  @doc "See `c:GenServer.terminate/2`."
+  @callback terminate(reason :: term(), state :: State.t()) :: term()
+
+  @optional_callbacks init: 2,
+                      handle_update_v1: 3,
                       handle_awareness_update: 3,
                       handle_awareness_change: 3,
                       handle_call: 3,
                       handle_cast: 2,
-                      handle_info: 2
+                      handle_info: 2,
+                      terminate: 2
 
   defmacro __using__(_opts) do
     quote do
@@ -78,10 +117,10 @@ defmodule Yex.LocalDocServer do
         %{id: __MODULE__, start: {__MODULE__, :start_link, [arg]}}
       end
 
-      def start_link(arg, opts \\ []),
+      def start_link(arg \\ [], opts \\ []),
         do: GenServer.start_link(Yex.LocalDocServer, {__MODULE__, arg}, opts)
 
-      def start(arg, opts \\ []),
+      def start(arg \\ [], opts \\ []),
         do: GenServer.start(Yex.LocalDocServer, {__MODULE__, arg}, opts)
 
       def process_message_v1(server, message, origin \\ nil),
@@ -100,67 +139,127 @@ defmodule Yex.LocalDocServer do
   """
   @spec process_message_v1(GenServer.server(), binary(), term()) ::
           :ok | {:ok, [binary()]} | {:error, term()}
-  def process_message_v1(server, <<3>>, _origin), do: GenServer.call(server, :query_awareness)
+  def process_message_v1(server, message, origin \\ nil)
+
+  def process_message_v1(server, <<3>>, _origin), do: GenServer.call(server, {__MODULE__, :aw})
 
   def process_message_v1(server, <<0, 0, payload::binary>>, _origin),
-    do: GenServer.call(server, {:sync_step1, payload})
+    do: GenServer.call(server, {__MODULE__, :step1, payload})
 
   def process_message_v1(server, <<0, tag, payload::binary>>, origin) when tag in [1, 2],
-    do: GenServer.cast(server, {:sync_update, payload, origin})
+    do: GenServer.cast(server, {__MODULE__, :update, payload, origin})
 
   def process_message_v1(server, message, origin) do
-    case Yex.Sync.message_decode(message) do
-      {:ok, {:awareness, update}} -> GenServer.cast(server, {:awareness, update, origin})
+    case Sync.message_decode(message) do
+      {:ok, {:awareness, update}} -> GenServer.cast(server, {__MODULE__, :aw, update, origin})
       {:ok, _} -> {:error, :unknown_message}
       error -> error
     end
   end
 
+  # ------------------------------------------------------------------ module side
+
   @doc """
   Changes the document with `fun` (a LocalDoc in, a LocalDoc out) in one transaction with
-  `origin`, and runs `handle_update_v1/3` with what it changed.
+  `origin`, and runs `handle_update_v1/3` with what it changed. For the module's callbacks.
   """
   @spec update_doc(State.t(), (LocalDoc.t() -> LocalDoc.t()), term()) :: State.t()
   def update_doc(%State{} = state, fun, origin \\ nil) do
     {doc, update} = LocalDoc.transaction_with_update(state.doc, origin, fun)
-    after_update(%{state | doc: doc}, update, origin)
+    run_callback(%{state | doc: doc}, :handle_update_v1, update, origin)
   end
+
+  @doc "The awareness states by client id, as `Yex.Awareness.get_states/1`."
+  @spec awareness_states(State.t()) :: %{integer() => term()}
+  def awareness_states(%State{awareness: nil}), do: %{}
+  def awareness_states(%State{awareness: aw}), do: Awareness.states(aw)
+
+  @doc """
+  Removes the awareness states of `clients`, e.g. of a connection that closed, and runs
+  the awareness callbacks with the change.
+  """
+  @spec remove_awareness_states(State.t(), [integer()], term()) :: State.t()
+  def remove_awareness_states(state, clients, origin \\ nil)
+  def remove_awareness_states(%State{awareness: nil} = state, _clients, _origin), do: state
+
+  def remove_awareness_states(%State{awareness: aw} = state, clients, origin) do
+    {aw, removed} =
+      Enum.reduce(clients, {aw, []}, fn id, {aw, removed} ->
+        case aw.states do
+          %{^id => {clock, ts, data}} when data != nil ->
+            {%{aw | states: Map.put(aw.states, id, {clock + 1, ts, nil})}, [id | removed]}
+
+          _ ->
+            {aw, removed}
+        end
+      end)
+
+    case Enum.reverse(removed) do
+      [] ->
+        %{state | awareness: aw}
+
+      removed ->
+        summary = %{added: [], updated: [], removed: removed}
+
+        %{state | awareness: aw}
+        |> run_callback(:handle_awareness_change, summary, origin)
+        |> run_callback(:handle_awareness_update, summary, origin)
+    end
+  end
+
+  @doc """
+  An awareness message with the states of `clients` (all by default) to send to clients,
+  e.g. after `remove_awareness_states/3`. Nil when the server keeps no awareness.
+  """
+  @spec awareness_message(State.t(), [integer()] | nil) :: binary() | nil
+  def awareness_message(state, clients \\ nil)
+  def awareness_message(%State{awareness: nil}, _clients), do: nil
+
+  def awareness_message(%State{awareness: aw}, clients),
+    do: Sync.message_encode!({:awareness, Awareness.encode_update(aw, clients)})
 
   # ------------------------------------------------------------------ GenServer
 
   use GenServer
-  require Logger
 
   @impl true
   def init({module, arg}) do
-    {doc_opts, assigns} =
-      case arg do
-        opts when is_list(opts) ->
-          {Keyword.get(opts, :doc_option, []), Map.new(Keyword.get(opts, :assigns, []))}
+    opts = if Keyword.keyword?(arg), do: arg, else: []
+    doc = opts |> Keyword.get(:doc_option, []) |> doc_options() |> LocalDoc.new()
 
-        _ ->
-          {[], %{}}
-      end
-
-    doc = LocalDoc.new(doc_opts)
-
+    # the awareness is kept when the module handles it
     awareness =
       if function_exported?(module, :handle_awareness_update, 3) or
            function_exported?(module, :handle_awareness_change, 3),
-         do: %{
-           client_id: LocalDoc.client_id(doc),
-           doc: nil,
-           states: %{},
-           subs: %{},
-           next: 1,
-           owners: %{}
-         }
+         do: Awareness.new_state(LocalDoc.client_id(doc))
 
-    module.init(arg, %State{doc: doc, awareness: awareness, assigns: assigns, module: module})
+    state = %State{
+      doc: doc,
+      awareness: awareness,
+      assigns: Map.new(Keyword.get(opts, :assigns, %{})),
+      module: module
+    }
+
+    result =
+      if function_exported?(module, :init, 2), do: module.init(arg, state), else: {:ok, state}
+
+    case {result, take_stop()} do
+      {{:ok, _state}, {reason, _}} -> {:stop, reason}
+      {{:ok, _state, _extra}, {reason, _}} -> {:stop, reason}
+      {result, _} -> result
+    end
   end
 
+  defp doc_options(%Yex.Doc.Options{} = o) do
+    o
+    |> Map.take([:client_id, :guid, :collection_id, :offset_kind, :skip_gc, :auto_load])
+    |> Enum.reject(fn {_, v} -> v == nil end)
+  end
+
+  defp doc_options(opts) when is_list(opts), do: opts
+
   @impl true
-  def handle_call({:sync_step1, payload}, _from, state) do
+  def handle_call({__MODULE__, :step1, payload}, _from, state) do
     reply =
       with {:ok, sv} <- Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end),
            {:ok, diff} <- LocalDoc.encode_state_as_update(state.doc, sv),
@@ -172,47 +271,60 @@ defmodule Yex.LocalDocServer do
     {:reply, reply, state}
   end
 
-  def handle_call(:query_awareness, _from, %{awareness: nil} = state),
+  def handle_call({__MODULE__, :aw}, _from, %{awareness: nil} = state),
     do: {:reply, {:ok, []}, state}
 
-  def handle_call(:query_awareness, _from, %{awareness: aw} = state) do
-    update = Awareness.encode_update(aw, nil)
-    {:reply, Yex.Nif.sync_messages_encode_v1([{:awareness, update}]), state}
+  def handle_call({__MODULE__, :aw}, _from, state),
+    do: {:reply, {:ok, [awareness_message(state)]}, state}
+
+  def handle_call(msg, from, %{module: m} = state) do
+    if function_exported?(m, :handle_call, 3),
+      do: m.handle_call(msg, from, state) |> settle_call(),
+      else: {:stop, {:bad_call, msg}, state}
   end
 
-  def handle_call(msg, from, %{module: m} = state), do: m.handle_call(msg, from, state)
-
   @impl true
-  def handle_cast({:sync_update, payload, origin}, state) do
+  def handle_cast({__MODULE__, :update, payload, origin}, state) do
     case Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
-      {:ok, update} -> {:noreply, apply_client_update(state, update, origin)}
-      {:error, reason} -> {:noreply, log_failure(state, reason, origin)}
+      {:ok, update} -> state |> apply_client_update(update, origin) |> noreply()
+      {:error, reason} -> state |> log_failure(reason, origin) |> noreply()
     end
   end
 
-  def handle_cast({:awareness, _update, _origin}, %{awareness: nil} = state),
+  def handle_cast({__MODULE__, :aw, _update, _origin}, %{awareness: nil} = state),
     do: {:noreply, state}
 
-  def handle_cast({:awareness, update, origin}, %{awareness: aw, module: m} = state) do
+  def handle_cast({__MODULE__, :aw, update, origin}, %{awareness: aw} = state) do
     case Decode.guard(fn -> {:ok, Awareness.decode_update(update)} end) do
       {:ok, entries} ->
         {aw, change, summary} = Awareness.apply_entries(aw, entries)
-        state = %{state | awareness: aw}
-        state = run_callback(state, m, :handle_awareness_change, change, origin)
-        {:noreply, run_callback(state, m, :handle_awareness_update, summary, origin)}
+
+        %{state | awareness: aw}
+        |> run_callback(:handle_awareness_change, change, origin)
+        |> run_callback(:handle_awareness_update, summary, origin)
+        |> noreply()
 
       {:error, reason} ->
-        {:noreply, log_failure(state, reason, origin)}
+        state |> log_failure(reason, origin) |> noreply()
     end
   end
 
-  def handle_cast(msg, %{module: m} = state), do: m.handle_cast(msg, state)
+  def handle_cast(msg, %{module: m} = state) do
+    if function_exported?(m, :handle_cast, 2),
+      do: m.handle_cast(msg, state) |> settle(),
+      else: {:stop, {:bad_cast, msg}, state}
+  end
 
   @impl true
   def handle_info(msg, %{module: m} = state) do
     if function_exported?(m, :handle_info, 2),
-      do: m.handle_info(msg, state),
+      do: m.handle_info(msg, state) |> settle(),
       else: {:noreply, state}
+  end
+
+  @impl true
+  def terminate(reason, %{module: m} = state) do
+    if function_exported?(m, :terminate, 2), do: m.terminate(reason, state), else: :ok
   end
 
   # ------------------------------------------------------------------ helpers
@@ -225,35 +337,109 @@ defmodule Yex.LocalDocServer do
             doc
 
           {:error, reason} ->
-            Process.put(__MODULE__, reason)
+            Process.put({__MODULE__, :error}, reason)
             doc
         end
       end)
 
     state =
-      case Process.delete(__MODULE__) do
+      case Process.delete({__MODULE__, :error}) do
         nil -> state
         reason -> log_failure(state, reason, origin)
       end
 
-    after_update(%{state | doc: doc}, applied, origin)
+    run_callback(%{state | doc: doc}, :handle_update_v1, applied, origin)
   end
 
-  defp after_update(state, nil, _origin), do: state
+  # Runs a callback of the module, when it has it, in the order the events happened: an
+  # event raised inside a callback (a callback changing the document with update_doc/3) is
+  # queued and handled after the running callback returns, not inside it. Once a callback
+  # asks to stop, the events left are dropped and the server stops when the current
+  # message is handled (see settle/1).
+  defp run_callback(state, _fun, nil, _origin), do: state
 
-  defp after_update(%{module: m} = state, update, origin),
-    do: run_callback(state, m, :handle_update_v1, update, origin)
+  defp run_callback(state, fun, arg, origin) do
+    queue = Process.get({__MODULE__, :queue})
+    Process.put({__MODULE__, :queue}, :queue.in({fun, arg, origin}, queue || :queue.new()))
 
-  defp run_callback(state, _m, _fun, nil, _origin), do: state
+    if queue, do: state, else: drain(state)
+  end
 
-  defp run_callback(state, m, fun, arg, origin) do
-    if function_exported?(m, fun, 3) do
-      {:noreply, state} = apply(m, fun, [arg, origin, state])
-      state
-    else
-      state
+  defp drain(state) do
+    case :queue.out(Process.get({__MODULE__, :queue})) do
+      {:empty, _} ->
+        Process.delete({__MODULE__, :queue})
+        state
+
+      {{:value, {fun, arg, origin}}, rest} ->
+        Process.put({__MODULE__, :queue}, rest)
+
+        try do
+          state |> call_back(fun, arg, origin) |> drain()
+        catch
+          kind, reason ->
+            Process.delete({__MODULE__, :queue})
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
     end
   end
+
+  defp call_back(%{module: m} = state, fun, arg, origin) do
+    cond do
+      Process.get({__MODULE__, :stop}) ->
+        state
+
+      function_exported?(m, fun, 3) ->
+        case apply(m, fun, [arg, origin, state]) do
+          {:noreply, state} ->
+            state
+
+          {:noreply, state, extra} ->
+            Process.put({__MODULE__, :extra}, extra)
+            state
+
+          {:stop, reason, state} ->
+            Process.put({__MODULE__, :stop}, {reason, state})
+            state
+
+          other ->
+            raise "#{inspect(m)}: bad return from #{fun}/3: #{inspect(other)}"
+        end
+
+      true ->
+        state
+    end
+  end
+
+  defp take_stop do
+    Process.delete({__MODULE__, :extra})
+    Process.delete({__MODULE__, :stop})
+  end
+
+  defp noreply(state), do: settle({:noreply, state})
+
+  # A stop asked by a callback wins; else the last timeout or :hibernate given.
+  defp settle(result) do
+    extra = Process.delete({__MODULE__, :extra})
+
+    case {Process.delete({__MODULE__, :stop}), result} do
+      {{reason, _}, {:noreply, state}} -> {:stop, reason, state}
+      {{reason, _}, {:noreply, state, _}} -> {:stop, reason, state}
+      {_, {:noreply, state}} when extra != nil -> {:noreply, state, extra}
+      {_, result} -> result
+    end
+  end
+
+  defp settle_call({:reply, reply, state}), do: reply_with(reply, settle({:noreply, state}))
+
+  defp settle_call({:reply, reply, state, extra}),
+    do: reply_with(reply, settle({:noreply, state, extra}))
+
+  defp settle_call(other), do: settle(other)
+
+  defp reply_with(reply, {:noreply, state}), do: {:reply, reply, state}
+  defp reply_with(reply, {:noreply, state, extra}), do: {:reply, reply, state, extra}
+  defp reply_with(reply, {:stop, reason, state}), do: {:stop, reason, reply, state}
 
   defp log_failure(state, reason, origin) do
     Logger.warning(

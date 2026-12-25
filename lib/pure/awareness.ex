@@ -19,9 +19,13 @@ defmodule Yex.Pure.Awareness do
 
   @impl true
   def init({{client_id, doc}, creator}) do
-    st = %{client_id: client_id, doc: doc, states: %{}, subs: %{}, next: 1, owners: %{}}
-    {:ok, add_owner(st, creator)}
+    {:ok, add_owner(%{new_state(client_id) | doc: doc}, creator)}
   end
+
+  @doc false
+  # The state of an awareness held as a value, outside a process (Yex.LocalDocServer).
+  def new_state(client_id),
+    do: %{client_id: client_id, doc: nil, states: %{}, subs: %{}, next: 1, owners: %{}}
 
   defp add_owner(%{owners: owners} = st, pid) when is_map_key(owners, pid), do: st
 
