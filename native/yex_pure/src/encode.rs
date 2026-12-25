@@ -3,7 +3,7 @@
 
 use crate::any;
 use crate::atoms;
-use crate::decode::wrap;
+use crate::decode::{timed, wrap};
 use crate::item;
 use crate::json;
 use crate::writer;
@@ -21,7 +21,7 @@ fn encode_structs_v1<'a>(
     index: Term<'a>,
     clients: Vec<(u64, u64, u64)>,
 ) -> Term<'a> {
-    wrap(env, encode(env, items, index, &clients))
+    timed(env, || encode(env, items, index, &clients))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]

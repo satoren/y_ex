@@ -9,7 +9,7 @@
 
 use crate::any;
 use crate::atoms;
-use crate::decode::wrap;
+use crate::decode::{timed, wrap};
 use crate::encode::byte_at16;
 use crate::json;
 use crate::reader::{clock_end, utf16_len, Reader, MAX_DEPTH};
@@ -1278,10 +1278,9 @@ fn load_update_v1<'a>(
     utf16: bool,
     skip_gc: bool,
 ) -> Term<'a> {
-    wrap(
-        env,
-        decode(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
-    )
+    timed(env, || {
+        decode(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc))
+    })
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -1306,10 +1305,9 @@ fn load_update_v2<'a>(
     utf16: bool,
     skip_gc: bool,
 ) -> Term<'a> {
-    wrap(
-        env,
-        decode_v2(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc)),
-    )
+    timed(env, || {
+        decode_v2(env, &bin).and_then(|d| load(env, &bin, d, &roots, utf16, skip_gc))
+    })
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]

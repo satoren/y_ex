@@ -34,14 +34,14 @@ defmodule Yex.Pure.Text do
   end
 
   def to_string(s, bid) do
-    start =
+    {start, len} =
       case Store.branch(s, bid) do
-        nil -> nil
-        b -> b.start
+        nil -> {nil, 0}
+        b -> {b.start, b.len}
       end
 
     raw =
-      case Yex.Pure.Native.text_string(s.items, start) do
+      case Yex.Pure.Native.text_string(s.items, start, len) do
         {:ok, bin} -> bin
         :fallback -> collect_str(s, start, []) |> IO.iodata_to_binary()
       end

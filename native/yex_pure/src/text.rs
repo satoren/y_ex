@@ -5,14 +5,14 @@
 //! iteration through the NIF API is slower than a lookup per struct.)
 
 use crate::atoms;
-use crate::decode::wrap;
+use crate::decode::{timed, wrap};
 use crate::item;
 use crate::{Fallback, R};
 use rustler::{Binary, Encoder, Env, OwnedBinary, Term};
 
 #[rustler::nif]
 fn text_string_nif<'a>(env: Env<'a>, items: Term<'a>, start: Term<'a>) -> Term<'a> {
-    wrap(env, run(env, items, start))
+    timed(env, || run(env, items, start))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]

@@ -3,7 +3,7 @@
 
 use crate::any::{self, sub};
 use crate::atoms;
-use crate::decode::wrap;
+use crate::decode::{timed, wrap};
 use crate::encode::{byte_at16, client_structs, content_ref};
 use crate::item;
 use crate::json;
@@ -298,7 +298,7 @@ impl<'a, 'b> Dec<'a, 'b> {
 /// `known`: as for decode_update_v1, the receiver's own encoded (v2) delete set.
 #[rustler::nif]
 fn decode_update_v2<'a>(env: Env<'a>, bin: Binary<'a>, known: Binary<'a>) -> Term<'a> {
-    wrap(env, decode(env, &bin, known.as_slice()))
+    timed(env, || decode(env, &bin, known.as_slice()))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -886,10 +886,9 @@ fn encode_store_v2_nif<'a>(
     clients: Vec<(u64, u64, u64)>,
     ds: Binary<'a>,
 ) -> Term<'a> {
-    wrap(
-        env,
-        encode_store(env, items, index, &clients, ds.as_slice()),
-    )
+    timed(env, || {
+        encode_store(env, items, index, &clients, ds.as_slice())
+    })
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -965,7 +964,7 @@ fn encode_decoded_v2_nif<'a>(
     clients: Vec<(u64, Vec<Term<'a>>)>,
     ds: Binary<'a>,
 ) -> Term<'a> {
-    wrap(env, encode_decoded(env, &clients, ds.as_slice()))
+    timed(env, || encode_decoded(env, &clients, ds.as_slice()))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]

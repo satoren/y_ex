@@ -194,9 +194,12 @@ defmodule Yex.Pure.UpdateV2 do
     ds = Update.store_ds_bin(s, true)
 
     native =
-      if Update.few?(s, specs),
-        do: :fallback,
-        else: Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds)
+      if Update.few?(s, specs) do
+        :fallback
+      else
+        clocks = Update.clocks(s, specs)
+        Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds, clocks)
+      end
 
     case native do
       {:ok, bin} -> bin

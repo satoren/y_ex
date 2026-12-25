@@ -5,21 +5,36 @@ use crate::atoms;
 use crate::json;
 use crate::reader::{clock_end, utf16_len, Reader};
 use crate::{Fallback, R};
+use rustler::schedule::consume_timeslice;
 use rustler::types::tuple::make_tuple;
 use rustler::{Binary, Encoder, Env, Term};
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// `known`: the receiver's own encoded delete set (or empty). A sender's delete set
 /// that is byte for byte the same deletes nothing new, so it is skipped undecoded
 /// and returned as an empty map.
 #[rustler::nif]
 fn decode_update_v1<'a>(env: Env<'a>, bin: Binary<'a>, known: Binary<'a>) -> Term<'a> {
-    wrap(env, decode(env, &bin, known.as_slice()))
+    timed(env, || decode(env, &bin, known.as_slice()))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn decode_update_v1_dirty<'a>(env: Env<'a>, bin: Binary<'a>, known: Binary<'a>) -> Term<'a> {
     wrap(env, decode(env, &bin, known.as_slice()))
+}
+
+/// `wrap` for the variants on a normal scheduler, which also tells it how much of the
+/// process's time slice (about 1 ms) the call took: otherwise a process calling several
+/// in a row counts as having done next to nothing and holds the scheduler all along.
+pub fn timed<'a>(env: Env<'a>, f: impl FnOnce() -> R<Term<'a>>) -> Term<'a> {
+    let start = Instant::now();
+    let r = wrap(env, f());
+    let percent = start.elapsed().as_micros() / 10;
+    if percent > 0 {
+        consume_timeslice(env, percent.min(100) as i32);
+    }
+    r
 }
 
 pub fn wrap<'a>(env: Env<'a>, r: R<Term<'a>>) -> Term<'a> {

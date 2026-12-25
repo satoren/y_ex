@@ -1,7 +1,7 @@
 //! Delete set encoding (v1 and v2 layouts), mirroring `Yex.Pure.Update.encode_ds/1`
 //! and `Yex.Pure.UpdateV2.encode_ds/1`.
 
-use crate::decode::wrap;
+use crate::decode::{timed, wrap};
 use crate::writer;
 use crate::{Fallback, R};
 use rustler::types::map::MapIterator;
@@ -10,7 +10,17 @@ use rustler::{Encoder, Env, OwnedBinary, Term};
 /// `ds`: `%{client => [{clock, len}]}`; `pend`: more ranges as `[{client, clock, len}]`
 /// (the store's not yet folded deletions).
 #[rustler::nif]
-fn encode_ds<'a>(env: Env<'a>, ds: Term<'a>, pend: Vec<(u64, u64, u64)>, v2: bool) -> Term<'a> {
+fn encode_ds_nif<'a>(env: Env<'a>, ds: Term<'a>, pend: Vec<(u64, u64, u64)>, v2: bool) -> Term<'a> {
+    timed(env, || encode(env, ds, &pend, v2))
+}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn encode_ds_dirty<'a>(
+    env: Env<'a>,
+    ds: Term<'a>,
+    pend: Vec<(u64, u64, u64)>,
+    v2: bool,
+) -> Term<'a> {
     wrap(env, encode(env, ds, &pend, v2))
 }
 

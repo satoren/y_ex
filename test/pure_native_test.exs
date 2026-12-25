@@ -41,7 +41,7 @@ defmodule Yex.Pure.NativeTest do
       {specs, expected} = elixir_encode(s, sv)
 
       assert {:ok, ^expected} =
-               Native.encode_structs(s.items, s.index, Update.native_specs(s, specs))
+               Native.encode_structs(s.items, s.index, Update.native_specs(s, specs), 0)
 
       ds = Store.ds_from_store(s)
       expected_v2 = UpdateV2.encode_state_as_update_elixir(s, specs, ds)
@@ -51,7 +51,8 @@ defmodule Yex.Pure.NativeTest do
                  s.items,
                  s.index,
                  Update.native_specs(s, specs),
-                 UpdateV2.encode_ds(ds)
+                 UpdateV2.encode_ds(ds),
+                 0
                )
     end
   end
@@ -230,6 +231,20 @@ defmodule Yex.Pure.NativeTest do
     assert {^structs, ^ds, ^rest} = Update.decode(u1, other1)
   end
 
+  test "both schedulers' variants of the delete set encoder give the same bytes" do
+    ds = %{7 => for(i <- 0..6_000, do: {i * 3, 1}), 9 => [{0, 4}]}
+    pend = [{7, 1, 1}, {8, 5, 2}]
+
+    for v2 <- [false, true] do
+      assert {:ok, bin} = Native.encode_ds_nif(ds, pend, v2)
+      assert {:ok, ^bin} = Native.encode_ds_dirty(ds, pend, v2)
+      assert {:ok, ^bin} = Native.encode_ds(ds, pend, v2)
+    end
+
+    assert {:ok, bin} = Native.encode_ds(ds, [], false)
+    assert bin == IO.iodata_to_binary(Update.encode_ds(ds))
+  end
+
   test "a kept text string follows remote edits" do
     a = Doc.with_options(%Yex.Doc.Options{client_id: 1})
     b = Doc.with_options(%Yex.Doc.Options{client_id: 2})
@@ -304,7 +319,7 @@ defmodule Yex.Pure.NativeTest do
     end
 
     expected = walk.(walk, Store.branch(s, bid).start, "")
-    assert {:ok, ^expected} = Native.text_string(s.items, Store.branch(s, bid).start)
+    assert {:ok, ^expected} = Native.text_string(s.items, Store.branch(s, bid).start, 0)
     assert Yex.Pure.Text.to_string(s, bid) == Yex.Pure.Content.to_utf8(expected)
   end
 
@@ -354,10 +369,10 @@ defmodule Yex.Pure.NativeTest do
     Map.set(m, "big", Enum.into(1..40, %{}, &{"key#{&1}", &1}))
     s = store(doc)
     {specs, expected} = elixir_encode(s, %{})
-    assert Native.encode_structs(s.items, s.index, Update.native_specs(s, specs)) == :fallback
+    assert Native.encode_structs(s.items, s.index, Update.native_specs(s, specs), 0) == :fallback
     ds_bin = UpdateV2.encode_ds(Store.ds_from_store(s))
 
-    assert Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds_bin) ==
+    assert Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds_bin, 0) ==
              :fallback
 
     assert IO.iodata_to_binary(Update.encode_structs(s, %{})) == expected
