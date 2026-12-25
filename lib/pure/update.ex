@@ -309,9 +309,12 @@ defmodule Yex.Pure.Update do
   @doc "Delete set bytes of the whole store (v1, or v2 with `v2: true`)."
   def store_ds_bin(s, v2 \\ false)
 
+  # nothing deleted: a zero count in both formats
+  def store_ds_bin(%Store{dsx: {ds, []}}, _v2) when ds == %{}, do: <<0>>
+
   # the cache from ds_bin/2 holds while the delete set is the same term
-  def store_ds_bin(%Store{dsx: dsx, dsb: {dsx, b1, _}}, false) when b1 != nil, do: b1
-  def store_ds_bin(%Store{dsx: dsx, dsb: {dsx, _, b2}}, true) when b2 != nil, do: b2
+  def store_ds_bin(%Store{dsx: dsx, extra: %{dsb: {dsx, b1, _}}}, false) when b1 != nil, do: b1
+  def store_ds_bin(%Store{dsx: dsx, extra: %{dsb: {dsx, _, b2}}}, true) when b2 != nil, do: b2
 
   def store_ds_bin(%Store{dsx: {ds, pend}} = s, v2) do
     case Native.encode_ds(ds, pend, v2) do
@@ -328,17 +331,20 @@ defmodule Yex.Pure.Update do
   carries the sender's whole delete set, so a peer in sync sends and receives the same
   bytes again and again: encode them once, and let decode/2 skip an equal one.
   """
-  def ds_bin(%Store{dsx: dsx, dsb: dsb} = s, v2 \\ false) do
+  def ds_bin(s, v2 \\ false)
+  def ds_bin(%Store{dsx: {ds, []}} = s, _v2) when ds == %{}, do: {<<0>>, s}
+
+  def ds_bin(%Store{dsx: dsx, extra: extra} = s, v2) do
     bin = store_ds_bin(s, v2)
 
     {b1, b2} =
-      case dsb do
-        {^dsx, b1, b2} -> {b1, b2}
+      case extra do
+        %{dsb: {^dsx, b1, b2}} -> {b1, b2}
         _ -> {nil, nil}
       end
 
     dsb = if v2, do: {dsx, b1, bin}, else: {dsx, bin, b2}
-    {bin, %{s | dsb: dsb}}
+    {bin, %{s | extra: Map.put(extra, :dsb, dsb)}}
   end
 
   @doc false
@@ -801,7 +807,7 @@ defmodule Yex.Pure.Update do
                branches: branches,
                dsx: {dsx, []},
                marks: %{},
-               strs: %{}
+               extra: Map.delete(s.extra, :strs)
            }}
 
         :fallback ->

@@ -226,7 +226,7 @@ defmodule Yex.Pure.DocProc do
   defp handle({:read_cached, ref, fun}, _from, %{store: s} = doc) do
     check_lock!(doc, ref)
     {r, %{store: s2}} = fun.(doc)
-    {r, %{doc | store: %{s | strs: s2.strs, dsb: s2.dsb, marks: s2.marks}}}
+    {r, %{doc | store: Store.keep_caches(s, s2)}}
   end
 
   defp handle({:any, fun}, _from, doc), do: fun.(doc)

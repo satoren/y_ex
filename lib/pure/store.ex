@@ -34,16 +34,12 @@ defmodule Yex.Pure.Store do
             extra: %{},
             # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
             dsx: {%{}, []},
-            # {dsx, v1 binary | nil, v2 binary | nil}: dsx encoded, see Update.ds_bin/2
-            dsb: nil,
             # client => sorted [{clock, len}] holes left by structs integrated past a gap
             skips: %{},
             # how many characters were split in two, see marks/2
             breaks: 0,
             # search markers: bid => [{index, item_id, attrs}], see marker/3
-            marks: %{},
-            # bid => the text's string, dropped with the markers on any change
-            strs: %{}
+            marks: %{}
 
   # ---------------------------------------------------------------- branches
 
@@ -216,13 +212,37 @@ defmodule Yex.Pure.Store do
   def format_marks(s, bid, marks, at, stop),
     do: put_marks(s, bid, Enum.filter(held(s, marks), fn {vi, _, _} -> vi < at or vi > stop end))
 
-  def clear_marks(%{marks: marks, strs: strs} = s, _bid)
-      when map_size(marks) == 0 and map_size(strs) == 0,
-      do: s
+  def clear_marks(%{marks: marks} = s, bid) when is_map_key(marks, bid),
+    do: drop_string(%{s | marks: Map.delete(marks, bid)}, bid)
 
-  def clear_marks(%{marks: marks, strs: strs} = s, bid) do
-    s = if is_map_key(marks, bid), do: %{s | marks: Map.delete(marks, bid)}, else: s
-    if is_map_key(strs, bid), do: %{s | strs: Map.delete(strs, bid)}, else: s
+  def clear_marks(s, bid), do: drop_string(s, bid)
+
+  # Two caches live in `extra` rather than in fields of their own, as every edit copies the
+  # store several times and each field adds to that:
+  #   strs: bid => the text's string, dropped on any change of it
+  #   dsb: {dsx, v1 binary | nil, v2 binary | nil}, `dsx` encoded (see Update.ds_bin/2)
+
+  @doc "The string kept for the text `bid`, or nil."
+  def kept_string(%{extra: %{strs: %{} = strs}}, bid), do: Map.get(strs, bid)
+  def kept_string(_s, _bid), do: nil
+
+  def keep_string(%{extra: extra} = s, bid, str),
+    do: %{s | extra: Map.put(extra, :strs, extra |> Map.get(:strs, %{}) |> Map.put(bid, str))}
+
+  @doc "Drops the string kept for `bid`, when there is one."
+  def drop_string(%{extra: %{strs: strs} = extra} = s, bid) when is_map_key(strs, bid),
+    do: %{s | extra: %{extra | strs: Map.delete(strs, bid)}}
+
+  def drop_string(s, _bid), do: s
+
+  @doc "`s` with the caches and search markers of `from`, the same document after a read."
+  def keep_caches(%{extra: extra} = s, %{extra: extra, marks: marks}), do: %{s | marks: marks}
+
+  def keep_caches(%{extra: extra} = s, %{extra: from} = s2) do
+    case Map.take(from, [:strs, :dsb]) do
+      none when none == %{} -> %{s | marks: s2.marks}
+      caches -> %{s | marks: s2.marks, extra: Map.merge(extra, caches)}
+    end
   end
 
   def put_branch(s, bid, b), do: %{s | branches: Map.put(s.branches, bid, b)}
@@ -556,7 +576,7 @@ defmodule Yex.Pure.Store do
 
   def split_item(s, itm(id: {c, k}) = left, diff) do
     # splitting a surrogate pair changes how the text reads: drop its cached string
-    s = if map_size(s.strs) > 0, do: %{s | strs: Map.delete(s.strs, itm(left, :parent))}, else: s
+    s = drop_string(s, itm(left, :parent))
     {lc, rc} = Content.split(itm(left, :content), diff)
     s = if broken?(itm(left, :content), lc, rc), do: broke(s, itm(left, :parent)), else: s
     lu = Content.ulen(lc)
@@ -746,12 +766,13 @@ defmodule Yex.Pure.Store do
           b = branch(s, bid)
           b = %{b | len: b.len + plen, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
 
+          s = drop_string(s, bid)
+
           %{
             touch(s, c)
             | items: Map.put(s.items, lid, merged),
               sv: Map.put(s.sv, c, stop + plen),
-              branches: Map.put(s.branches, bid, b),
-              strs: Map.delete(s.strs, bid)
+              branches: Map.put(s.branches, bid, b)
           }
         end
 
@@ -872,12 +893,6 @@ defmodule Yex.Pure.Store do
           marks -> marks
         end
 
-      strs =
-        case s.strs do
-          %{^parent => _} = strs -> Map.delete(strs, parent)
-          strs -> strs
-        end
-
       s =
         %{
           s
@@ -887,9 +902,9 @@ defmodule Yex.Pure.Store do
             txn: txn,
             dsx: dsx,
             branches: Map.put(branches, parent, b),
-            marks: marks,
-            strs: strs
+            marks: marks
         }
+        |> drop_string(parent)
         |> integrate_content(it)
         |> add_changed(parent, nil)
 

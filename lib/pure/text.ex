@@ -50,14 +50,14 @@ defmodule Yex.Pure.Text do
   end
 
   @doc "Like to_string/2, also returning the store with the string cached."
-  def to_string_cached(%{strs: strs} = s, bid) do
-    case strs do
-      %{^bid => str} ->
-        {str, s}
-
-      _ ->
+  def to_string_cached(s, bid) do
+    case Store.kept_string(s, bid) do
+      nil ->
         str = to_string(s, bid)
-        {str, %{s | strs: Map.put(strs, bid, str)}}
+        {str, Store.keep_string(s, bid, str)}
+
+      str ->
+        {str, s}
     end
   end
 
