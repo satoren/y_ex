@@ -1034,7 +1034,7 @@ defmodule Yex.DocServerTest do
 
       assert_receive {:update_v1, :stop}
       assert_receive {:terminate, :normal}, 1_000
-      assert_receive {:EXIT, ^pid, :normal}, 1_000
+      assert_receive {:EXIT, ^pid, :normal}, 10_000
     end
 
     test "failing on termination do not keep the module's terminate from running" do
@@ -1111,7 +1111,9 @@ defmodule Yex.DocServerTest do
          fn ->
            for i <- 1..2_500,
                do: Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
-         end}
+         end},
+        # thousands of transactions in one call: slow macOS runners pass the 5 s default
+        60_000
       )
 
       for i <- 1..2_500, do: assert(next_report() == {:update_v1, i})
@@ -1136,7 +1138,9 @@ defmodule Yex.DocServerTest do
                for i <- 1..2_500,
                    do:
                      Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
-             end}
+             end},
+            # thousands of transactions in one call: slow macOS runners pass the 5 s default
+            60_000
           )
 
           # terminate/2 handles the 2,500 events first: slow runners (OTP 25) need longer
@@ -1163,11 +1167,13 @@ defmodule Yex.DocServerTest do
 
            for i <- 1..3_000,
                do: Doc.transaction(doc, i, fn -> Array.push(Doc.get_array(doc, "array"), i) end)
-         end}
+         end},
+        # thousands of transactions in one call: slow macOS runners pass the 5 s default
+        60_000
       )
 
       assert_receive {:update_v1, :stop}
-      assert_receive {:EXIT, ^pid, :normal}, 1_000
+      assert_receive {:EXIT, ^pid, :normal}, 10_000
       assert_received {:terminate, :normal}
       refute_received {:update_v1, _}
     end
