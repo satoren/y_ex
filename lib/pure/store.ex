@@ -8,6 +8,7 @@ defmodule Yex.Pure.Store do
 
   alias Yex.Pure.{ClockIndex, Content}
   import Yex.Pure.Item
+  @compile {:inline, item: 2, touch: 2, countable?: 1, get_state: 2, branch: 2}
 
   defstruct client_id: 0,
             guid: nil,
@@ -284,6 +285,11 @@ defmodule Yex.Pure.Store do
 
   def touch(s, _c), do: s
 
+  defp touched_txn(%{touched: t} = txn, c) when not is_map_key(t, c),
+    do: %{txn | touched: Map.put(t, c, true)}
+
+  defp touched_txn(txn, _c), do: txn
+
   @doc "Removes `[k, k + l)` from the client's holes."
   def fill_skip(s, c, k, l) do
     s = touch(s, c)
@@ -398,18 +404,25 @@ defmodule Yex.Pure.Store do
 
   def put_item(s, itm(id: id) = it), do: %{s | items: Map.put(s.items, id, it)}
 
-  def add_struct(%{items: items} = s, itm(id: {client, clock} = id, len: len) = it) do
+  def add_struct(%{items: items} = s, it) do
+    {items, index, sv, txn, dsx} = struct_fields(s, items, it)
+    %{s | items: items, index: index, sv: sv, txn: txn, dsx: dsx}
+  end
+
+  # What adding struct `it` to `items` changes in the store, so callers can write the
+  # store once.
+  defp struct_fields(s, items, itm(id: {client, clock} = id, len: len) = it) do
     stop = clock + len
 
-    {s, sv} =
+    {txn, sv} =
       case s.sv do
-        %{^client => st} = sv when st >= stop -> {s, sv}
-        sv -> {touch(s, client), Map.put(sv, client, stop)}
+        %{^client => st} = sv when st >= stop -> {s.txn, sv}
+        sv -> {touched_txn(s.txn, client), Map.put(sv, client, stop)}
       end
 
     # the index holds exactly the keys of `items`, so a known id is already indexed
     if Map.has_key?(items, id) do
-      %{s | items: Map.put(items, id, it), sv: sv}
+      {Map.put(items, id, it), s.index, sv, txn, s.dsx}
     else
       idx =
         case s.index do
@@ -417,14 +430,14 @@ defmodule Yex.Pure.Store do
           _ -> ClockIndex.new()
         end
 
-      s = if itm(it, :deleted), do: note_deleted(s, client, clock, len), else: s
+      dsx =
+        case s.dsx do
+          {ds, pend} when itm(it, :deleted) and len > 0 -> {ds, [{client, clock, len} | pend]}
+          dsx -> dsx
+        end
 
-      %{
-        s
-        | items: Map.put(items, id, it),
-          index: Map.put(s.index, client, ClockIndex.insert(idx, clock)),
-          sv: sv
-      }
+      {Map.put(items, id, it), Map.put(s.index, client, ClockIndex.insert(idx, clock)), sv, txn,
+       dsx}
     end
   end
 
@@ -615,7 +628,11 @@ defmodule Yex.Pure.Store do
       parent: parent,
       parent_sub: parent_sub,
       content: content,
-      ulen: Content.ulen(content)
+      ulen:
+        case content do
+          {:string, str} -> byte_size(str)
+          _ -> nil
+        end
     )
   end
 
@@ -730,7 +747,78 @@ defmodule Yex.Pure.Store do
     {add_struct(s, gc), itm(it, :id)}
   end
 
-  def integrate(%{items: items} = s, it, 0) do
+  # A list struct that goes exactly where its left and right neighbours say (no
+  # concurrent struct in between): the usual remote insert. Same result as the general
+  # clause below, with the store written once.
+  def integrate(
+        %{items: items, branches: branches} = s,
+        itm(id: id, parent: parent, parent_sub: nil, left: l, right: r) = it,
+        0
+      )
+      when is_map_key(branches, parent) and
+             ((l != nil and is_map_key(items, l)) or (l == nil and r != nil)) do
+    b = Map.fetch!(branches, parent)
+    left_it = if l, do: Map.fetch!(items, l)
+
+    if (left_it != nil and itm(left_it, :right) == r) or (left_it == nil and b.start == r) do
+      items = if left_it, do: Map.put(items, l, itm(left_it, right: id)), else: items
+      items = if r, do: Map.put(items, r, itm(Map.fetch!(items, r), left: id)), else: items
+      start = if left_it, do: b.start, else: id
+
+      b =
+        case len_add(s, it) do
+          nil -> %{b | start: start}
+          {l, il} -> %{b | start: start, len: b.len + l, ilen: b.ilen + il}
+        end
+
+      {items, index, sv, txn, dsx} = struct_fields(s, items, it)
+
+      marks =
+        case s.marks do
+          %{^parent => _} = marks -> Map.delete(marks, parent)
+          marks -> marks
+        end
+
+      s =
+        %{
+          s
+          | items: items,
+            index: index,
+            sv: sv,
+            txn: txn,
+            dsx: dsx,
+            branches: Map.put(branches, parent, b),
+            marks: marks
+        }
+        |> integrate_content(it)
+        |> add_changed(parent, nil)
+
+      parent_deleted =
+        case b.item do
+          nil -> false
+          pid -> itm(item(s, pid), :deleted)
+        end
+
+      {if(parent_deleted, do: delete(s, id), else: s), id}
+    else
+      integrate_general(s, it)
+    end
+  end
+
+  def integrate(s, it, 0), do: integrate_general(s, it)
+
+  # what a live struct adds to its list's length and index length, nil when nothing
+  defp len_add(_s, itm(deleted: true)), do: nil
+  defp len_add(%{offset_kind: :utf16}, itm(content: {:string, _}, len: l)), do: {l, l}
+
+  defp len_add(_s, itm(content: {:string, _}, len: l, ulen: u)) when is_integer(u),
+    do: {l, u}
+
+  defp len_add(s, it) do
+    if countable?(it), do: {itm(it, :len), Yex.Pure.Text.index_len(s, it)}
+  end
+
+  defp integrate_general(%{items: items} = s, it) do
     parent = itm(it, :parent)
     s = if itm(it, :parent_sub) == nil, do: clear_marks(s, parent), else: s
     b = branch(s, parent)

@@ -126,6 +126,52 @@ defmodule Yex.Pure.Content do
   defp len16(<<_, _, _, _, rest::binary>>, n), do: len16(rest, n + 2)
   defp len16(_, n), do: n
 
+  @doc "A decoded string content and its length: `{content, len}` (invalid UTF-8 repaired)."
+  def string_content(s) do
+    case valid_len16(s, 0) do
+      :invalid ->
+        s = internal(s)
+        {{:string, s}, len16(s)}
+
+      n ->
+        {{:string, s}, n}
+    end
+  end
+
+  # UTF-16 length of a valid UTF-8 string, :invalid otherwise (same rules as String.valid?/1)
+  defp valid_len16(<<c, rest::binary>>, n) when c < 0x80, do: valid_len16(rest, n + 1)
+
+  defp valid_len16(<<c, c2, rest::binary>>, n)
+       when c in 0xC2..0xDF and c2 in 0x80..0xBF,
+       do: valid_len16(rest, n + 1)
+
+  defp valid_len16(<<0xE0, c2, c3, rest::binary>>, n)
+       when c2 in 0xA0..0xBF and c3 in 0x80..0xBF,
+       do: valid_len16(rest, n + 1)
+
+  defp valid_len16(<<0xED, c2, c3, rest::binary>>, n)
+       when c2 in 0x80..0x9F and c3 in 0x80..0xBF,
+       do: valid_len16(rest, n + 1)
+
+  defp valid_len16(<<c, c2, c3, rest::binary>>, n)
+       when (c in 0xE1..0xEC or c in 0xEE..0xEF) and c2 in 0x80..0xBF and c3 in 0x80..0xBF,
+       do: valid_len16(rest, n + 1)
+
+  defp valid_len16(<<0xF0, c2, c3, c4, rest::binary>>, n)
+       when c2 in 0x90..0xBF and c3 in 0x80..0xBF and c4 in 0x80..0xBF,
+       do: valid_len16(rest, n + 2)
+
+  defp valid_len16(<<c, c2, c3, c4, rest::binary>>, n)
+       when c in 0xF1..0xF3 and c2 in 0x80..0xBF and c3 in 0x80..0xBF and c4 in 0x80..0xBF,
+       do: valid_len16(rest, n + 2)
+
+  defp valid_len16(<<0xF4, c2, c3, c4, rest::binary>>, n)
+       when c2 in 0x80..0x8F and c3 in 0x80..0xBF and c4 in 0x80..0xBF,
+       do: valid_len16(rest, n + 2)
+
+  defp valid_len16(<<>>, n), do: n
+  defp valid_len16(_, _n), do: :invalid
+
   @doc "Byte offset of UTF-16 offset `n`: {:ok, byte} or {:mid, byte of the astral char it splits}."
   def byte_at16(s, n), do: byte_at16(s, n, 0)
 
@@ -256,8 +302,16 @@ defmodule Yex.Pure.Content do
 
   def decode(4, bin, _) do
     {s, rest} = Lib0.read_var_string(bin)
-    s = internal(s)
-    {{:string, s}, len16(s), rest}
+
+    # one pass checks the UTF-8 and counts UTF-16 units; invalid strings are repaired
+    case valid_len16(s, 0) do
+      :invalid ->
+        s = internal(s)
+        {{:string, s}, len16(s), rest}
+
+      n ->
+        {{:string, s}, n, rest}
+    end
   end
 
   def decode(5, bin, _) do

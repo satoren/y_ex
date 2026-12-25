@@ -4,6 +4,7 @@ defmodule Yex.Pure.Update do
   import Bitwise
   import Yex.Pure.Item
   alias Yex.Pure.{Lib0, Content, Store}
+  @compile {:inline, read_id: 1, gc_item?: 1, dep_missing?: 3}
 
   # ------------------------------------------------------------------ decoding
 
@@ -34,20 +35,21 @@ defmodule Yex.Pure.Update do
   defp read_structs(r, 0, _client, clock, acc), do: {Enum.reverse(acc), r, clock}
 
   defp read_structs(<<info, r::binary>>, n, client, clock, acc) do
+    {st, r} = read_struct(info, r, client, clock)
+    read_structs(r, n - 1, client, Lib0.clock_end(clock, st.len), [st | acc])
+  end
+
+  defp read_structs(<<>>, _n, _c, _k, _acc), do: throw(:unexpected_end)
+
+  defp read_struct(info, r, client, clock) do
     case info &&& 0x1F do
       0 ->
         {len, r} = Lib0.read_var_uint(r)
-
-        read_structs(r, n - 1, client, Lib0.clock_end(clock, len), [
-          %{kind: :gc, id: {client, clock}, len: len} | acc
-        ])
+        {%{kind: :gc, id: {client, clock}, len: len}, r}
 
       10 ->
         {len, r} = Lib0.read_var_uint(r)
-
-        read_structs(r, n - 1, client, Lib0.clock_end(clock, len), [
-          %{kind: :skip, id: {client, clock}, len: len} | acc
-        ])
+        {%{kind: :skip, id: {client, clock}, len: len}, r}
 
       ref ->
         {origin, r} = if (info &&& 0x80) != 0, do: read_id(r), else: {nil, r}
@@ -85,11 +87,138 @@ defmodule Yex.Pure.Update do
           content: content
         }
 
-        read_structs(r, n - 1, client, Lib0.clock_end(clock, len), [st | acc])
+        {st, r}
     end
   end
 
-  defp read_structs(<<>>, _n, _c, _k, _acc), do: throw(:unexpected_end)
+  @doc """
+  Applies a v1 update straight from its bytes, integrating each struct as it is read:
+  the usual sync message (one client, nothing pending, no holes, every struct ready to
+  go in) needs no decoded update. Returns `{:ok, store}`, or `:fallback` when the update
+  needs the general path (`decode/1` then `apply/3`), which must then start again from
+  the store given here. Errors throw as in `decode/1`.
+  """
+  def apply_direct(%Store{pending: nil, pending_ds: nil, skips: skips} = s, <<1, r::binary>>)
+      when skips == %{} do
+    {num, r} = Lib0.read_var_uint(r)
+    {client, r} = Lib0.read_var_uint(r)
+    {clock, r} = Lib0.read_var_uint(r)
+
+    case direct_structs(s, r, num, client, clock) do
+      {s, r} ->
+        case decode_ds(r) do
+          {ds, _rest} when ds == %{} -> {:ok, s}
+          {ds, _rest} -> {:ok, general_apply(s, %{}, ds)}
+        end
+
+      :fallback ->
+        :fallback
+    end
+  end
+
+  def apply_direct(_s, _bin), do: :fallback
+
+  defp direct_structs(s, r, 0, _client, _clock), do: {s, r}
+
+  # The shape of typing: a string with an origin and/or a right origin. Its numbers are
+  # read in one go (see read_uints/3) instead of one {value, rest} at a time.
+  defp direct_structs(s, <<info, r::binary>>, n, client, clock)
+       when (info &&& 0x1F) == 4 and (info &&& 0xC0) != 0 do
+    {nums, r} =
+      read_uints(
+        r,
+        if((info &&& 0x80) != 0, do: 3, else: 1) + if((info &&& 0x40) != 0, do: 2, else: 0),
+        []
+      )
+
+    [slen | ids] = nums
+
+    {origin, right_origin} =
+      case ids do
+        [rk, rc, ok, oc] -> {{oc, ok}, {rc, rk}}
+        [k, c] when (info &&& 0x80) != 0 -> {{c, k}, nil}
+        [k, c] -> {nil, {c, k}}
+      end
+
+    case r do
+      <<str::binary-size(slen), r::binary>> ->
+        {content, len} = Content.string_content(str)
+
+        st = %{
+          kind: :item,
+          id: {client, clock},
+          len: len,
+          origin: origin,
+          right_origin: right_origin,
+          parent: nil,
+          parent_sub: nil,
+          content: content
+        }
+
+        direct_struct(s, st, r, n, client, clock)
+
+      _ ->
+        throw({:end_of_buffer, slen})
+    end
+  end
+
+  defp direct_structs(s, <<info, r::binary>>, n, client, clock) do
+    case read_struct(info, r, client, clock) do
+      {%{kind: :skip}, _} ->
+        :fallback
+
+      {%{content: {:type, :weak_link, _}}, _} ->
+        :fallback
+
+      {st, r} ->
+        direct_struct(s, st, r, n, client, clock)
+    end
+  end
+
+  defp direct_structs(_s, <<>>, _n, _c, _k), do: throw(:unexpected_end)
+
+  defp direct_struct(s, %{len: len} = st, r, n, client, clock) do
+    next = clock + len
+    if next > 0xFFFFFFFF, do: throw(:unexpected_value)
+
+    state =
+      case s.sv do
+        %{^client => state} -> state
+        _ -> 0
+      end
+
+    cond do
+      next <= state -> direct_structs(s, r, n - 1, client, next)
+      clock > state -> :fallback
+      missing(s, st) != nil -> :fallback
+      true -> direct_structs(integrate_struct(s, st, state - clock), r, n - 1, client, next)
+    end
+  end
+
+  # `n` unsigned varints, last first
+  defp read_uints(r, 0, acc), do: {acc, r}
+  defp read_uints(<<0::1, a::7, r::binary>>, n, acc), do: read_uints(r, n - 1, [a | acc])
+
+  defp read_uints(<<1::1, a::7, 0::1, b::7, r::binary>>, n, acc),
+    do: read_uints(r, n - 1, [a ||| b <<< 7 | acc])
+
+  defp read_uints(<<1::1, a::7, 1::1, b::7, 0::1, c::7, r::binary>>, n, acc),
+    do: read_uints(r, n - 1, [a ||| b <<< 7 ||| c <<< 14 | acc])
+
+  defp read_uints(<<1::1, a::7, 1::1, b::7, 1::1, c::7, 0::1, d::7, r::binary>>, n, acc),
+    do: read_uints(r, n - 1, [a ||| b <<< 7 ||| c <<< 14 ||| d <<< 21 | acc])
+
+  defp read_uints(
+         <<1::1, a::7, 1::1, b::7, 1::1, c::7, 1::1, d::7, 0::1, e::7, r::binary>>,
+         n,
+         acc
+       ),
+       do: read_uints(r, n - 1, [a ||| b <<< 7 ||| c <<< 14 ||| d <<< 21 ||| e <<< 28 | acc])
+
+  defp read_uints(r, n, acc) do
+    {v, r} = Lib0.read_var_uint(r)
+    read_uints(r, n - 1, [v | acc])
+  end
 
   defp read_id(r) do
     {c, r} = Lib0.read_var_uint(r)
@@ -686,7 +815,6 @@ defmodule Yex.Pure.Update do
         st.len
       )
 
-    it = itm(it, right_origin: right)
     {s, _} = Store.integrate(s, it, offset)
     s
   end

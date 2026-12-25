@@ -308,11 +308,19 @@ defmodule Yex.LocalDoc do
     decode = if version == :v2, do: &UpdateV2.decode/1, else: &Update.decode/1
 
     Decode.guard(fn ->
-      {structs, ds, _rest} = Weak.check_update!(decode.(update))
-
       {:ok,
        Ops.write(doc, fn s ->
-         Update.apply(%{s | txn: %{s.txn | local: false}}, structs, ds)
+         s = %{s | txn: %{s.txn | local: false}}
+
+         # a v1 sync message usually goes in as it is read
+         case if(version == :v2, do: :fallback, else: Update.apply_direct(s, update)) do
+           {:ok, s} ->
+             s
+
+           :fallback ->
+             {structs, ds, _rest} = Weak.check_update!(decode.(update))
+             Update.apply(s, structs, ds)
+         end
        end)}
     end)
   end

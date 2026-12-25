@@ -65,7 +65,7 @@ defmodule Yex.Pure.Txn do
       end
 
     # gc + merge
-    s = if s.skip_gc, do: s, else: Store.gc_ds(s, ds)
+    s = if s.skip_gc or ds == %{}, do: s, else: Store.gc_ds(s, ds)
     s = merge_all(s, t, ds, after_state)
 
     s = %{s | txn: nil}
@@ -106,8 +106,8 @@ defmodule Yex.Pure.Txn do
     end
   end
 
-  # start ids of the structs covering [k, stop) when they tile it exactly, else nil
-  defp new_structs(_items, _client, k, stop, acc) when k >= stop, do: :lists.reverse(acc)
+  # start ids of the structs covering [k, stop), newest first, when they tile it exactly, else nil
+  defp new_structs(_items, _client, k, stop, acc) when k >= stop, do: acc
 
   defp new_structs(items, client, k, stop, acc) do
     id = {client, k}
@@ -117,6 +117,9 @@ defmodule Yex.Pure.Txn do
       _ -> nil
     end
   end
+
+  defp merge_left_each([], s), do: s
+  defp merge_left_each([id | rest], s), do: merge_left_each(rest, Store.try_merge_left(s, id))
 
   defp merge_from(s, client, before) do
     ids = Store.client_structs_from(s, client, max(before - 1, 0))
@@ -144,34 +147,38 @@ defmodule Yex.Pure.Txn do
     s = if ds == %{}, do: s, else: merge_deleted(s, t, ds, after_state)
 
     s =
-      Enum.reduce(t.touched, s, fn {client, _}, s ->
-        clock = Map.get(after_state, client, 0)
-        before = Map.get(t.before_state, client, 0)
+      :maps.fold(
+        fn client, _, s ->
+          clock = Map.get(after_state, client, 0)
+          before = Map.get(t.before_state, client, 0)
 
-        if before == clock do
-          s
-        else
-          # only the new structs can merge: the one before them keeps its chances
-          # (its right neighbour by clock is unchanged). They usually start at
-          # `before` back to back.
-          case new_structs(s.items, client, before, clock, []) do
-            nil when ds == %{} ->
-              if only_extended?(s, client, before, clock) do
-                # typing extended one struct in place (Store.extend_own): nothing new
-                # to merge, and that struct's own merge chances did not change
-                s
-              else
+          if before == clock do
+            s
+          else
+            # only the new structs can merge: the one before them keeps its chances
+            # (its right neighbour by clock is unchanged). They usually start at
+            # `before` back to back.
+            case new_structs(s.items, client, before, clock, []) do
+              nil when ds == %{} ->
+                if only_extended?(s, client, before, clock) do
+                  # typing extended one struct in place (Store.extend_own): nothing new
+                  # to merge, and that struct's own merge chances did not change
+                  s
+                else
+                  merge_from(s, client, before)
+                end
+
+              nil ->
                 merge_from(s, client, before)
-              end
 
-            nil ->
-              merge_from(s, client, before)
-
-            ids ->
-              Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
+              ids_desc ->
+                merge_left_each(ids_desc, s)
+            end
           end
-        end
-      end)
+        end,
+        s,
+        t.touched
+      )
 
     Enum.reduce(t.merge, s, fn {c, k}, s ->
       case Store.find_start(s, {c, k}) do
