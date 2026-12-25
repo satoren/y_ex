@@ -3,9 +3,9 @@
 use crate::atoms;
 use crate::budget::{self, tick};
 use crate::reader::{Reader, MAX_DEPTH};
+use crate::term::make_tuple;
 use crate::writer;
 use crate::{Fallback, R};
-use rustler::types::tuple::make_tuple;
 use rustler::{Binary, Encoder, Env, Term, TermType};
 
 /// Decodes one value. Strings and buffers are sub-binaries of `bin`.

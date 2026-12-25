@@ -197,8 +197,8 @@ defmodule Yex.Pure.UpdateV2 do
       if Update.few?(s, specs) do
         :fallback
       else
-        clocks = Update.clocks(s, specs)
-        Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds, clocks)
+        wanted = Update.wanted(s, specs)
+        Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds, wanted)
       end
 
     case native do

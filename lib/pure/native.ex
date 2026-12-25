@@ -50,15 +50,15 @@ defmodule Yex.Pure.Native do
   @doc """
   Encodes the structs part of an update v1 from the store: `{:ok, binary}` or `:fallback`.
   `clients` is `[{client, from_clock, start_of_struct_holding_it}]` in output order, and
-  `clocks` how many clocks they ask for.
+  `{clocks, most}` how many clocks they ask for and whether that is most of the store.
   """
-  def encode_structs(items, index, clients, clocks)
+  def encode_structs(items, index, clients, {clocks, most})
       when map_size(items) > @dirty_items or clocks > @dirty_clocks,
-      do: encode_structs_v1_dirty(items, index, clients)
+      do: encode_structs_v1_dirty(items, index, clients, most)
 
-  def encode_structs(items, index, clients, _clocks) do
-    with :dirty <- encode_structs_v1(items, index, clients),
-         do: encode_structs_v1_dirty(items, index, clients)
+  def encode_structs(items, index, clients, {_clocks, most}) do
+    with :dirty <- encode_structs_v1(items, index, clients, most),
+         do: encode_structs_v1_dirty(items, index, clients, most)
   end
 
   @doc "Decodes an update v2, with `known` as for decode_v1/2 (the v2 delete set)."
@@ -102,13 +102,13 @@ defmodule Yex.Pure.Native do
     do: structs(t, [%{kind: kind, id: id, len: len} | acc])
 
   @doc "`Yex.Pure.UpdateV2.encode_state_as_update/2`; `ds` is the encoded v2 delete set."
-  def encode_store_v2(items, index, clients, ds, clocks)
+  def encode_store_v2(items, index, clients, ds, {clocks, most})
       when map_size(items) > @dirty_items or clocks > @dirty_clocks,
-      do: encode_store_v2_dirty(items, index, clients, ds)
+      do: encode_store_v2_dirty(items, index, clients, ds, most)
 
-  def encode_store_v2(items, index, clients, ds, _clocks) do
-    with :dirty <- encode_store_v2_nif(items, index, clients, ds),
-         do: encode_store_v2_dirty(items, index, clients, ds)
+  def encode_store_v2(items, index, clients, ds, {_clocks, most}) do
+    with :dirty <- encode_store_v2_nif(items, index, clients, ds, most),
+         do: encode_store_v2_dirty(items, index, clients, ds, most)
   end
 
   @doc "`Yex.Pure.UpdateV2.encode_decoded/3` for sorted, non-empty `[{client, structs}]`."
@@ -164,12 +164,15 @@ defmodule Yex.Pure.Native do
     def text_string_dirty(_items, _start), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v1_dirty(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_structs_v1(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_structs_v1_dirty(_items, _index, _clients), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_structs_v1(_items, _index, _clients, _most), do: :erlang.nif_error(:nif_not_loaded)
+
+    def encode_structs_v1_dirty(_items, _index, _clients, _most),
+      do: :erlang.nif_error(:nif_not_loaded)
+
     def decode_update_v2(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
     def decode_update_v2_dirty(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_store_v2_nif(_i, _x, _c, _d), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_store_v2_dirty(_i, _x, _c, _d), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_store_v2_nif(_i, _x, _c, _d, _m), do: :erlang.nif_error(:nif_not_loaded)
+    def encode_store_v2_dirty(_i, _x, _c, _d, _m), do: :erlang.nif_error(:nif_not_loaded)
     def encode_decoded_v2_nif(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
     def encode_decoded_v2_dirty(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
   else
@@ -183,12 +186,12 @@ defmodule Yex.Pure.Native do
     def text_string_dirty(_items, _start), do: :fallback
     def decode_update_v1(_bin, _known), do: :fallback
     def decode_update_v1_dirty(_bin, _known), do: :fallback
-    def encode_structs_v1(_items, _index, _clients), do: :fallback
-    def encode_structs_v1_dirty(_items, _index, _clients), do: :fallback
+    def encode_structs_v1(_items, _index, _clients, _most), do: :fallback
+    def encode_structs_v1_dirty(_items, _index, _clients, _most), do: :fallback
     def decode_update_v2(_bin, _known), do: :fallback
     def decode_update_v2_dirty(_bin, _known), do: :fallback
-    def encode_store_v2_nif(_i, _x, _c, _d), do: :fallback
-    def encode_store_v2_dirty(_i, _x, _c, _d), do: :fallback
+    def encode_store_v2_nif(_i, _x, _c, _d, _m), do: :fallback
+    def encode_store_v2_dirty(_i, _x, _c, _d, _m), do: :fallback
     def encode_decoded_v2_nif(_c, _d), do: :fallback
     def encode_decoded_v2_dirty(_c, _d), do: :fallback
   end

@@ -14,9 +14,9 @@ use crate::decode::{timed, wrap};
 use crate::encode::byte_at16;
 use crate::json;
 use crate::reader::{clock_end, utf16_len, Reader, MAX_DEPTH};
+use crate::term::make_tuple;
 use crate::{Fallback, R};
 use rustler::types::binary::NewBinary;
-use rustler::types::tuple::make_tuple;
 use rustler::{Binary, Encoder, Env, Term};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -1532,7 +1532,21 @@ fn id_term<'a>(env: Env<'a>, (c, k): Id) -> Term<'a> {
 fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
     let nil = s.nil;
     let opt_id = |i: Option<Id>| i.map(|x| id_term(env, x)).unwrap_or(nil);
-    let idx_id = |i: Option<usize>| i.map(|x| id_term(env, s.items[x].id)).unwrap_or(nil);
+    // one term per struct id, shared by the structs that name it
+    let ids: Vec<Option<Term<'a>>> = s
+        .items
+        .iter()
+        .map(|it| it.alive.then(|| id_term(env, it.id)))
+        .collect();
+    let idx_id = |i: Option<usize>| match i {
+        Some(x) => ids[x].unwrap_or_else(|| id_term(env, s.items[x].id)),
+        None => nil,
+    };
+    // an origin that is the neighbour: same id
+    let near_id = |id: Option<Id>, near: Option<usize>| match near {
+        Some(x) if id == Some(s.items[x].id) => idx_id(near),
+        _ => opt_id(id),
+    };
     let root = atoms::root().encode(env);
     let item_a = atoms::item().encode(env);
     let bkey_terms: Vec<Term<'a>> = s
@@ -1552,7 +1566,8 @@ fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
     let mut keys = Vec::with_capacity(s.items.len());
     let mut vals = Vec::with_capacity(s.items.len());
     let mut buckets: FastMap<u64, BTreeMap<u64, Vec<u64>>> = FastMap::default();
-    for it in s.items.iter().filter(|it| it.alive) {
+    for (it, id) in s.items.iter().zip(&ids) {
+        let Some(id) = *id else { continue };
         tick(1)?;
         let content = match &it.content {
             C::Gc => gc_t,
@@ -1570,15 +1585,14 @@ fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
             C::Format(x) | C::Other(x) => *x,
         };
         // the item record of Yex.Pure.Item (field order shared with item.rs)
-        let id = id_term(env, it.id);
         let v = [
             item_a,
             id,
             it.len.encode(env),
             idx_id(it.left),
             idx_id(it.right),
-            opt_id(it.origin),
-            opt_id(it.ro),
+            near_id(it.origin, it.left),
+            near_id(it.ro, it.right),
             it.parent.map(|p| bkey_terms[p as usize]).unwrap_or(nil),
             it.ps.as_ref().map(|p| bin_term(env, p)).unwrap_or(nil),
             content,

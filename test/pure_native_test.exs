@@ -40,20 +40,19 @@ defmodule Yex.Pure.NativeTest do
     for sv <- svs do
       {specs, expected} = elixir_encode(s, sv)
 
-      assert {:ok, ^expected} =
-               Native.encode_structs(s.items, s.index, Update.native_specs(s, specs), 0)
-
       ds = Store.ds_from_store(s)
       expected_v2 = UpdateV2.encode_state_as_update_elixir(s, specs, ds)
 
-      assert {:ok, ^expected_v2} =
-               Native.encode_store_v2(
-                 s.items,
-                 s.index,
-                 Update.native_specs(s, specs),
-                 UpdateV2.encode_ds(ds),
-                 0
-               )
+      ds_v2 = UpdateV2.encode_ds(ds)
+      native = Update.native_specs(s, specs)
+
+      # with lookups and with a pass over all items
+      for most <- [false, true] do
+        assert {:ok, ^expected} = Native.encode_structs(s.items, s.index, native, {0, most})
+
+        assert {:ok, ^expected_v2} =
+                 Native.encode_store_v2(s.items, s.index, native, ds_v2, {0, most})
+      end
     end
   end
 
@@ -273,11 +272,11 @@ defmodule Yex.Pure.NativeTest do
     native = Update.native_specs(s, specs)
     ds = UpdateV2.encode_ds(Store.ds_from_store(s))
 
-    assert Native.encode_structs_v1(s.items, s.index, native) == :dirty
-    assert Native.encode_store_v2_nif(s.items, s.index, native, ds) == :dirty
-    assert Native.encode_structs(s.items, s.index, native, 41) == {:ok, expected}
+    assert Native.encode_structs_v1(s.items, s.index, native, true) == :dirty
+    assert Native.encode_store_v2_nif(s.items, s.index, native, ds, true) == :dirty
+    assert Native.encode_structs(s.items, s.index, native, {41, true}) == {:ok, expected}
 
-    assert Native.encode_store_v2(s.items, s.index, native, ds, 41) ==
+    assert Native.encode_store_v2(s.items, s.index, native, ds, {41, true}) ==
              {:ok, UpdateV2.encode_state_as_update_elixir(s, specs, {:encoded, ds})}
   end
 
@@ -449,10 +448,19 @@ defmodule Yex.Pure.NativeTest do
     Map.set(m, "big", Enum.into(1..40, %{}, &{"key#{&1}", &1}))
     s = store(doc)
     {specs, expected} = elixir_encode(s, %{})
-    assert Native.encode_structs(s.items, s.index, Update.native_specs(s, specs), 0) == :fallback
+
+    assert Native.encode_structs(s.items, s.index, Update.native_specs(s, specs), {0, true}) ==
+             :fallback
+
     ds_bin = UpdateV2.encode_ds(Store.ds_from_store(s))
 
-    assert Native.encode_store_v2(s.items, s.index, Update.native_specs(s, specs), ds_bin, 0) ==
+    assert Native.encode_store_v2(
+             s.items,
+             s.index,
+             Update.native_specs(s, specs),
+             ds_bin,
+             {0, true}
+           ) ==
              :fallback
 
     assert IO.iodata_to_binary(Update.encode_structs(s, %{})) == expected

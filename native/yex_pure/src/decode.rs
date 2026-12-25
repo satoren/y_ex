@@ -5,9 +5,9 @@ use crate::atoms;
 use crate::budget::{self, tick};
 use crate::json;
 use crate::reader::{clock_end, utf16_len, Reader};
+use crate::term::{make_tuple, tag};
 use crate::{Fallback, R};
 use rustler::schedule::consume_timeslice;
-use rustler::types::tuple::make_tuple;
 use rustler::{Binary, Encoder, Env, Term};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -163,13 +163,6 @@ fn read_struct<'a>(
             Ok((make_tuple(env, &vals), len))
         }
     }
-}
-
-fn tag<'a>(env: Env<'a>, a: rustler::Atom, rest: &[Term<'a>]) -> Term<'a> {
-    let mut v = Vec::with_capacity(rest.len() + 1);
-    v.push(a.encode(env));
-    v.extend_from_slice(rest);
-    make_tuple(env, &v)
 }
 
 fn json_or_undefined<'a>(env: Env<'a>, s: &[u8]) -> R<Term<'a>> {

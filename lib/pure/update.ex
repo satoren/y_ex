@@ -405,7 +405,7 @@ defmodule Yex.Pure.Update do
   end
 
   defp encode_native(s, specs),
-    do: Native.encode_structs(s.items, s.index, native_specs(s, specs), clocks(s, specs))
+    do: Native.encode_structs(s.items, s.index, native_specs(s, specs), wanted(s, specs))
 
   @doc "The Elixir encoder for `encode_structs/2`: the reference for the NIF, and its fallback."
   def encode_structs_elixir(s, specs), do: encode_walk(s, specs, :infinity)
@@ -449,8 +449,13 @@ defmodule Yex.Pure.Update do
   @doc "Whether `specs` ask for so little that the NIF is not worth its call."
   def few?(s, specs), do: clocks(s, specs) <= @native_structs
 
-  @doc "How many clocks `specs` ask for."
-  def clocks(%{sv: sv}, specs),
+  @doc "`{clocks, most}`: how many clocks `specs` ask for, and whether it is most of them all."
+  def wanted(%{sv: sv} = s, specs) do
+    clocks = clocks(s, specs)
+    {clocks, 2 * clocks >= Enum.reduce(sv, 0, fn {_, k}, n -> n + k end)}
+  end
+
+  defp clocks(%{sv: sv}, specs),
     do: Enum.reduce(specs, 0, fn {c, k}, n -> n + Map.get(sv, c, 0) - k end)
 
   @doc false

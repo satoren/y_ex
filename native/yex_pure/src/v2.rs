@@ -9,9 +9,9 @@ use crate::encode::{byte_at16, client_structs, content_ref};
 use crate::item;
 use crate::json;
 use crate::reader::{clock_end, utf16_len, Reader};
+use crate::term::{make_tuple, tag};
 use crate::writer;
 use crate::{Fallback, R};
-use rustler::types::tuple::{get_tuple, make_tuple};
 use rustler::{Binary, Encoder, Env, OwnedBinary, Term};
 use std::collections::HashMap;
 
@@ -418,13 +418,6 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
     Ok(make_tuple(env, &[clients, ds, rest]))
 }
 
-fn tag<'a>(env: Env<'a>, a: rustler::Atom, rest: &[Term<'a>]) -> Term<'a> {
-    let mut v = Vec::with_capacity(rest.len() + 1);
-    v.push(a.encode(env));
-    v.extend_from_slice(rest);
-    make_tuple(env, &v)
-}
-
 fn read_content<'a>(d: &mut Dec<'a, '_>, cref: u8) -> R<(Term<'a>, u64)> {
     let env = d.env;
     let nil = atoms::nil().encode(env);
@@ -750,10 +743,9 @@ fn write_struct<'a>(
             e.parent.push(1);
             e.str(b"");
         } else {
-            let p = get_tuple(parent).map_err(|_| Fallback)?;
-            if p.len() != 2 {
+            let (p, 2) = item::small_tuple(parent).ok_or(Fallback)? else {
                 return Err(Fallback);
-            }
+            };
             if atoms::root() == p[0] {
                 let name: Binary = p[1].decode().map_err(|_| Fallback)?;
                 e.parent.push(1);
@@ -892,9 +884,10 @@ fn encode_store_v2_nif<'a>(
     index: Term<'a>,
     clients: Vec<(u64, u64, u64)>,
     ds: Binary<'a>,
+    most: bool,
 ) -> Term<'a> {
     timed(env, || {
-        encode_store(env, items, index, &clients, ds.as_slice())
+        encode_store(env, items, index, &clients, ds.as_slice(), most)
     })
 }
 
@@ -905,10 +898,11 @@ fn encode_store_v2_dirty<'a>(
     index: Term<'a>,
     clients: Vec<(u64, u64, u64)>,
     ds: Binary<'a>,
+    most: bool,
 ) -> Term<'a> {
     wrap(
         env,
-        encode_store(env, items, index, &clients, ds.as_slice()),
+        encode_store(env, items, index, &clients, ds.as_slice(), most),
     )
 }
 
@@ -918,11 +912,12 @@ fn encode_store<'a>(
     index: Term<'a>,
     clients: &[(u64, u64, u64)],
     ds: &[u8],
+    most: bool,
 ) -> R<Term<'a>> {
     let cx = Cx { env };
     let mut e = Enc::default();
     let mut ncl = 0u64;
-    let structs = client_structs(env, items, index, clients)?;
+    let structs = client_structs(env, items, index, clients, most)?;
     for (&(client, clock, _), list) in clients.iter().zip(structs) {
         // (start, item, offset) or a skip of the given length
         let mut entries: Vec<(u64, Option<item::Rec<'a>>, u64, u64)> = Vec::new();
