@@ -191,7 +191,19 @@ defmodule Yex.Pure.UpdateV2 do
         {c, structs}
       end
 
-    encode_decoded(clients, Store.ds_from_store(s), true)
+    encode_decoded(clients, {:encoded, store_ds(s)}, true)
+  end
+
+  # The store's delete set in one pass over it (see Store.reduce_ds/3).
+  defp store_ds(s) do
+    entries =
+      Store.reduce_ds(s, fn _ -> {<<>>, 0} end, fn {bin, cur}, k, l ->
+        {bin |> Update.put_uint(k - cur) |> Update.put_uint(l - 1), k + l}
+      end)
+
+    Enum.reduce(entries, Update.put_uint(<<>>, length(entries)), fn {c, n, {bin, _}}, acc ->
+      <<acc |> Update.put_uint(c) |> Update.put_uint(n)::binary, bin::binary>>
+    end)
   end
 
   defp item_struct(itm(content: {:gc}, id: {c, k}, len: len), off),
@@ -355,6 +367,8 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp json_str(:undefined), do: "undefined"
   defp json_str(v), do: Content.json_encode(v)
+
+  defp write_ds(e, {:encoded, bin}), do: rest(e, bin)
 
   defp write_ds(e, ds) do
     entries =

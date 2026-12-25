@@ -1130,6 +1130,68 @@ defmodule Yex.Pure.Store do
     end)
   end
 
+  @doc """
+  Folds the store's delete set without building it: for each client with deletions,
+  in descending client order, calls `put.(acc, clock, len)` for its ranges in clock
+  order (pending deletions merged in on the fly) starting from `client_acc.(client)`,
+  and returns `[{client, count, acc}]`. Encoders use it to write the delete set in one
+  pass: on a fragmented document the set has thousands of ranges, and a read of a
+  `Yex.LocalDoc` cannot keep a folded copy for the next one.
+  """
+  def reduce_ds(%{dsx: {ds, pend}}, client_acc, put) do
+    pend_by =
+      case pend do
+        [] -> %{}
+        _ -> Enum.group_by(pend, &elem(&1, 0), fn {_, k, l} -> {k, l} end)
+      end
+
+    clients = Map.keys(ds) |> Enum.concat(Map.keys(pend_by)) |> Enum.uniq() |> Enum.sort(:desc)
+
+    for c <- clients,
+        {n, acc} = reduce_client_ds(Map.get(ds, c, []), Map.get(pend_by, c), c, client_acc, put),
+        n > 0,
+        do: {c, n, acc}
+  end
+
+  defp reduce_client_ds(old, pend, c, client_acc, put) do
+    added = if pend, do: Enum.sort(pend), else: []
+
+    try do
+      fold_ranges(old, added, nil, 0, client_acc.(c), put)
+    catch
+      # not sorted: a delete set that was never normalized
+      :unsorted -> fold_ranges(merge_ranges(old ++ added), [], nil, 0, client_acc.(c), put)
+    end
+  end
+
+  # Walks two sorted range lists as one, merging overlapping and adjacent ranges; `cur`
+  # is the range being built.
+  defp fold_ranges([{k, l} | a], [{k2, _} | _] = b, cur, n, acc, put) when k <= k2,
+    do: fold_take(k, l, a, b, cur, n, acc, put)
+
+  defp fold_ranges(a, [{k, l} | b], cur, n, acc, put), do: fold_take(k, l, a, b, cur, n, acc, put)
+
+  defp fold_ranges([{k, l} | a], [], cur, n, acc, put),
+    do: fold_take(k, l, a, [], cur, n, acc, put)
+
+  defp fold_ranges([], [], nil, n, acc, _put), do: {n, acc}
+  defp fold_ranges([], [], {ck, cl}, n, acc, put), do: {n + 1, put.(acc, ck, cl)}
+
+  defp fold_take(_k, l, a, b, cur, n, acc, put) when l <= 0,
+    do: fold_ranges(a, b, cur, n, acc, put)
+
+  defp fold_take(k, l, a, b, nil, n, acc, put), do: fold_ranges(a, b, {k, l}, n, acc, put)
+
+  defp fold_take(k, l, a, b, {ck, cl}, n, acc, put) when k >= ck do
+    if k <= ck + cl do
+      fold_ranges(a, b, {ck, max(cl, k + l - ck)}, n, acc, put)
+    else
+      fold_ranges(a, b, {k, l}, n + 1, put.(acc, ck, cl), put)
+    end
+  end
+
+  defp fold_take(_k, _l, _a, _b, _cur, _n, _acc, _put), do: throw(:unsorted)
+
   @doc "Delete set recomputed by walking every struct (reference for ds_from_store/1)."
   def ds_from_walk(%{items: items} = s) do
     Enum.reduce(s.index, %{}, fn {client, idx}, acc ->

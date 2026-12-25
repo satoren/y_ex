@@ -163,7 +163,17 @@ defmodule Yex.Pure.Update do
 
   @doc "Encodes all structs newer than `remote_sv` plus the full delete set."
   def encode_state_as_update(%Store{} = s, remote_sv) do
-    IO.iodata_to_binary([encode_structs(s, remote_sv), encode_ds(Store.ds_from_store(s))])
+    put_store_ds(encode_structs(s, remote_sv), s)
+  end
+
+  @doc "Appends the store's delete set (v1) to `acc`, in one pass over it."
+  def put_store_ds(acc, s) do
+    entries =
+      Store.reduce_ds(s, fn _ -> <<>> end, fn bin, k, l -> bin |> put_uint(k) |> put_uint(l) end)
+
+    Enum.reduce(entries, put_uint(acc, length(entries)), fn {c, n, bin}, acc ->
+      <<acc |> put_uint(c) |> put_uint(n)::binary, bin::binary>>
+    end)
   end
 
   # The structs are appended to one binary: BEAM grows a binary that is only appended to in
@@ -229,19 +239,20 @@ defmodule Yex.Pure.Update do
   defp put_id(acc, {c, k}), do: acc |> put_uint(c) |> put_uint(k)
   defp put_str(acc, str), do: <<put_uint(acc, byte_size(str))::binary, str::binary>>
 
-  defp put_uint(acc, n) when n < 128, do: <<acc::binary, n>>
-  defp put_uint(acc, n) when n < 0x4000, do: <<acc::binary, 1::1, n &&& 0x7F::7, n >>> 7>>
+  @doc false
+  def put_uint(acc, n) when n < 128, do: <<acc::binary, n>>
+  def put_uint(acc, n) when n < 0x4000, do: <<acc::binary, 1::1, n &&& 0x7F::7, n >>> 7>>
 
-  defp put_uint(acc, n) when n < 0x200000,
+  def put_uint(acc, n) when n < 0x200000,
     do: <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, n >>> 14>>
 
-  defp put_uint(acc, n) when n < 0x10000000,
+  def put_uint(acc, n) when n < 0x10000000,
     do:
       <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7,
         n >>> 21>>
 
   # client ids are often 32 bits or more
-  defp put_uint(acc, n),
+  def put_uint(acc, n),
     do:
       put_uint(
         <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7,
