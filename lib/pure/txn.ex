@@ -54,7 +54,9 @@ defmodule Yex.Pure.Txn do
 
     t = s.txn
 
-    changed? = after_state != t.before_state or s.sv != t.before_sv or ds != %{}
+    # only the touched clients can differ: comparing those beats comparing the whole maps
+    # of a document with many clients
+    changed? = ds != %{} or any_changed?(t, s.sv, after_state)
 
     # observer events (computed before gc)
     quiet = map_size(s.subs) == 0 and not is_map_key(s.extra, :undo)
@@ -209,6 +211,13 @@ defmodule Yex.Pure.Txn do
             st -> Store.try_merge_left(s, st)
           end
       end
+    end)
+  end
+
+  defp any_changed?(t, sv, after_state) do
+    Enum.any?(Map.keys(t.touched), fn c ->
+      Map.get(sv, c) != Map.get(t.before_sv, c) or
+        Map.get(after_state, c) != Map.get(t.before_state, c)
     end)
   end
 
