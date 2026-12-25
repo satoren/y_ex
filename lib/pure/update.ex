@@ -419,7 +419,49 @@ defmodule Yex.Pure.Update do
   Integrates decoded structs and a delete set into the state (which must have an open
   transaction). Structs and deletions that cannot be applied yet are kept as pending.
   """
-  def apply(%Store{} = s, structs_by_client, ds) do
+  # The common case of a sync message: nothing waits, no holes, and every struct can go
+  # in as it comes. One pass, client by client; whatever cannot (a missing dependency,
+  # a gap, structs out of order) is left with the rest of its client's list to the
+  # general loop below, which then sees the same state its own first pass would.
+  def apply(%Store{pending: nil, pending_ds: nil, skips: skips} = s, structs_by_client, ds)
+      when skips == %{} do
+    {s, rest} =
+      structs_by_client
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.reduce({s, []}, fn c, {s, rest} ->
+        case direct_loop(s, Map.fetch!(structs_by_client, c), -1) do
+          {s, []} -> {s, rest}
+          {s, left} -> {s, [{c, left} | rest]}
+        end
+      end)
+
+    cond do
+      rest != [] -> general_apply(s, Map.new(rest), ds)
+      ds == %{} -> s
+      true -> general_apply(s, %{}, ds)
+    end
+  end
+
+  def apply(%Store{} = s, structs_by_client, ds), do: general_apply(s, structs_by_client, ds)
+
+  defp direct_loop(s, [], _prev), do: {s, []}
+
+  defp direct_loop(s, [%{kind: kind, id: {client, clock}, len: len} = st | rest] = q, prev)
+       when kind != :skip and clock > prev do
+    state = Store.get_state(s, client)
+
+    cond do
+      clock + len <= state -> direct_loop(s, rest, clock)
+      clock > state -> {s, q}
+      missing(s, st) != nil -> {s, q}
+      true -> direct_loop(integrate_struct(s, st, state - clock), rest, clock)
+    end
+  end
+
+  defp direct_loop(s, q, _prev), do: {s, q}
+
+  defp general_apply(%Store{} = s, structs_by_client, ds) do
     queues = Map.new(structs_by_client, fn {c, l} -> {c, in_order(l)} end)
 
     # Pending structs are kept in clock order, so the new ones usually go in front or

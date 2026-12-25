@@ -107,6 +107,13 @@ defmodule Yex.Pure.Lib0 do
   def read_var_uint(<<1::1, a::7, 1::1, b::7, 0::1, c::7, rest::binary>>),
     do: {a ||| b <<< 7 ||| c <<< 14, rest}
 
+  # client ids are random 32 bit numbers: four and five bytes are common too
+  def read_var_uint(<<1::1, a::7, 1::1, b::7, 1::1, c::7, 0::1, d::7, rest::binary>>),
+    do: {a ||| b <<< 7 ||| c <<< 14 ||| d <<< 21, rest}
+
+  def read_var_uint(<<1::1, a::7, 1::1, b::7, 1::1, c::7, 1::1, d::7, 0::1, e::7, rest::binary>>),
+    do: {a ||| b <<< 7 ||| c <<< 14 ||| d <<< 21 ||| e <<< 28, rest}
+
   def read_var_uint(bin), do: read_var_uint(bin, 0, 0)
 
   # 10 bytes hold any 64 bit integer; without a limit a long run of continuation bytes
