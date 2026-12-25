@@ -12,18 +12,6 @@ defmodule Yex.Pure.UpdateV2 do
 
   # ================================================================== lib0 signed varint
 
-  defp var_int_signed(abs, neg) do
-    first = if(abs > 63, do: 0x80, else: 0) ||| if(neg, do: 0x40, else: 0) ||| (abs &&& 63)
-    [first | var_rest(abs >>> 6)]
-  end
-
-  defp var_rest(0), do: []
-  defp var_rest(n) when n > 127, do: [0x80 ||| (n &&& 127) | var_rest(n >>> 7)]
-  defp var_rest(n), do: [n]
-
-  defp var_int(v) when v < 0, do: var_int_signed(-v, true)
-  defp var_int(v), do: var_int_signed(v, false)
-
   # returns {abs, negative?, rest}
   defp read_var_int_signed(<<b, rest::binary>>) do
     abs = b &&& 63
@@ -55,29 +43,30 @@ defmodule Yex.Pure.UpdateV2 do
 
   # ================================================================== column encoders
 
+  # Each encoder writes straight into one binary, in the order of `values`.
+
   defp enc_rle([]), do: <<>>
-  defp enc_rle([v | t]), do: enc_rle(t, v, 1, [<<v>>])
+  defp enc_rle([v | t]), do: enc_rle(t, v, 1, <<v>>)
 
   defp enc_rle([v | t], v, count, out), do: enc_rle(t, v, count + 1, out)
 
   defp enc_rle([v | t], _last, count, out),
-    do: enc_rle(t, v, 1, [<<v>>, Lib0.var_uint(count - 1) | out])
+    do: enc_rle(t, v, 1, <<Update.put_uint(out, count - 1)::binary, v>>)
 
-  defp enc_rle([], _last, _count, out), do: out |> Enum.reverse() |> IO.iodata_to_binary()
+  # the last run's count is not written
+  defp enc_rle([], _last, _count, out), do: out
 
-  defp enc_uint_opt_rle(values), do: enc_uint(values, 0, 0, [])
+  defp enc_uint_opt_rle(values), do: enc_uint(values, 0, 0, <<>>)
 
   defp enc_uint([v | t], v, count, out), do: enc_uint(t, v, count + 1, out)
   defp enc_uint([v | t], s, count, out), do: enc_uint(t, v, 1, flush_uint(out, s, count))
-
-  defp enc_uint([], s, count, out),
-    do: flush_uint(out, s, count) |> Enum.reverse() |> IO.iodata_to_binary()
+  defp enc_uint([], s, count, out), do: flush_uint(out, s, count)
 
   defp flush_uint(out, _s, 0), do: out
-  defp flush_uint(out, s, 1), do: [var_int_signed(s, false) | out]
-  defp flush_uint(out, s, count), do: [Lib0.var_uint(count - 2), var_int_signed(s, true) | out]
+  defp flush_uint(out, s, 1), do: put_int(out, s, 0)
+  defp flush_uint(out, s, count), do: out |> put_int(s, 0x40) |> Update.put_uint(count - 2)
 
-  defp enc_int_diff_opt_rle(values), do: enc_diff(values, 0, 0, 0, [])
+  defp enc_int_diff_opt_rle(values), do: enc_diff(values, 0, 0, 0, <<>>)
 
   defp enc_diff([v | t], s, count, diff, out) when count > 0 and diff == v - s,
     do: enc_diff(t, v, count + 1, diff, out)
@@ -85,22 +74,41 @@ defmodule Yex.Pure.UpdateV2 do
   defp enc_diff([v | t], s, count, diff, out),
     do: enc_diff(t, v, 1, v - s, flush_diff(out, count, diff))
 
-  defp enc_diff([], _s, count, diff, out),
-    do: flush_diff(out, count, diff) |> Enum.reverse() |> IO.iodata_to_binary()
+  defp enc_diff([], _s, count, diff, out), do: flush_diff(out, count, diff)
 
   defp flush_diff(out, 0, _), do: out
-  defp flush_diff(out, 1, diff), do: [var_int(diff * 2) | out]
-  defp flush_diff(out, count, diff), do: [Lib0.var_uint(count - 2), var_int(diff * 2 + 1) | out]
+  defp flush_diff(out, 1, diff), do: put_signed(out, diff * 2)
+
+  defp flush_diff(out, count, diff),
+    do: out |> put_signed(diff * 2 + 1) |> Update.put_uint(count - 2)
+
+  defp put_signed(out, v) when v < 0, do: put_int(out, -v, 0x40)
+  defp put_signed(out, v), do: put_int(out, v, 0)
+
+  # lib0 var int: sign bit 0x40 in the first byte, which holds 6 bits of the value
+  defp put_int(out, abs, sign) when abs < 64, do: <<out::binary, sign ||| abs>>
+
+  defp put_int(out, abs, sign),
+    do: put_rest(<<out::binary, 0x80 ||| sign ||| (abs &&& 63)>>, abs >>> 6)
+
+  defp put_rest(out, n) when n < 128, do: <<out::binary, n>>
+  defp put_rest(out, n), do: put_rest(<<out::binary, 0x80 ||| (n &&& 127)>>, n >>> 7)
 
   # strings: utf8 binaries
   defp enc_strings(strings) do
-    {bins, lens} = str_parts(strings, [], [])
-    IO.iodata_to_binary([Lib0.var_string(IO.iodata_to_binary(bins)), enc_uint_opt_rle(lens)])
+    {bins, lens} = str_parts(strings, <<>>, [])
+
+    <<Lib0.var_uint(byte_size(bins)) |> IO.iodata_to_binary()::binary, bins::binary,
+      enc_uint_opt_rle(lens)::binary>>
   end
 
-  defp str_parts([], bins, lens), do: {Enum.reverse(bins), Enum.reverse(lens)}
-  defp str_parts([{b, l} | t], bins, lens), do: str_parts(t, [b | bins], [l | lens])
-  defp str_parts([b | t], bins, lens), do: str_parts(t, [b | bins], [Content.len16(b) | lens])
+  defp str_parts([], bins, lens), do: {bins, :lists.reverse(lens)}
+
+  defp str_parts([{b, l} | t], bins, lens),
+    do: str_parts(t, <<bins::binary, b::binary>>, [l | lens])
+
+  defp str_parts([b | t], bins, lens),
+    do: str_parts(t, <<bins::binary, b::binary>>, [Content.len16(b) | lens])
 
   # ================================================================== encoder
 

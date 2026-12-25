@@ -335,6 +335,32 @@ defmodule Yex.Pure.Store do
   The items come along so that encoding looks each one up only once.
   """
   def client_entries_from(s, c, clock) do
+    stop = Map.get(s.sv, c, 0)
+
+    # structs usually tile the clocks: step from one to the next, fetching each once
+    with true <- clock < stop,
+         {_, k} = id <- find_start(s, {c, clock}),
+         itm(len: len) = it = :erlang.map_get(id, s.items),
+         rest when is_list(rest) <- items_up_to(s.items, c, k + len, stop, []) do
+      [{:item, it, clock - k} | rest]
+    else
+      _ -> client_entries_indexed(s, c, clock)
+    end
+  end
+
+  defp items_up_to(_items, _c, k, stop, acc) when k >= stop, do: :lists.reverse(acc)
+
+  defp items_up_to(items, c, k, stop, acc) do
+    case items do
+      %{{^c, ^k} => itm(len: len) = it} ->
+        items_up_to(items, c, k + len, stop, [{:item, it, 0} | acc])
+
+      _ ->
+        :hole
+    end
+  end
+
+  defp client_entries_indexed(s, c, clock) do
     ids =
       case client_structs_from(s, c, clock) do
         [] ->
