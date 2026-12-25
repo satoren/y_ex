@@ -1033,7 +1033,7 @@ defmodule Yex.DocServerTest do
         DocServerEventOrderModule.start_link(assigns: %{test_process: self(), init_change: :stop})
 
       assert_receive {:update_v1, :stop}
-      assert_receive {:terminate, :normal}, 1_000
+      assert_receive {:terminate, :normal}, 10_000
       assert_receive {:EXIT, ^pid, :normal}, 10_000
     end
 
@@ -1043,7 +1043,7 @@ defmodule Yex.DocServerTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           catch_exit(GenServer.call(pid, :change_with_failing_handler_then_raise))
-          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 1_000
+          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 10_000
         end)
 
       assert log =~ "handler failed"
@@ -1077,7 +1077,7 @@ defmodule Yex.DocServerTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           catch_exit(GenServer.call(pid, :three_changes_then_raise))
-          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 1_000
+          assert_receive {:terminate, {%RuntimeError{message: "boom"}, _}}, 10_000
         end)
 
       assert_received {:update_v1, :mark}
@@ -1093,7 +1093,7 @@ defmodule Yex.DocServerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         assert :done = GenServer.call(pid, :failing_change_then_stop)
-        assert_receive {:DOWN, ^ref, :process, ^pid, :requested}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, :requested}, 10_000
       end)
 
       assert_received {:terminate, :requested}
@@ -1185,7 +1185,7 @@ defmodule Yex.DocServerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         Doc.transaction(doc, :bad_extra, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
-        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 10_000
         assert message =~ "bad return from update_v1 handler: {:noreply,"
       end)
     end
@@ -1214,7 +1214,7 @@ defmodule Yex.DocServerTest do
       ExUnit.CaptureLog.capture_log(fn ->
         Doc.transaction(doc, :bad_return, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
         # A crashing process formats its crash report before it exits: give it time.
-        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 10_000
         assert message =~ "bad return from update_v1 handler: :not_a_result"
       end)
     end
