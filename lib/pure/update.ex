@@ -307,9 +307,9 @@ defmodule Yex.Pure.Update do
 
   # The structs are appended to one binary: BEAM grows a binary that is only appended to in
   # place, which is cheaper than building and flattening an iolist of small pieces.
-  def encode_structs(s, remote_sv) do
-    specs = client_specs(s, remote_sv)
+  def encode_structs(s, remote_sv), do: encode_specs(s, client_specs(s, remote_sv))
 
+  defp encode_specs(s, specs) do
     Enum.reduce(specs, put_uint(<<>>, length(specs)), fn {c, clock}, acc ->
       case walk_client(s, c, clock) do
         {n, bin} ->
@@ -550,8 +550,35 @@ defmodule Yex.Pure.Update do
   def write_id({c, k}), do: [Lib0.var_uint(c), Lib0.var_uint(k)]
 
   @doc "Update produced by a transaction."
-  def encode_txn_update(s, before_state, ds) do
-    IO.iodata_to_binary([encode_structs(s, before_state), encode_ds(ds)])
+  def encode_txn_update(s, before_state, ds, touched \\ nil)
+
+  def encode_txn_update(s, before_state, ds, nil),
+    do: IO.iodata_to_binary([encode_structs(s, before_state), encode_ds(ds)])
+
+  # only the clients the transaction touched can have structs past `before_state`: a server
+  # document holds many clients, and a keystroke touches one
+  def encode_txn_update(s, before_state, ds, touched) do
+    specs =
+      touched
+      |> Map.keys()
+      |> Enum.flat_map(fn c ->
+        case public_clock(s, c) do
+          nil -> []
+          k -> if newer?(before_state, c, k), do: [c], else: []
+        end
+      end)
+      |> Enum.sort(:desc)
+      |> Enum.map(fn c -> {c, max(Map.get(before_state, c, 0), first_clock(s, c))} end)
+
+    IO.iodata_to_binary([encode_specs(s, specs), encode_ds(ds)])
+  end
+
+  # the client's entry of Store.public_sv/1
+  defp public_clock(%{skips: skips, sv: sv}, c) do
+    case skips do
+      %{^c => [{k, _} | _]} -> k
+      _ -> Map.get(sv, c)
+    end
   end
 
   # Encodes decoded (not integrated) structs, e.g. pending ones.

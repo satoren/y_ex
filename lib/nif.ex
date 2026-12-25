@@ -631,6 +631,27 @@ defmodule Yex.Nif do
     end
   end
 
+  @doc false
+  # The update of a sync message applied in a transaction of its own with `origin`: one
+  # call to the document's process instead of the three of Yex.Doc.transaction/3 around
+  # apply_sync_update_payload_v1/3.
+  def apply_sync_update_payload_v1_in_transaction(doc, payload, origin) do
+    case Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
+      {:ok, update} ->
+        write(doc, nil, fn local ->
+          local = LocalDoc.begin_transaction(local, origin)
+
+          case LocalDoc.apply_update(local, update) do
+            {:ok, local} -> {LocalDoc.commit_transaction(local), :ok}
+            error -> {LocalDoc.commit_transaction(local), error}
+          end
+        end)
+
+      err ->
+        err
+    end
+  end
+
   def apply_sync_update_payload_v1_dirty(doc, txn, payload),
     do: apply_sync_update_payload_v1(doc, txn, payload)
 

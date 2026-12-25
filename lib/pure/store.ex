@@ -503,6 +503,9 @@ defmodule Yex.Pure.Store do
   end
 
   @doc "Clock of the client's first struct, or nil."
+  # most clients still have their struct at clock 0 (merges and gc keep it)
+  def first_clock(%{items: items}, client) when is_map_key(items, {client, 0}), do: 0
+
   def first_clock(s, client) do
     case s.index do
       %{^client => idx} -> ClockIndex.min(idx)

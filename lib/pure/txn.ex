@@ -58,12 +58,23 @@ defmodule Yex.Pure.Txn do
 
     # observer events (computed before gc)
     quiet = map_size(s.subs) == 0 and not is_map_key(s.extra, :undo)
-    s = if quiet, do: s, else: s |> Events.emit() |> Yex.Pure.Undo.after_transaction()
+    # the kinds of subscription there are, looked up once
+    kinds = sub_kinds(s.subs)
+
+    s =
+      cond do
+        quiet -> s
+        is_map_key(kinds, :observe) or is_map_key(kinds, :observe_deep) -> Events.emit(s)
+        true -> s
+      end
+
+    s = if quiet, do: s, else: Yex.Pure.Undo.after_transaction(s)
 
     # update messages
     update =
-      if changed? and (want_update or has_subs?(s, [:update_v1, :update_v2])) do
-        Update.encode_txn_update(s, t.before_state, ds)
+      if changed? and
+           (want_update or is_map_key(kinds, :update_v1) or is_map_key(kinds, :update_v2)) do
+        Update.encode_txn_update(s, t.before_state, ds, t.touched)
       end
 
     # gc + merge
@@ -83,9 +94,9 @@ defmodule Yex.Pure.Txn do
         end
 
         s
-        |> notify(:transaction_cleanup, cleanup, t.origin)
-        |> notify(:update_v1, fn -> update end, t.origin)
-        |> notify(:update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
+        |> notify_if(kinds, :transaction_cleanup, cleanup, t.origin)
+        |> notify_if(kinds, :update_v1, fn -> update end, t.origin)
+        |> notify_if(kinds, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
       else
         s
       end
@@ -200,6 +211,16 @@ defmodule Yex.Pure.Txn do
       end
     end)
   end
+
+  defp sub_kinds(subs) when map_size(subs) == 0, do: %{}
+
+  defp sub_kinds(subs),
+    do: :maps.fold(fn _, sub, acc -> Map.put(acc, sub.kind, true) end, %{}, subs)
+
+  defp notify_if(s, kinds, kind, payload_fun, origin) when is_map_key(kinds, kind),
+    do: notify(s, kind, payload_fun, origin)
+
+  defp notify_if(s, _kinds, _kind, _payload_fun, _origin), do: s
 
   def has_subs?(%{subs: subs}, _kinds) when map_size(subs) == 0, do: false
   def has_subs?(s, kinds), do: Enum.any?(s.subs, fn {_, sub} -> sub.kind in kinds end)
