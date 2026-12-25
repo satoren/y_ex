@@ -1,6 +1,7 @@
 rustler::atoms! {
     ok,
     fallback,
+    dirty,
     nil,
     undefined,
     true_ = "true",

@@ -5,6 +5,7 @@
 //! iteration through the NIF API is slower than a lookup per struct.)
 
 use crate::atoms;
+use crate::budget::{self, tick};
 use crate::decode::{timed, wrap};
 use crate::item;
 use crate::{Fallback, R};
@@ -33,6 +34,7 @@ fn push_string(it: &item::Rec, out: &mut Vec<u8>) -> R<()> {
         if let Some((c, n)) = item::small_tuple(it.get(item::CONTENT)) {
             if n == 2 && atoms::string() == c[0] {
                 let s: Binary = c[1].decode().map_err(|_| Fallback)?;
+                budget::bytes(s.len())?;
                 out.extend_from_slice(s.as_slice());
             }
         }
@@ -44,6 +46,7 @@ fn push_string(it: &item::Rec, out: &mut Vec<u8>) -> R<()> {
 fn chain<'a>(items: Term<'a>, start: Term<'a>, out: &mut Vec<u8>) -> R<()> {
     let mut cur = start;
     while atoms::nil() != cur {
+        tick(1)?;
         let it = item::rec(items.map_get(cur).map_err(|_| Fallback)?)?;
         push_string(&it, out)?;
         cur = it.get(item::RIGHT);

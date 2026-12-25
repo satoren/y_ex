@@ -8,6 +8,7 @@
 
 mod any;
 mod atoms;
+mod budget;
 mod decode;
 mod ds;
 mod encode;

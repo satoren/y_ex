@@ -18,6 +18,9 @@ defmodule Yex.Pure.Native do
   @doc "Whether the NIF is compiled in."
   def enabled?, do: @enabled
 
+  # The variants for a normal scheduler give up after 1 ms and return `:dirty`: an input may
+  # be far more work than its size tells. The dirty variant then starts over.
+  #
   # Inputs above these sizes run on a dirty CPU scheduler: a NIF should not hold a normal
   # one for more than about 1 ms, and each of these took 0.3 to 0.8 ms at its limit when
   # measured. Not everything goes there, as the switch costs from 6 to over 100 us.
@@ -39,7 +42,10 @@ defmodule Yex.Pure.Native do
   def decode_v1(bin, known) when byte_size(bin) > @dirty_v1_bytes,
     do: decoded(decode_update_v1_dirty(bin, known))
 
-  def decode_v1(bin, known), do: decoded(decode_update_v1(bin, known))
+  def decode_v1(bin, known) do
+    with(:dirty <- decode_update_v1(bin, known), do: decode_update_v1_dirty(bin, known))
+    |> decoded()
+  end
 
   @doc """
   Encodes the structs part of an update v1 from the store: `{:ok, binary}` or `:fallback`.
@@ -50,8 +56,10 @@ defmodule Yex.Pure.Native do
       when map_size(items) > @dirty_items or clocks > @dirty_clocks,
       do: encode_structs_v1_dirty(items, index, clients)
 
-  def encode_structs(items, index, clients, _clocks),
-    do: encode_structs_v1(items, index, clients)
+  def encode_structs(items, index, clients, _clocks) do
+    with :dirty <- encode_structs_v1(items, index, clients),
+         do: encode_structs_v1_dirty(items, index, clients)
+  end
 
   @doc "Decodes an update v2, with `known` as for decode_v1/2 (the v2 delete set)."
   def decode_v2(bin, known \\ "")
@@ -59,7 +67,10 @@ defmodule Yex.Pure.Native do
   def decode_v2(bin, known) when byte_size(bin) > @dirty_v2_bytes,
     do: decoded(decode_update_v2_dirty(bin, known))
 
-  def decode_v2(bin, known), do: decoded(decode_update_v2(bin, known))
+  def decode_v2(bin, known) do
+    with(:dirty <- decode_update_v2(bin, known), do: decode_update_v2_dirty(bin, known))
+    |> decoded()
+  end
 
   # The decoders return structs as tuples; map literals here are far cheaper
   # than building maps through the NIF API.
@@ -95,39 +106,51 @@ defmodule Yex.Pure.Native do
       when map_size(items) > @dirty_items or clocks > @dirty_clocks,
       do: encode_store_v2_dirty(items, index, clients, ds)
 
-  def encode_store_v2(items, index, clients, ds, _clocks),
-    do: encode_store_v2_nif(items, index, clients, ds)
+  def encode_store_v2(items, index, clients, ds, _clocks) do
+    with :dirty <- encode_store_v2_nif(items, index, clients, ds),
+         do: encode_store_v2_dirty(items, index, clients, ds)
+  end
 
   @doc "`Yex.Pure.UpdateV2.encode_decoded/3` for sorted, non-empty `[{client, structs}]`."
   def encode_decoded_v2(clients, ds) do
-    if Enum.reduce(clients, 0, fn {_, l}, n -> n + length(l) end) > @dirty_items,
-      do: encode_decoded_v2_dirty(clients, ds),
-      else: encode_decoded_v2_nif(clients, ds)
+    small = Enum.reduce(clients, 0, fn {_, l}, n -> n + length(l) end) <= @dirty_items
+
+    with :dirty <- if(small, do: encode_decoded_v2_nif(clients, ds), else: :dirty),
+         do: encode_decoded_v2_dirty(clients, ds)
   end
 
   @doc "`Yex.Pure.Update.load_into_empty/2`: the store fields after loading `bin`, or `:fallback`."
   def load_v1(bin, roots, utf16, skip_gc) when byte_size(bin) > @dirty_load_v1_bytes,
     do: load_update_v1_dirty(bin, roots, utf16, skip_gc)
 
-  def load_v1(bin, roots, utf16, skip_gc), do: load_update_v1(bin, roots, utf16, skip_gc)
+  def load_v1(bin, roots, utf16, skip_gc) do
+    with :dirty <- load_update_v1(bin, roots, utf16, skip_gc),
+         do: load_update_v1_dirty(bin, roots, utf16, skip_gc)
+  end
 
   def load_v2(bin, roots, utf16, skip_gc) when byte_size(bin) > @dirty_load_v2_bytes,
     do: load_update_v2_dirty(bin, roots, utf16, skip_gc)
 
-  def load_v2(bin, roots, utf16, skip_gc), do: load_update_v2(bin, roots, utf16, skip_gc)
+  def load_v2(bin, roots, utf16, skip_gc) do
+    with :dirty <- load_update_v2(bin, roots, utf16, skip_gc),
+         do: load_update_v2_dirty(bin, roots, utf16, skip_gc)
+  end
 
   @doc "Concatenated live strings of the text list starting at `start`, `len` long."
   def text_string(items, start, len)
       when map_size(items) > @dirty_items or len > @dirty_clocks,
       do: text_string_dirty(items, start)
 
-  def text_string(items, start, _len), do: text_string_nif(items, start)
+  def text_string(items, start, _len) do
+    with :dirty <- text_string_nif(items, start), do: text_string_dirty(items, start)
+  end
 
   @doc "The delete set `ds` with the `pend`ing ranges, encoded (v2 with `v2` true)."
   def encode_ds(ds, pend, v2) do
-    if Enum.reduce(ds, 0, fn {_, l}, n -> n + length(l) end) > @dirty_ds_ranges,
-      do: encode_ds_dirty(ds, pend, v2),
-      else: encode_ds_nif(ds, pend, v2)
+    small = Enum.reduce(ds, 0, fn {_, l}, n -> n + length(l) end) <= @dirty_ds_ranges
+
+    with :dirty <- if(small, do: encode_ds_nif(ds, pend, v2), else: :dirty),
+         do: encode_ds_dirty(ds, pend, v2)
   end
 
   if @enabled do

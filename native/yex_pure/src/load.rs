@@ -9,6 +9,7 @@
 
 use crate::any;
 use crate::atoms;
+use crate::budget::{self, tick};
 use crate::decode::{timed, wrap};
 use crate::encode::byte_at16;
 use crate::json;
@@ -139,6 +140,10 @@ impl<'a> C<'a> {
                         return;
                     }
                 }
+                if let S::Own(v) = a {
+                    v.extend_from_slice(b.get(src));
+                    return;
+                }
                 let mut v = a.get(src).to_vec();
                 v.extend_from_slice(b.get(src));
                 *a = S::Own(v);
@@ -259,6 +264,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
         let num = r.var_uint()?;
         let client = r.var_uint()?;
         let mut clock = r.var_uint()?;
+        tick(1 + clients.len() as u32 / 64)?;
         let pos = match clients.iter().position(|(c, _)| *c == client) {
             Some(p) => p,
             None => {
@@ -267,6 +273,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
             }
         };
         for _ in 0..num {
+            tick(1)?;
             let info = r.u8()?;
             let st = match info & 0x1F {
                 0 => DStruct::Gc((client, clock), r.var_uint()?),
@@ -319,7 +326,9 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
         let client = r.var_uint()?;
         let m = r.var_uint()?;
         let mut ranges = Vec::new();
+        tick(1 + ds.len() as u32 / 64)?;
         for _ in 0..m {
+            tick(1)?;
             let k = r.var_uint()?;
             let l = r.var_uint()?;
             clock_end(k, l)?;
@@ -347,6 +356,7 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
         let num = d.rest.var_uint()?;
         let client = d.client.read()?;
         let mut clock = d.rest.var_uint()?;
+        tick(1 + clients.len() as u32 / 64)?;
         let pos = match clients.iter().position(|(c, _)| *c == client) {
             Some(p) => p,
             None => {
@@ -491,7 +501,9 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
         let m = r.var_uint()?;
         let mut cur: u64 = 0;
         let mut ranges = Vec::new();
+        tick(1 + ds.len() as u32 / 64)?;
         for _ in 0..m {
+            tick(1)?;
             let k = cur.checked_add(r.var_uint()?).ok_or(Fallback)?;
             let l = r.var_uint()?.checked_add(1).ok_or(Fallback)?;
             cur = clock_end(k, l)?;
@@ -898,7 +910,7 @@ impl<'a, 's> St<'a, 's> {
                 None if it.ps.is_some() => self.leftmost(bps_head),
                 None => bstart,
             };
-            it.left = self.resolve_conflicts(&it, o);
+            it.left = self.resolve_conflicts(&it, o)?;
         }
         let new_idx = self.items.len();
         let mut new_start = false;
@@ -981,15 +993,16 @@ impl<'a, 's> St<'a, 's> {
         Ok(())
     }
 
-    fn resolve_conflicts(&self, it: &It<'a>, mut o: Option<usize>) -> Option<usize> {
+    fn resolve_conflicts(&self, it: &It<'a>, mut o: Option<usize>) -> R<Option<usize>> {
         let mut left = it.left;
         let mut conflicting: FastSet<usize> = FastSet::default();
         let mut before_origin: FastSet<usize> = FastSet::default();
         let c = it.id.0;
         loop {
+            tick(1)?;
             let oi_idx = match o {
-                None => return left,
-                Some(x) if Some(x) == it.right => return left,
+                None => return Ok(left),
+                Some(x) if Some(x) == it.right => return Ok(left),
                 Some(x) => x,
             };
             let oi = &self.items[oi_idx];
@@ -1000,7 +1013,7 @@ impl<'a, 's> St<'a, 's> {
                     left = Some(oi_idx);
                     conflicting.clear();
                 } else if it.ro == oi.ro {
-                    return left;
+                    return Ok(left);
                 }
                 o = oi.right;
             } else if let Some(oo) = oi.origin.and_then(|x| self.find_start(x)) {
@@ -1011,10 +1024,10 @@ impl<'a, 's> St<'a, 's> {
                     }
                     o = oi.right;
                 } else {
-                    return left;
+                    return Ok(left);
                 }
             } else {
-                return left;
+                return Ok(left);
             }
         }
     }
@@ -1151,37 +1164,51 @@ impl<'a, 's> St<'a, 's> {
             && a.content.mergeable(&b.content)
     }
 
-    fn try_merge_left(&mut self, mut i: usize) {
+    /// Merges the struct with the ones before it as long as they fit. `owner` keeps the
+    /// merged structs: nothing looks their clocks up afterwards.
+    fn try_merge_left(&mut self, i: usize) {
+        // contents of the merged structs, last one first: appended at the end, as adding
+        // each to the one before would copy all that follow it every time
+        let mut tail: Vec<C<'a>> = Vec::new();
+        let first = self.merge_chain(i, &mut tail);
+        let src = self.src;
+        let content = &mut self.items[first].content;
+        for c in tail.into_iter().rev() {
+            content.merge(c, src);
+        }
+    }
+
+    /// The first struct of the chain ending in `i`, with the others folded into it except
+    /// for their contents.
+    fn merge_chain(&mut self, mut i: usize, tail: &mut Vec<C<'a>>) -> usize {
         loop {
             if !self.items[i].alive {
-                return;
+                return i;
             }
             let (c, k) = self.items[i].id;
             if !matches!(self.items[i].content, C::Gc)
                 && self.items[i].origin != k.checked_sub(1).map(|p| (c, p))
             {
-                return;
+                return i;
             }
             if k == 0 {
-                return;
+                return i;
             }
             let li = match self.find_start((c, k - 1)) {
-                None => return,
+                None => return i,
                 Some(l) => l,
             };
             if !self.mergeable(li, i) {
-                return;
+                return i;
             }
-            let right_content = std::mem::replace(&mut self.items[i].content, C::Gc);
+            tail.push(std::mem::replace(&mut self.items[i].content, C::Gc));
             let (rlen, rulen, rright, rps, rparent) = {
                 let r = &self.items[i];
                 (r.len, r.ulen, r.right, r.ps.clone(), r.parent)
             };
-            let src = self.src;
             {
                 let l = &mut self.items[li];
                 l.len += rlen;
-                l.content.merge(right_content, src);
                 l.ulen = match (l.ulen, rulen) {
                     (Some(a), Some(b)) => Some(a + b),
                     _ => None,
@@ -1189,7 +1216,6 @@ impl<'a, 's> St<'a, 's> {
                 l.right = rright;
             }
             self.items[i].alive = false;
-            self.set_owner(c, k, k + rlen, li as u32 + 1);
             if let Some(rr) = rright {
                 if !matches!(self.items[li].content, C::Gc) {
                     self.items[rr].left = Some(li);
@@ -1409,6 +1435,9 @@ fn load<'a>(
                     // a hole before it, or a partial overlap
                     return Err(Fallback);
                 }
+                tick(1)?;
+                // its clocks in `owner`
+                budget::bytes(4 * len as usize)?;
                 let st = queue.pop_front().unwrap();
                 s.integrate_struct(st)?;
                 progress = true;
@@ -1440,6 +1469,7 @@ fn load<'a>(
             }
             let mut sid = s.clean_start((client, clock))?;
             loop {
+                tick(1)?;
                 let k = s.items[sid].id.1;
                 if k >= end {
                     break;
@@ -1473,6 +1503,7 @@ fn load<'a>(
     for c in cs {
         let mut k = s.state(c);
         while k > 0 {
+            tick(1)?;
             match s.find_start((c, k - 1)) {
                 Some(i) => {
                     let start = s.items[i].id.1;
@@ -1522,6 +1553,7 @@ fn output<'a>(env: Env<'a>, bin: &Binary<'a>, s: &St<'a, '_>) -> R<Term<'a>> {
     let mut vals = Vec::with_capacity(s.items.len());
     let mut buckets: FastMap<u64, BTreeMap<u64, Vec<u64>>> = FastMap::default();
     for it in s.items.iter().filter(|it| it.alive) {
+        tick(1)?;
         let content = match &it.content {
             C::Gc => gc_t,
             C::Deleted => del_t,

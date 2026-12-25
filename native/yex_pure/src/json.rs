@@ -5,6 +5,7 @@
 //! falls back to Elixir.
 
 use crate::atoms;
+use crate::budget::{self, tick};
 use crate::reader::MAX_DEPTH;
 use crate::{Fallback, R};
 use rustler::{Binary, Encoder, Env, OwnedBinary, Term, TermType};
@@ -53,6 +54,7 @@ impl<'s, 'a> Parser<'s, 'a> {
     }
 
     fn value(&mut self, depth: u32) -> R<Term<'a>> {
+        tick(1)?;
         let env = self.env;
         let c = self.peek()?;
         if matches!(c, b'{' | b'[') && depth >= MAX_DEPTH {
@@ -284,6 +286,7 @@ pub fn encode_top(out: &mut Vec<u8>, t: Term) -> R<()> {
 }
 
 fn encode(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
+    tick(1)?;
     if depth > MAX_DEPTH {
         return Err(Fallback);
     }
@@ -392,6 +395,7 @@ fn key_bytes(k: Term) -> R<Vec<u8>> {
 }
 
 fn string(out: &mut Vec<u8>, s: &[u8]) -> R<()> {
+    budget::bytes(s.len())?;
     if std::str::from_utf8(s).is_err() {
         return Err(Fallback);
     }

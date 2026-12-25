@@ -4,7 +4,7 @@ defmodule Yex.Pure.NativeTest do
   use ExUnit.Case, async: true
 
   alias Yex.{Doc, Text, Array, Map, XmlFragment, XmlElement, XmlText}
-  alias Yex.Pure.{DocProc, Native, Store, Update, UpdateV2}
+  alias Yex.Pure.{Lib0, DocProc, Native, Store, Update, UpdateV2}
 
   @moduletag skip: not Native.enabled?()
 
@@ -229,6 +229,86 @@ defmodule Yex.Pure.NativeTest do
     Text.delete(Doc.get_text(other, "t"), 0, 1)
     {other1, _} = Update.ds_bin(store(other))
     assert {^structs, ^ds, ^rest} = Update.decode(u1, other1)
+  end
+
+  # 100,000 structs of one deleted clock each, in run-length encoded columns
+  defp packed_v2(n) do
+    uint = &IO.iodata_to_binary(Lib0.var_uint(&1))
+    buf = &(uint.(byte_size(&1)) <> &1)
+    lens = <<0x41>> <> uint.(n - 2)
+    empty = buf.("")
+
+    <<0>> <>
+      empty <>
+      buf.(<<7>>) <>
+      empty <>
+      empty <>
+      buf.(<<0>>) <>
+      buf.(empty) <> empty <> empty <> buf.(lens) <> uint.(1) <> uint.(n) <> uint.(0) <> uint.(0)
+  end
+
+  test "a small update that is much work leaves the normal scheduler" do
+    update = packed_v2(100_000)
+    assert byte_size(update) < 40
+    assert Native.decode_update_v2(update, "") == :dirty
+    assert Native.load_update_v2(update, [], false, false) == :dirty
+
+    assert {:ok, {%{7 => structs}, _, _}} = Native.decode_v2(update)
+    assert length(structs) == 100_000
+
+    doc = Doc.new()
+    assert :ok = Yex.apply_update_v2(doc, update)
+
+    assert {:ok, <<1, 1, 7, 0, 0, 160, 141, 6, 1, 7, 1, 0, 160, 141, 6>>} =
+             Yex.encode_state_as_update(doc)
+  end
+
+  test "a few structs holding much data leave the normal scheduler" do
+    doc = Doc.new()
+    m = Doc.get_map(doc, "m")
+    for i <- 1..40, do: Map.set(m, "k#{i}", i)
+    Map.set(m, "big", %Yex.Buffer{data: :binary.copy(<<255, 0>>, 200_000)})
+    s = store(doc)
+    {specs, expected} = elixir_encode(s, %{})
+    native = Update.native_specs(s, specs)
+    ds = UpdateV2.encode_ds(Store.ds_from_store(s))
+
+    assert Native.encode_structs_v1(s.items, s.index, native) == :dirty
+    assert Native.encode_store_v2_nif(s.items, s.index, native, ds) == :dirty
+    assert Native.encode_structs(s.items, s.index, native, 41) == {:ok, expected}
+
+    assert Native.encode_store_v2(s.items, s.index, native, ds, 41) ==
+             {:ok, UpdateV2.encode_state_as_update_elixir(s, specs, {:encoded, ds})}
+  end
+
+  test "a long run of structs merges into one when loaded" do
+    uint = &IO.iodata_to_binary(Lib0.var_uint(&1))
+    n = 5_000
+
+    for {content, check} <- [
+          {fn i -> <<4, 1, ?a + rem(i, 26)>> end, &Text.to_string(Doc.get_text(&1, "t"))},
+          {fn i -> <<8, 1, 125, rem(i, 60)>> end, &Array.to_list(Doc.get_array(&1, "t"))}
+        ] do
+      structs =
+        for i <- 0..(n - 1), into: <<>> do
+          <<cref, rest::binary>> = content.(i)
+
+          if i == 0,
+            do: <<cref, 1, 1, "t", rest::binary>>,
+            else: <<cref + 0x80, 5>> <> uint.(i - 1) <> rest
+        end
+
+      update = <<1>> <> uint.(n) <> <<5, 0>> <> structs <> <<0>>
+      doc = Doc.new()
+      assert :ok = Yex.apply_update(doc, update)
+      assert map_size(store(doc).items) == 1
+
+      # one struct already there: integrated in Elixir instead
+      other = Doc.new()
+      Map.set(Doc.get_map(other, "m"), "x", 1)
+      assert :ok = Yex.apply_update(other, update)
+      assert check.(doc) == check.(other)
+    end
   end
 
   test "both schedulers' variants of the delete set encoder give the same bytes" do

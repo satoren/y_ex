@@ -3,6 +3,7 @@
 
 use crate::any::{self, sub};
 use crate::atoms;
+use crate::budget::{self, tick};
 use crate::decode::{timed, wrap};
 use crate::encode::{byte_at16, client_structs, content_ref};
 use crate::item;
@@ -233,7 +234,7 @@ impl<'a, 'b> Dec<'a, 'b> {
     /// Takes `n` elements off the budget.
     pub(crate) fn consume(&mut self, n: u64) -> R<()> {
         self.elements = self.elements.checked_sub(n).ok_or(Fallback)?;
-        Ok(())
+        tick(1)
     }
 
     /// Next string off the string column as (offset, byte length) in `bin`.
@@ -317,6 +318,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
         let num = d.rest.var_uint()?;
         let client = d.client.read()?;
         let mut clock = d.rest.var_uint()?;
+        tick(1)?;
         by_client.entry(client).or_insert_with(|| {
             order.push(client);
             Vec::new()
@@ -398,6 +400,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
             Vec::new()
         });
         for _ in 0..m {
+            tick(1)?;
             let diff = r.var_uint()?;
             let len1 = r.var_uint()?;
             let k = cur.checked_add(diff).ok_or(Fallback)?;
@@ -435,6 +438,7 @@ fn read_content<'a>(d: &mut Dec<'a, '_>, cref: u8) -> R<(Term<'a>, u64)> {
             d.consume(n)?;
             let mut items = Vec::with_capacity((n as usize).min(4096));
             for _ in 0..n {
+                tick(1)?;
                 let (_, s) = d.str()?;
                 items.push(if s == b"undefined" {
                     atoms::undefined().encode(env)
@@ -682,6 +686,7 @@ fn write_struct<'a>(
     len: u64,
     offset: u64,
 ) -> R<()> {
+    tick(1)?;
     let env = cx.env;
     let kind = match st {
         Src::Map(m) => m.map_get(atoms::kind().encode(env)).ok(),
@@ -782,6 +787,7 @@ fn write_content<'a>(
     } else if atoms::string() == ctag && arity == 2 {
         let s: Binary = c[1].decode().map_err(|_| Fallback)?;
         let s = s.as_slice();
+        budget::bytes(s.len())?;
         if offset == 0 {
             e.str(s);
         } else {
@@ -824,6 +830,7 @@ fn write_content<'a>(
         return Err(Fallback);
     } else if atoms::binary() == ctag && arity == 2 {
         let b: Binary = c[1].decode().map_err(|_| Fallback)?;
+        budget::bytes(b.len())?;
         writer::var_bytes(&mut e.rest, b.as_slice());
     } else if atoms::embed() == ctag && arity == 2 {
         any::write(&mut e.rest, c[1])?;

@@ -3,6 +3,7 @@
 
 use crate::any;
 use crate::atoms;
+use crate::budget::{self, tick};
 use crate::decode::{timed, wrap};
 use crate::item;
 use crate::json;
@@ -54,6 +55,7 @@ fn encode<'a>(
         let mut count: u64 = 0;
         let mut pos = clock;
         for (k, it) in list {
+            tick(1)?;
             let it = item::rec(it)?;
             let len = it.len()?;
             if k + len <= pos {
@@ -347,6 +349,7 @@ fn write_content<'a>(
     } else if atoms::string() == ctag && arity == 2 {
         let s: Binary = c[1].decode().map_err(|_| Fallback)?;
         let s = s.as_slice();
+        budget::bytes(s.len())?;
         if offset == 0 {
             writer::var_bytes(out, s);
         } else {
@@ -398,6 +401,7 @@ fn write_content<'a>(
         writer::var_bytes(out, &j);
     } else if atoms::binary() == ctag && arity == 2 {
         let b: Binary = c[1].decode().map_err(|_| Fallback)?;
+        budget::bytes(b.len())?;
         writer::var_bytes(out, b.as_slice());
     } else if atoms::embed() == ctag && arity == 2 {
         let mut j = Vec::new();
@@ -409,6 +413,7 @@ fn write_content<'a>(
         any::write(out, c[2])?;
     } else if atoms::move_() == ctag && arity == 2 {
         let b: Binary = c[1].decode().map_err(|_| Fallback)?;
+        budget::bytes(b.len())?;
         out.extend_from_slice(b.as_slice());
     } else {
         return Err(Fallback);

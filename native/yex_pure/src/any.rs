@@ -1,6 +1,7 @@
 //! lib0 `Any` values, mirroring `Yex.Pure.Lib0.read_any/1` and `Lib0.any/1`.
 
 use crate::atoms;
+use crate::budget::{self, tick};
 use crate::reader::{Reader, MAX_DEPTH};
 use crate::writer;
 use crate::{Fallback, R};
@@ -13,6 +14,7 @@ pub fn read<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader) -> R<Term<'a>> {
 }
 
 fn read_nested<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, depth: u32) -> R<Term<'a>> {
+    tick(1)?;
     let tag = r.u8()?;
     if matches!(tag, 117 | 118) && depth >= MAX_DEPTH {
         return Err(Fallback);
@@ -95,6 +97,7 @@ pub fn write(out: &mut Vec<u8>, t: Term) -> R<()> {
 
 /// Deeper values can only come from local edits; Elixir encodes those.
 fn write_nested(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
+    tick(1)?;
     if depth > MAX_DEPTH {
         return Err(Fallback);
     }
@@ -122,6 +125,7 @@ fn write_nested(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
         }
         TermType::Binary => {
             let b: Binary = t.decode().map_err(|_| Fallback)?;
+            budget::bytes(b.len())?;
             if std::str::from_utf8(b.as_slice()).is_ok() {
                 out.push(119);
             } else {
@@ -133,6 +137,7 @@ fn write_nested(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
             let els = rustler::types::tuple::get_tuple(t).map_err(|_| Fallback)?;
             if els.len() == 2 && els[0] == atoms::buffer().encode(t.get_env()) {
                 let b: Binary = els[1].decode().map_err(|_| Fallback)?;
+                budget::bytes(b.len())?;
                 out.push(116);
                 writer::var_bytes(out, b.as_slice());
             } else {
@@ -155,6 +160,7 @@ fn write_nested(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
                         .map_get(atoms::data().encode(env))
                         .and_then(|d| d.decode())
                         .map_err(|_| Fallback)?;
+                    budget::bytes(b.len())?;
                     out.push(116);
                     writer::var_bytes(out, b.as_slice());
                     return Ok(());

@@ -2,6 +2,7 @@
 
 use crate::any::{self, sub};
 use crate::atoms;
+use crate::budget::{self, tick};
 use crate::json;
 use crate::reader::{clock_end, utf16_len, Reader};
 use crate::{Fallback, R};
@@ -27,9 +28,13 @@ fn decode_update_v1_dirty<'a>(env: Env<'a>, bin: Binary<'a>, known: Binary<'a>) 
 /// `wrap` for the variants on a normal scheduler, which also tells it how much of the
 /// process's time slice (about 1 ms) the call took: otherwise a process calling several
 /// in a row counts as having done next to nothing and holds the scheduler all along.
+/// Returns `:dirty` when the time is up, see `budget`.
 pub fn timed<'a>(env: Env<'a>, f: impl FnOnce() -> R<Term<'a>>) -> Term<'a> {
     let start = Instant::now();
-    let r = wrap(env, f());
+    let r = match budget::limited(start, f) {
+        Some(r) => wrap(env, r),
+        None => atoms::dirty().encode(env),
+    };
     let percent = start.elapsed().as_micros() / 10;
     if percent > 0 {
         consume_timeslice(env, percent.min(100) as i32);
@@ -57,7 +62,9 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>, known: &[u8]) -> R<Term<'a>> {
             order.push(client);
             Vec::new()
         });
+        tick(1)?;
         for _ in 0..num {
+            tick(1)?;
             let (st, len) = read_struct(env, bin, &mut r, client, clock)?;
             list.push(st);
             clock = clock_end(clock, len)?;

@@ -1,6 +1,7 @@
 //! Delete set encoding (v1 and v2 layouts), mirroring `Yex.Pure.Update.encode_ds/1`
 //! and `Yex.Pure.UpdateV2.encode_ds/1`.
 
+use crate::budget::tick;
 use crate::decode::{timed, wrap};
 use crate::writer;
 use crate::{Fallback, R};
@@ -57,6 +58,7 @@ fn encode<'a>(env: Env<'a>, ds: Term<'a>, pend: &[(u64, u64, u64)], v2: bool) ->
         writer::var_uint(&mut out, ranges.len() as u64);
         let mut cur = 0u64;
         for &(k, l) in ranges {
+            tick(1)?;
             if v2 {
                 if l == 0 || k < cur {
                     return Err(Fallback);
