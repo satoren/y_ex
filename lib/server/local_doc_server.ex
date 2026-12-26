@@ -46,6 +46,28 @@ defmodule Yex.LocalDocServer do
           do: {:noreply, state}
       end
 
+  Since the document is a value, the one before a change is still at hand:
+  `handle_doc_change/3` gets it, to compare with `state.doc` through `Yex.LocalDoc.changes/3`
+  or `Yex.LocalDoc.diff/2`, and `accept_update/4` sees both before a client's update is
+  taken, and may refuse it:
+
+      # notify when the title changed
+      def handle_doc_change(old, _origin, state) do
+        if LocalDoc.changes(old, state.doc, LocalDoc.text("title")), do: notify(state)
+        {:noreply, state}
+      end
+
+      # only an admin may touch the settings
+      def accept_update(old, new, origin, state) do
+        if origin != :admin and LocalDoc.changes_deep(old, new, LocalDoc.map("settings")),
+          do: {:reject, :read_only, state},
+          else: {:accept, state}
+      end
+
+  A refused update leaves the document as it was and is not broadcast, but the client
+  that sent it still has it, and its later updates that build on it wait on the server
+  for what it lacks: close or resync that client.
+
   The module changes the document with `update_doc/3`, and drops the awareness states of a
   client that left with `remove_awareness_states/3`: both run the callbacks as a client's
   message would. A callback returning `{:stop, reason, state}` stops the server once the
@@ -76,6 +98,25 @@ defmodule Yex.LocalDocServer do
   @callback handle_update_v1(update :: binary(), origin :: term(), state :: State.t()) ::
               callback_result()
 
+  @doc """
+  A transaction changed the document: `old` is the document before it, `state.doc` after.
+  Runs after `handle_update_v1/3` for the same transaction.
+  """
+  @callback handle_doc_change(old :: LocalDoc.t(), origin :: term(), state :: State.t()) ::
+              callback_result()
+
+  @doc """
+  A client's update would turn the document `old` (still `state.doc`) into `new`: take it
+  or leave it. Not asked for the module's own `update_doc/3`. A refused update changes
+  nothing and runs no other callback.
+  """
+  @callback accept_update(
+              old :: LocalDoc.t(),
+              new :: LocalDoc.t(),
+              origin :: term(),
+              state :: State.t()
+            ) :: {:accept, State.t()} | {:reject, reason :: term(), State.t()}
+
   @doc "The awareness changed: states were added, changed or removed."
   @callback handle_awareness_change(summary(), origin :: term(), state :: State.t()) ::
               callback_result()
@@ -102,6 +143,8 @@ defmodule Yex.LocalDocServer do
 
   @optional_callbacks init: 2,
                       handle_update_v1: 3,
+                      handle_doc_change: 3,
+                      accept_update: 4,
                       handle_awareness_update: 3,
                       handle_awareness_change: 3,
                       handle_call: 3,
@@ -166,7 +209,15 @@ defmodule Yex.LocalDocServer do
   @spec update_doc(State.t(), (LocalDoc.t() -> LocalDoc.t()), term()) :: State.t()
   def update_doc(%State{} = state, fun, origin \\ nil) do
     {doc, update} = LocalDoc.transaction_with_update(state.doc, origin, fun)
-    run_callback(%{state | doc: doc}, :handle_update_v1, update, origin)
+    changed(state, doc, update, origin)
+  end
+
+  defp changed(state, _doc, nil, _origin), do: state
+
+  defp changed(%{doc: old} = state, doc, update, origin) do
+    %{state | doc: doc}
+    |> run_callback(:handle_update_v1, update, origin)
+    |> run_callback(:handle_doc_change, old, origin)
   end
 
   @doc "The awareness states by client id, as `Yex.Awareness.get_states/1`."
@@ -348,7 +399,21 @@ defmodule Yex.LocalDocServer do
         reason -> log_failure(state, reason, origin)
       end
 
-    run_callback(%{state | doc: doc}, :handle_update_v1, applied, origin)
+    accept(state, doc, applied, origin)
+  end
+
+  defp accept(state, doc, nil, origin), do: changed(state, doc, nil, origin)
+
+  defp accept(%{module: m} = state, doc, update, origin) do
+    if function_exported?(m, :accept_update, 4) do
+      case m.accept_update(state.doc, doc, origin, state) do
+        {:accept, state} -> changed(state, doc, update, origin)
+        {:reject, _reason, state} -> state
+        other -> raise "#{inspect(m)}: bad return from accept_update/4: #{inspect(other)}"
+      end
+    else
+      changed(state, doc, update, origin)
+    end
   end
 
   # Runs a callback of the module, when it has it, in the order the events happened: an

@@ -453,8 +453,13 @@ defmodule Yex.LocalDoc do
     check_no_transaction!(%__MODULE__{store: new})
 
     case Yex.Pure.Changes.view(old, new) do
-      nil -> {nil, nil}
-      s -> Yex.Pure.Events.type_events(s, nil, Ops.id_of(type))
+      nil ->
+        {nil, nil}
+
+      s ->
+        # a root first made by a remote update has no kind until it is opened as one
+        {s, bid} = Ops.open(s, type)
+        Yex.Pure.Events.type_events(s, nil, bid)
     end
   end
 

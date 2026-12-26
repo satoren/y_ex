@@ -6,10 +6,13 @@ defmodule Yex.LocalDocEvents do
   alias Yex.Pure.Ops
 
   def observe(doc, type, tag \\ nil),
-    do: Ops.subscribe(doc, type, %{kind: :observe, metadata: tag, doc: nil})
+    do: doc |> open(type) |> Ops.subscribe(type, %{kind: :observe, metadata: tag, doc: nil})
 
   def observe_deep(doc, type, tag \\ nil),
-    do: Ops.subscribe(doc, type, %{kind: :observe_deep, metadata: tag, doc: nil})
+    do: doc |> open(type) |> Ops.subscribe(type, %{kind: :observe_deep, metadata: tag, doc: nil})
+
+  # a root observed is one of its kind from then on, as Yex.Doc.get_text/2 and the like make it
+  defp open(%LocalDoc{store: s} = doc, type), do: %{doc | store: elem(Ops.open(s, type), 0)}
 
   def monitor(doc, kind, tag \\ nil)
       when kind in [:update_v1, :update_v2, :transaction_cleanup, :subdocs],

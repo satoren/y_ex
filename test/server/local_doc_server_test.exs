@@ -75,6 +75,45 @@ defmodule Yex.LocalDocServerTest do
     defp append(doc, s), do: LocalDoc.Text.insert(doc, @text, LocalDoc.Text.length(doc, @text), s)
   end
 
+  defmodule Guarded do
+    # sees the document before and after each change, and refuses clients' settings edits
+    use Yex.LocalDocServer
+    alias Yex.LocalDocServer
+
+    @text LocalDoc.text("t")
+    @settings LocalDoc.map("settings")
+
+    def init(arg, state), do: {:ok, LocalDocServer.State.assign(state, :test, arg[:test])}
+
+    def handle_update_v1(_update, origin, state) do
+      send(state.assigns.test, {:update, origin})
+      {:noreply, state}
+    end
+
+    def handle_doc_change(old, origin, state) do
+      send(state.assigns.test, {:change, origin, LocalDoc.changes(old, state.doc, @text)})
+      {:noreply, state}
+    end
+
+    def accept_update(old, new, origin, state) do
+      send(state.assigns.test, {:asked, origin, old == state.doc})
+
+      if origin != :admin and LocalDoc.changes_deep(old, new, @settings),
+        do: {:reject, :read_only, state},
+        else: {:accept, state}
+    end
+
+    def handle_call(:json, _from, state),
+      do:
+        {:reply, {LocalDoc.to_json(state.doc, @text), LocalDoc.to_json(state.doc, @settings)},
+         state}
+
+    def handle_call({:set, k}, _from, state),
+      do:
+        {:reply, :ok,
+         LocalDocServer.update_doc(state, &LocalDoc.Map.set(&1, @settings, k, "v"), :server)}
+  end
+
   defp start(opts \\ []), do: start_supervised!({Server, [test: self()] ++ opts})
 
   defp update_message(doc, fun) do
@@ -217,5 +256,37 @@ defmodule Yex.LocalDocServerTest do
     refute_received {:update, _, _, _}
     assert {:error, _} = Server.process_message_v1(pid, <<0, 9>>)
     _ = LocalDocServer
+  end
+
+  test "callbacks see the document before a change, and may refuse a client's update" do
+    pid = start_supervised!({Guarded, [test: self()]}, id: :guarded)
+    client = Doc.new()
+    text = Doc.get_text(client, "t")
+    settings = Doc.get_map(client, "settings")
+
+    msg = update_message(client, fn -> Text.insert(text, 0, "hi") end)
+    assert :ok = Guarded.process_message_v1(pid, msg, :client)
+    assert_receive {:asked, :client, true}
+    assert_receive {:update, :client}
+    assert_receive {:change, :client, %Yex.TextEvent{delta: [%{insert: "hi"}]}}
+
+    # refused: nothing changes and no other callback runs
+    msg = update_message(client, fn -> Yex.Map.set(settings, "k", "v") end)
+    assert :ok = Guarded.process_message_v1(pid, msg, :client)
+    assert_receive {:asked, :client, true}
+    assert GenServer.call(pid, :json) == {"hi", %{}}
+    refute_received {:update, _}
+    refute_received {:change, _, _}
+
+    # the same update from an admin is taken; the text did not change in it
+    assert :ok = Guarded.process_message_v1(pid, msg, :admin)
+    assert_receive {:update, :admin}
+    assert_receive {:change, :admin, nil}
+    assert GenServer.call(pid, :json) == {"hi", %{"k" => "v"}}
+
+    # the module's own changes are not asked about
+    assert :ok = GenServer.call(pid, {:set, "j"})
+    assert_receive {:change, :server, nil}
+    refute_received {:asked, :server, _}
   end
 end
