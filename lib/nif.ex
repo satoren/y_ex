@@ -659,7 +659,7 @@ defmodule Yex.Nif do
 
   for v <- [:v1, :v2] do
     def unquote(:"encode_state_vector_#{v}")(doc, txn),
-      do: read(doc, txn, &LocalDoc.encode_state_vector(&1, unquote(v)))
+      do: read(doc, txn, &{:ok, LocalDoc.encode_state_vector(&1, unquote(v))})
 
     def unquote(:"encode_state_as_update_#{v}")(doc, txn, sv, limit) do
       read_within(doc, txn, limit, &LocalDoc.encode_state_as_update(&1, sv, unquote(v)))
@@ -689,8 +689,7 @@ defmodule Yex.Nif do
 
   defp diff_and_state_vector(local, sv) do
     with {:ok, diff} <- LocalDoc.encode_state_as_update(local, sv),
-         {:ok, local_sv} <- LocalDoc.encode_state_vector(local),
-         do: {:ok, diff, local_sv}
+         do: {:ok, diff, LocalDoc.encode_state_vector(local)}
   end
 
   def merge_updates_v1(updates) do

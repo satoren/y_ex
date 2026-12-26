@@ -270,14 +270,14 @@ defmodule Yex.LocalDoc do
 
   # ------------------------------------------------------------------ sync
 
-  @spec encode_state_vector(t(), version()) :: {:ok, binary()}
+  @doc "The state vector: what the document holds, for `encode_state_as_update/3` elsewhere."
+  @spec encode_state_vector(t(), version()) :: binary()
   def encode_state_vector(doc, version \\ :v1)
 
-  def encode_state_vector(%__MODULE__{store: s}, :v1),
-    do: {:ok, Update.encode_sv(Store.public_sv(s))}
+  def encode_state_vector(%__MODULE__{store: s}, :v1), do: Update.encode_sv(Store.public_sv(s))
 
   def encode_state_vector(%__MODULE__{store: s}, :v2),
-    do: {:ok, UpdateV2.encode_sv_framed(Store.public_sv(s))}
+    do: UpdateV2.encode_sv_framed(Store.public_sv(s))
 
   @doc "Encodes everything the holder of `state_vector` lacks (all of it when nil)."
   @spec encode_state_as_update(t(), binary() | nil, version()) ::
@@ -288,6 +288,18 @@ defmodule Yex.LocalDoc do
         :v1 -> {:ok, Update.encode_state_as_update(s, remote)}
         :v2 -> {:ok, UpdateV2.encode_state_as_update(s, remote)}
       end
+    end
+  end
+
+  @doc """
+  Like `encode_state_as_update/3`, returning the update or raising `ArgumentError` for
+  a malformed state vector. Without one it cannot fail.
+  """
+  @spec encode_state_as_update!(t(), binary() | nil, version()) :: binary()
+  def encode_state_as_update!(%__MODULE__{} = doc, state_vector \\ nil, version \\ :v1) do
+    case encode_state_as_update(doc, state_vector, version) do
+      {:ok, update} -> update
+      {:error, reason} -> raise ArgumentError, "malformed state vector: #{inspect(reason)}"
     end
   end
 
@@ -400,7 +412,7 @@ defmodule Yex.LocalDoc do
       iex> text = LocalDoc.text("t")
       iex> old = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "hello")
       iex> new = LocalDoc.Text.insert(old, text, 5, "!")
-      iex> {:ok, full} = LocalDoc.encode_state_as_update(old)
+      iex> full = LocalDoc.encode_state_as_update!(old)
       iex> {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(), full)
       iex> {:ok, peer} = LocalDoc.apply_update(peer, LocalDoc.diff(old, new))
       iex> LocalDoc.Text.to_string(peer, text)

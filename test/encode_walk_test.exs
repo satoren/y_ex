@@ -57,7 +57,7 @@ defmodule Yex.EncodeWalkTest do
 
   defp check(docs) do
     for d <- docs, peer <- docs do
-      {:ok, sv} = LocalDoc.encode_state_vector(peer)
+      sv = LocalDoc.encode_state_vector(peer)
       {remote, _} = Update.decode_sv(sv)
 
       for remote <- [%{}, remote, Elixir.Map.new(remote, fn {c, k} -> {c, div(k, 2)} end)] do

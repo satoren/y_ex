@@ -114,7 +114,7 @@ defmodule Yex.ChangesTest do
     # the update brings a copy of old to new
     case LocalDoc.diff(old, new) do
       nil ->
-        assert {:ok, LocalDoc.encode_state_vector(old) |> elem(1)} ==
+        assert LocalDoc.encode_state_vector(old) ==
                  LocalDoc.encode_state_vector(new)
 
       update ->
@@ -156,7 +156,7 @@ defmodule Yex.ChangesTest do
             if :rand.uniform(4) == 1 do
               # what another document did since: a remote update of one or more transactions
               other = Enum.at(docs, rem(k + 1, 3))
-              {:ok, sv} = LocalDoc.encode_state_vector(old)
+              sv = LocalDoc.encode_state_vector(old)
               {:ok, u} = LocalDoc.encode_state_as_update(other, sv)
               {:ok, d} = LocalDoc.apply_update(old, u)
               d

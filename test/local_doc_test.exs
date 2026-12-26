@@ -27,11 +27,18 @@ defmodule Yex.LocalDocTest do
     assert Yex.Array.to_list(Yex.Doc.get_array(doc, "a")) == [1.0, "two"]
 
     Yex.Text.insert(Yex.Doc.get_text(doc, "t"), 5, " world")
-    {:ok, sv} = LocalDoc.encode_state_vector(local)
+    sv = LocalDoc.encode_state_vector(local)
     {:ok, diff} = Yex.encode_state_as_update(doc, sv)
     {:ok, local} = LocalDoc.apply_update(local, diff)
     assert LocalDoc.Text.to_string(local, @t) == "hello world"
     assert LocalDoc.Map.to_map(local, @m) == %{"k" => %{"x" => 1}}
+
+    assert LocalDoc.encode_state_as_update!(local, sv) ==
+             elem(LocalDoc.encode_state_as_update(local, sv), 1)
+
+    assert_raise ArgumentError, ~r/malformed state vector/, fn ->
+      LocalDoc.encode_state_as_update!(local, <<255>>)
+    end
   end
 
   test "transaction commits once and deletes" do
@@ -51,7 +58,7 @@ defmodule Yex.LocalDocTest do
       doc = LocalDoc.new(client_id: 1) |> LocalDoc.Text.insert(@t, 0, "hello world")
       {:ok, state} = LocalDoc.encode_state_as_update(doc)
       {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(client_id: 2), state)
-      {:ok, sv} = LocalDoc.encode_state_vector(doc)
+      sv = LocalDoc.encode_state_vector(doc)
 
       {doc, update} =
         LocalDoc.transaction_with_update(doc, fn d ->
@@ -372,7 +379,7 @@ defmodule Yex.LocalDocTest do
 
   test "v2 updates and pending structs" do
     doc = LocalDoc.new() |> LocalDoc.Text.insert(@t, 0, "one")
-    {:ok, sv} = LocalDoc.encode_state_vector(doc, :v2)
+    sv = LocalDoc.encode_state_vector(doc, :v2)
     doc = LocalDoc.Text.insert(doc, @t, 3, " two")
     {:ok, all} = LocalDoc.encode_state_as_update(doc, nil, :v2)
     {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(), all, :v2)

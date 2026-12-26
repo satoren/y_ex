@@ -107,7 +107,7 @@ defmodule Yex.ApplyDirectTest do
   test "a string with invalid UTF-8 is repaired as before" do
     doc = Text.insert(LocalDoc.new(client_id: 5), LocalDoc.text("t"), 0, "ab")
     {:ok, base} = LocalDoc.encode_state_as_update(doc)
-    {:ok, sv} = LocalDoc.encode_state_vector(doc)
+    sv = LocalDoc.encode_state_vector(doc)
     doc2 = Text.insert(doc, LocalDoc.text("t"), 2, "c")
     {:ok, u} = LocalDoc.encode_state_as_update(doc2, sv)
     # swap the inserted "c" for a lone continuation byte

@@ -111,10 +111,10 @@ defmodule LocalDocBench do
           d2 = L.Text.insert(d2, text, 0, "b")
 
           if rem(i, 10) == 0 do
-            {:ok, sv2} = L.encode_state_vector(d2)
+            sv2 = L.encode_state_vector(d2)
             {:ok, u1} = L.encode_state_as_update(d1, sv2)
             {:ok, d2} = L.apply_update(d2, u1)
-            {:ok, sv1} = L.encode_state_vector(d1)
+            sv1 = L.encode_state_vector(d1)
             {:ok, u2} = L.encode_state_as_update(d2, sv1)
             {:ok, d1} = L.apply_update(d1, u2)
             {d1, d2}
@@ -141,7 +141,7 @@ defmodule LocalDocBench do
     measure("sync: diff update after 1 edit (large doc) x100", 7, synced_pair, fn {d1, d2} ->
       Enum.reduce(1..100, {d1, d2}, fn i, {d1, d2} ->
         d1 = L.Text.insert(d1, text, i, "z")
-        {:ok, sv2} = L.encode_state_vector(d2)
+        sv2 = L.encode_state_vector(d2)
         {:ok, u} = L.encode_state_as_update(d1, sv2)
         {:ok, d2} = L.apply_update(d2, u)
         {d1, d2}
@@ -156,7 +156,7 @@ defmodule LocalDocBench do
 
         {_, us} =
           Enum.reduce(1..100, {d1, []}, fn i, {d1, us} ->
-            {:ok, sv} = L.encode_state_vector(d1)
+            sv = L.encode_state_vector(d1)
             d1 = L.Text.insert(d1, text, i * 7, "q")
             {:ok, u} = L.encode_state_as_update(d1, sv)
             {d1, [u | us]}
