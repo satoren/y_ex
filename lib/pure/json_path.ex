@@ -271,20 +271,8 @@ defmodule Yex.Pure.JsonPath do
   defp children(s, doc, %Yex.Map{} = m),
     do: for({_k, it} <- Types.map_entries(s, bid_of(m)), do: Types.item_value(s, doc, it))
 
-  defp children(s, doc, %Yex.UndefinedRef{} = u) do
-    bid = bid_of(u)
-
-    case bid && Store.branch(s, bid) do
-      _ when bid == nil ->
-        nil
-
-      %{start: nil} ->
-        for {_k, it} <- Types.map_entries(s, bid), do: Types.item_value(s, doc, it)
-
-      _ ->
-        Types.list_values(s, doc, bid)
-    end
-  end
+  # a type nobody has named yet: the handle does not say which one it is
+  defp children(_s, _doc, %Yex.UndefinedRef{}), do: nil
 
   defp children(_s, _doc, m) when is_map(m) and not is_struct(m), do: Map.values(m)
   defp children(s, doc, cur), do: list(s, doc, cur)

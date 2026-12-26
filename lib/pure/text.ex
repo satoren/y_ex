@@ -386,24 +386,29 @@ defmodule Yex.Pure.Text do
 
   defp remove_loop(s, pos, 0, bid, taken), do: {take_len(s, bid, taken), pos, 0}
 
-  defp remove_loop(s, pos, remaining, bid, {dl, di} = taken) do
-    it = Store.item(s, pos.right)
+  defp remove_loop(s, pos, remaining, bid, taken) do
+    case Store.item(s, pos.right) do
+      itm(deleted: false, content: content) = it
+      when elem(content, 0) in [:string, :embed, :type] ->
+        remove_visible(s, it, pos, remaining, bid, taken)
 
-    if not itm(it, :deleted) and elem(itm(it, :content), 0) in [:string, :embed, :type] do
-      clen = index_len(s, it)
+      _ ->
+        remove_loop(s, forward(s, pos), remaining, bid, taken)
+    end
+  end
 
-      if remaining < clen do
-        {s, _, _} = split_at(s, it, remaining)
-        s = Store.delete(s, itm(it, :id))
-        remove_loop(s, forward(s, pos), 0, bid, taken)
-      else
-        s = Store.delete_uncounted(s, it)
-        # what forward/2 does past a deleted struct
-        pos = %{pos | left: pos.right, right: itm(it, :right)}
-        remove_loop(s, pos, remaining - clen, bid, {dl + itm(it, :len), di + clen})
-      end
+  defp remove_visible(s, it, pos, remaining, bid, {dl, di} = taken) do
+    clen = index_len(s, it)
+
+    if remaining < clen do
+      {s, _, _} = split_at(s, it, remaining)
+      s = Store.delete(s, itm(it, :id))
+      remove_loop(s, forward(s, pos), 0, bid, taken)
     else
-      remove_loop(s, forward(s, pos), remaining, bid, taken)
+      s = Store.delete_uncounted(s, it)
+      # what forward/2 does past a deleted struct
+      pos = %{pos | left: pos.right, right: itm(it, :right)}
+      remove_loop(s, pos, remaining - clen, bid, {dl + itm(it, :len), di + clen})
     end
   end
 
