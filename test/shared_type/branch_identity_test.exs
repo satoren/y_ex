@@ -333,9 +333,9 @@ defmodule Yex.BranchIdentityTest do
 
     test "a nested type Yex has no struct for is unsupported" do
       # v1 update by client 1 at clock 0: root map "m" sets key "h" to a Y.XmlHook
-      # (type ref 5), encoded as yrs writes it.
+      # (type ref 5) with the hook name "k".
       doc = Doc.new()
-      :ok = Yex.apply_update(doc, <<1, 1, 1, 0, 0x27, 1, 1, "m", 1, "h", 5, 0>>)
+      :ok = Yex.apply_update(doc, <<1, 1, 1, 0, 0x27, 1, 1, "m", 1, "h", 5, 1, "k", 0>>)
       assert {:ok, %{__struct__: Yex.UndefinedRef}} = Map.fetch(Doc.get_map(doc, "m"), "h")
 
       assert SharedType.resolve(doc, {:nested, 1, 0}) == {:error, :unsupported}

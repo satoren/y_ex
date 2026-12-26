@@ -792,7 +792,12 @@ defmodule Yex.Pure.Store do
   # finds it among the conflicting ones, from `o` on
   defp place_from(s, it, left_it, o) do
     l = itm(it, :left)
-    left = resolve_conflicts(s.items, s, o, l, 0, 0, [], it)
+
+    left =
+      case pass_siblings(s.items, o, l, it) do
+        {left, nil} -> left
+        {left, nested} -> pass_nested(s, nested, left, visited(s.items, o, nested, %{}), it)
+      end
 
     cond do
       left == l -> {it, left_it}
@@ -828,82 +833,79 @@ defmodule Yex.Pure.Store do
     end
   end
 
-  # YATA conflict walk. Visited structs are kept with their step; the
-  # "conflicting" set of Yjs is the visited structs with step >= `reset`.
-  # `seen` starts as a list (cheap while every struct shares our origin) and
-  # becomes a map the first time a membership test is needed.
-  defp resolve_conflicts(_items, _s, nil, left, _step, _reset, _seen, _it), do: left
+  # The YATA conflict walk goes right from `o`, up to the item's right neighbour, and gives
+  # the neighbour on the left, `left` so far. Most conflicts are among structs inserted at
+  # the same place, which the walk settles by itself. It stops at the first one inserted
+  # after another struct: `{left, that one}`.
+  defp pass_siblings(_items, nil, left, _it), do: {left, nil}
+  defp pass_siblings(_items, o, left, itm(right: o)), do: {left, nil}
 
-  defp resolve_conflicts(_items, _s, o, left, _step, _reset, _seen, itm(right: o)), do: left
+  defp pass_siblings(items, o, left, it) do
+    %{^o => itm(right: next) = other} = items
 
-  defp resolve_conflicts(items, s, o, left, step, reset, seen, it) do
-    %{^o => itm(id: {oc, _}, origin: oorg, right_origin: oro, right: next) = other} = items
-    itm(id: {c, _}, origin: org, right_origin: ro) = it
-    step1 = step + 1
+    case against(other, it) do
+      :pass -> pass_siblings(items, next, o, it)
+      :look_on -> pass_siblings(items, next, left, it)
+      :stop -> {left, nil}
+      :nested -> {left, o}
+    end
+  end
+
+  # From there on, a struct whose origin was met past `left` belongs to it and says nothing
+  # yet, one whose origin was met before goes to the left of the item, and one whose origin
+  # was not met ends the walk. `seen`: the structs met, with their order.
+  defp pass_nested(_s, nil, left, _seen, _it), do: left
+  defp pass_nested(_s, o, left, _seen, itm(right: o)), do: left
+
+  defp pass_nested(s, o, left, seen, it) do
+    itm(right: next) = other = item(s, o)
+
+    step =
+      case against(other, it) do
+        :nested -> against_origin(Map.get(seen, find_start(s, itm(other, :origin))), left, seen)
+        step -> step
+      end
+
+    case step do
+      :pass -> pass_nested(s, next, o, Map.put(seen, o, map_size(seen)), it)
+      :look_on -> pass_nested(s, next, left, Map.put(seen, o, map_size(seen)), it)
+      :stop -> left
+    end
+  end
+
+  @compile {:inline, against: 2, against_origin: 3}
+  defp against(itm(id: {oc, _}, origin: org, right_origin: oro), itm(origin: org) = it) do
+    itm(id: {c, _}, right_origin: ro) = it
 
     cond do
-      oorg == org ->
-        seen = [{o, step} | seen]
-
-        cond do
-          oc < c -> resolve_conflicts(items, s, next, o, step1, step1, seen, it)
-          ro == oro -> left
-          true -> resolve_conflicts(items, s, next, left, step1, reset, seen, it)
-        end
-
-      oorg != nil ->
-        seen = Map.put(:maps.from_list(seen), o, step)
-        conflict_origin(items, s, other, left, step, reset, seen, it)
-
-      true ->
-        left
+      oc < c -> :pass
+      ro == oro -> :stop
+      true -> :look_on
     end
   end
 
-  defp resolve_conflicts_m(_items, _s, nil, left, _step, _reset, _seen, _it), do: left
+  defp against(itm(origin: nil), _it), do: :stop
+  defp against(_other, _it), do: :nested
 
-  defp resolve_conflicts_m(_items, _s, o, left, _step, _reset, _seen, itm(right: o)), do: left
+  defp against_origin(nil, _left, _seen), do: :stop
 
-  defp resolve_conflicts_m(items, s, o, left, step, reset, seen, it) do
-    %{^o => itm(id: {oc, _}, origin: oorg, right_origin: oro, right: next) = other} = items
-    itm(id: {c, _}, origin: org, right_origin: ro) = it
-    seen = Map.put(seen, o, step)
-    step1 = step + 1
-
-    cond do
-      oorg == org ->
-        cond do
-          oc < c -> resolve_conflicts_m(items, s, next, o, step1, step1, seen, it)
-          ro == oro -> left
-          true -> resolve_conflicts_m(items, s, next, left, step1, reset, seen, it)
-        end
-
-      oorg != nil ->
-        conflict_origin(items, s, other, left, step, reset, seen, it)
-
-      true ->
-        left
+  defp against_origin(at, left, seen) do
+    case seen do
+      %{^left => left_at} when at <= left_at -> :pass
+      _ -> :look_on
     end
   end
 
-  defp conflict_origin(
-         items,
-         s,
-         itm(id: o, origin: oorg, right: next),
-         left,
-         step,
-         reset,
-         seen,
-         it
-       ) do
-    step1 = step + 1
+  defp visited(_items, stop, stop, seen), do: seen
 
-    case Map.get(seen, find_start(s, oorg)) do
-      nil -> left
-      i when i >= reset -> resolve_conflicts_m(items, s, next, left, step1, reset, seen, it)
-      _ -> resolve_conflicts_m(items, s, next, o, step1, step1, seen, it)
-    end
-  end
+  defp visited(items, o, stop, seen),
+    do:
+      visited(
+        items,
+        itm(:erlang.map_get(o, items), :right),
+        stop,
+        Map.put(seen, o, map_size(seen))
+      )
 
   defp integrate_content(s, itm(content: {:type, kind, tag}, id: id)) do
     bid = {:item, id}

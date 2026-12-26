@@ -68,14 +68,14 @@ defmodule Yex.Pure.Txn do
 
     # (without subscriptions this does nothing)
     s = if changed?, do: notify_committed(s, kinds, t, after_state, update), else: s
-    s = Yex.Pure.Subdocs.after_commit(s, t)
-    s = Store.compact_ds(s)
-
-    if cleanup == nil, do: {s, update}, else: commit_cleanup(s, cleanup, t, want_update)
+    s = s |> Yex.Pure.Subdocs.after_commit(t) |> Store.compact_ds()
+    commit_cleanup(s, cleanup, t, want_update, update)
   end
 
+  defp commit_cleanup(s, nil, _t, _want_update, update), do: {s, update}
+
   # commits the formatting cleanup; the update wanted is that of both transactions
-  defp commit_cleanup(s, cleanup, t, want_update) do
+  defp commit_cleanup(s, cleanup, t, want_update, _update) do
     {s, _} = commit(%{s | txn: cleanup}, false)
     ds = Map.merge(t.ds, cleanup.ds, fn _, a, b -> a ++ b end)
 

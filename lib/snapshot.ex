@@ -106,8 +106,7 @@ defmodule Yex.Snapshot do
   `snapshot` can come from any replica of the document, for example a decoded one.
   Returns `{:error, {:encoding_exception, _}}` when `doc` has garbage collection enabled.
 
-  A client whose first updates `doc` has not received (yrs integrates its later ones
-  behind a gap) is left out of the result.
+  A client whose first updates `doc` has not received is left out of the result.
   """
   @spec encode_state_v1(t(), Yex.Doc.t()) :: {:ok, binary()} | {:error, term()}
   def encode_state_v1(%__MODULE__{reference: reference}, %Yex.Doc{} = doc) do
@@ -131,8 +130,7 @@ defmodule Yex.Snapshot do
   `snapshot` can come from any replica of the document, for example a decoded one.
   Returns `{:error, {:encoding_exception, _}}` when `doc` has garbage collection enabled.
 
-  A client whose first updates `doc` has not received (yrs integrates its later ones
-  behind a gap) is left out of the result.
+  A client whose first updates `doc` has not received is left out of the result.
   """
   @spec encode_state_v2(t(), Yex.Doc.t()) :: {:ok, binary()} | {:error, term()}
   def encode_state_v2(%__MODULE__{reference: reference}, %Yex.Doc{} = doc) do

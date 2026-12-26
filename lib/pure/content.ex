@@ -270,8 +270,6 @@ defmodule Yex.Pure.Content do
   }
   @type_refs_rev Map.new(@type_refs, fn {k, v} -> {v, k} end)
 
-  def encode_type_ref(:xml_hook, nil), do: Lib0.var_uint(5)
-
   def encode_type_ref(kind, tag) when kind in [:xml_element, :xml_hook],
     do: [Lib0.var_uint(@type_refs[kind]), Lib0.var_string(tag)]
 
@@ -330,13 +328,10 @@ defmodule Yex.Pure.Content do
     kind = Map.get(@type_refs_rev, r, :undefined)
 
     case kind do
-      :xml_element ->
+      # with the tag or the hook's name
+      k when k in [:xml_element, :xml_hook] ->
         {tag, rest} = Lib0.read_var_string(rest)
-        {{:type, :xml_element, tag}, 1, rest}
-
-      :xml_hook ->
-        # yrs writes an XmlHook without its hook name (a yjs one does not decode)
-        {{:type, :xml_hook, nil}, 1, rest}
+        {{:type, k, tag}, 1, rest}
 
       :weak_link ->
         {weak, rest} = read_weak_source(rest)

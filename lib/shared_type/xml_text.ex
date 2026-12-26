@@ -247,11 +247,6 @@ defmodule Yex.XmlText do
   since `prev_snapshot` without a marker, that text is marked `"removed"`. When both
   are `nil` this is `to_delta/1`.
 
-  Limit: when the document holds a client's later updates but not its first ones (yrs
-  integrates them behind a gap and reports that client at clock 0), a snapshot taken on
-  it, including the current state used for a `nil` `snapshot`, does not see that
-  client's items, so they can show up marked `"removed"`.
-
   Raises `ArgumentError` when a snapshot is given and the document has garbage
   collection enabled. Inside an open `Yex.Doc.transaction/3` the call joins it; the items
   it splits at snapshot boundaries are merged back when that transaction commits.

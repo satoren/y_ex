@@ -337,7 +337,8 @@ defmodule Yex.Pure.Text do
   defp remove_range(s, pos, len, bid) do
     start = pos.right
     start_attrs = pos.attrs
-    {s, pos, remaining} = remove_loop(s, pos, len, bid)
+    {s, pos, remaining, removed} = remove_loop(s, pos, len, 0)
+    s = take_len(s, bid, removed, len - remaining)
 
     if remaining > 0 do
       raise ArgumentError, "Index out of bounds"
@@ -354,38 +355,34 @@ defmodule Yex.Pure.Text do
     end
   end
 
-  # Whole structs are deleted without touching the branch's lengths, which are taken
-  # off once at the end: `taken` is {len, ilen} so far.
-  defp remove_loop(s, pos, remaining, bid), do: remove_loop(s, pos, remaining, bid, {0, 0})
+  # Deletes structs from `pos` on, up to `remaining` visible units (cutting inside a
+  # character takes all of it, hence below 0). The branch's lengths are taken off once at
+  # the end: `len` was deleted so far.
+  defp remove_loop(s, %{right: right} = pos, remaining, len)
+       when right == nil or remaining <= 0,
+       do: {s, pos, remaining, len}
 
-  defp remove_loop(s, %{right: nil} = pos, rem, bid, taken),
-    do: {take_len(s, bid, taken), pos, rem}
+  defp remove_loop(s, pos, remaining, len) do
+    it = Store.item(s, pos.right)
 
-  defp remove_loop(s, pos, 0, bid, taken), do: {take_len(s, bid, taken), pos, 0}
-
-  defp remove_loop(s, pos, remaining, bid, taken) do
-    case Store.item(s, pos.right) do
-      itm(deleted: false, content: content) = it
-      when elem(content, 0) in [:string, :embed, :type] ->
-        remove_visible(s, it, pos, remaining, bid, taken)
-
-      _ ->
-        remove_loop(s, forward(s, pos), remaining, bid, taken)
-    end
-  end
-
-  defp remove_visible(s, it, pos, remaining, bid, {dl, di} = taken) do
-    clen = index_len(s, it)
-
-    if remaining < clen do
-      {s, _, _} = split_at(s, it, remaining)
-      s = Store.delete(s, itm(it, :id))
-      remove_loop(s, forward(s, pos), 0, bid, taken)
-    else
+    if visible?(it) do
+      {s, it} = cut_to(s, it, remaining)
       s = Store.delete_uncounted(s, it)
       # what forward/2 does past a deleted struct
       pos = %{pos | left: pos.right, right: itm(it, :right)}
-      remove_loop(s, pos, remaining - clen, bid, {dl + itm(it, :len), di + clen})
+      remove_loop(s, pos, remaining - index_len(s, it), len + itm(it, :len))
+    else
+      remove_loop(s, forward(s, pos), remaining, len)
+    end
+  end
+
+  # the item, or only its first `n` units
+  defp cut_to(s, it, n) do
+    if n < index_len(s, it) do
+      {s, id, _right} = split_at(s, it, n)
+      {s, Store.item(s, id)}
+    else
+      {s, it}
     end
   end
 
@@ -399,10 +396,10 @@ defmodule Yex.Pure.Text do
     Store.split_item(s, it, off)
   end
 
-  defp take_len(s, _bid, {0, 0}), do: s
+  defp take_len(s, _bid, 0, _ilen), do: s
 
-  defp take_len(s, bid, {dl, di}),
-    do: Store.update_branch(s, bid, fn b -> %{b | len: b.len - dl, ilen: b.ilen - di} end)
+  defp take_len(s, bid, len, ilen),
+    do: Store.update_branch(s, bid, &%{&1 | len: &1.len - len, ilen: &1.ilen - ilen})
 
   def format(s, bid, index, len, attrs) do
     {s, pos} = find_position(s, bid, index)
@@ -433,31 +430,42 @@ defmodule Yex.Pure.Text do
 
   defp format_loop(s, %{right: nil} = pos, _len, _attrs, neg), do: {s, pos, neg}
 
+  defp format_loop(s, pos, len, attrs, neg) when len <= 0, do: format_past(s, pos, attrs, neg)
+
   defp format_loop(s, pos, len, attrs, neg) do
-    it = Store.item(s, pos.right)
-    itm(deleted: deleted?, content: content) = it
-
-    case content do
-      # past the range, on to the end of the formats there
-      _ when len <= 0 and neg == %{} ->
-        {s, pos, neg}
-
-      _ when deleted? ->
+    case Store.item(s, pos.right) do
+      itm(deleted: true) ->
         format_loop(s, forward(s, pos), len, attrs, neg)
 
-      # past the range a format to another value ends the search
-      {:format, k, v} when len <= 0 and is_map_key(attrs, k) and :erlang.map_get(k, attrs) != v ->
-        {s, pos, neg}
-
-      {:format, k, v} ->
+      itm(content: {:format, k, v}) = it ->
         {s, neg} = drop_format(s, it, k, v, attrs, neg)
         format_loop(s, forward(s, pos), len, attrs, neg)
 
-      _ when len <= 0 ->
+      it ->
+        format_visible(s, pos, it, len, attrs, neg)
+    end
+  end
+
+  # past the range, on to the end of the formats there, while some have to be negated
+  defp format_past(s, pos, _attrs, neg) when neg == %{}, do: {s, pos, neg}
+  defp format_past(s, %{right: nil} = pos, _attrs, neg), do: {s, pos, neg}
+
+  defp format_past(s, pos, attrs, neg) do
+    case Store.item(s, pos.right) do
+      itm(deleted: true) ->
+        format_past(s, forward(s, pos), attrs, neg)
+
+      # a format to another value ends the search
+      itm(content: {:format, k, v})
+      when is_map_key(attrs, k) and :erlang.map_get(k, attrs) != v ->
         {s, pos, neg}
 
+      itm(content: {:format, k, v}) = it ->
+        {s, neg} = drop_format(s, it, k, v, attrs, neg)
+        format_past(s, forward(s, pos), attrs, neg)
+
       _ ->
-        format_visible(s, pos, it, len, attrs, neg)
+        {s, pos, neg}
     end
   end
 

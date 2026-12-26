@@ -357,11 +357,12 @@ defmodule Yex.Pure.Undo do
           |> Enum.uniq()
           |> redo_order(s)
 
-        redo_set = MapSet.new(to_redo)
+        # what this step brings back and takes away, and what else may come back
+        step = %{redo: MapSet.new(to_redo), insertions: item.insertions, stacks: [s1, s2]}
 
         {s, performed} =
           Enum.reduce(to_redo, {s, false}, fn id, {s, perf} ->
-            {s, r} = redo_item(s, id, redo_set, item.insertions, s1, s2)
+            {s, r} = redo_item(s, id, step)
             {s, perf or r != nil}
           end)
 
@@ -397,9 +398,8 @@ defmodule Yex.Pure.Undo do
   defp redo?(s, um, item, id),
     do: in_scope?(s, um, Store.item(s, id)) and not Store.ds_contains?(item.insertions, id)
 
-  # yrs takes the items of one step in the order of a HashSet of pointers, which changes
-  # from run to run: the order decides the clocks of what comes back. Tests comparing with
-  # yrs put a function here to follow the order a recorded run took.
+  # The order decides the clocks of what comes back. Tests put a function here to compare
+  # with a history that does not know the order of the deletions.
   defp redo_order(ids, %{extra: %{redo_order: f}} = s), do: f.(s, ids)
   defp redo_order(ids, _s), do: ids
 
@@ -438,45 +438,43 @@ defmodule Yex.Pure.Undo do
   end
 
   # Port of yrs ItemPtr::redo / Yjs redoItem. Returns {s, new_id | nil}.
-  defp redo_item(s, id, redo_set, items_to_delete, s1, s2) do
+  defp redo_item(s, id, step) do
     it = Store.item(s, id)
     redone = Store.redone(s, it)
 
     if redone != nil do
       clean_start_opt(s, redone) || {s, nil}
     else
-      ctx = {redo_set, items_to_delete, s1, s2}
-
-      case redo_parent(s, itm(it, :parent), ctx) do
+      case redo_parent(s, itm(it, :parent), step) do
         nil -> {s, nil}
         # (redoing the parent may have cut the item)
-        {s, parent_block} -> redo_in(s, Store.item(s, id), parent_block, ctx)
+        {s, parent_block} -> redo_in(s, Store.item(s, id), parent_block, step)
       end
     end
   end
 
   # the item the redone one goes into, brought back too if it is deleted; nil inside
   # `{s, nil}` for a root type, nil when it cannot come back
-  defp redo_parent(s, {:item, pid}, ctx) do
+  defp redo_parent(s, {:item, pid}, step) do
     p = Store.item(s, pid)
 
     if itm(p, :deleted) do
       # follow the redone chain of the parent
-      with {:ok, s} <- bring_back(s, p, ctx), do: follow_parent(s, pid)
+      with {:ok, s} <- bring_back(s, p, step), do: follow_parent(s, pid)
     else
       {s, pid}
     end
   end
 
-  defp redo_parent(s, _parent, _ctx), do: {s, nil}
+  defp redo_parent(s, _parent, _step), do: {s, nil}
 
-  defp bring_back(s, itm(id: pid) = p, {redo_set, items_to_delete, s1, s2}) do
+  defp bring_back(s, itm(id: pid) = p, step) do
     cond do
       Store.redone(s, p) != nil ->
         {:ok, s}
 
-      MapSet.member?(redo_set, pid) ->
-        {s, rid} = redo_item(s, pid, redo_set, items_to_delete, s1, s2)
+      MapSet.member?(step.redo, pid) ->
+        {s, rid} = redo_item(s, pid, step)
         if rid, do: {:ok, s}
 
       true ->
@@ -484,7 +482,7 @@ defmodule Yex.Pure.Undo do
     end
   end
 
-  defp redo_in(s, it, parent_block, {_redo_set, items_to_delete, s1, s2}) do
+  defp redo_in(s, it, parent_block, step) do
     parent_bid =
       case parent_block && Store.item(s, parent_block) do
         itm(content: {:type, _, _}, id: pid) -> {:item, pid}
@@ -492,7 +490,7 @@ defmodule Yex.Pure.Undo do
       end
 
     if itm(it, :parent_sub) != nil,
-      do: redo_map_item(s, it, parent_bid, items_to_delete, s1, s2),
+      do: redo_map_item(s, it, parent_bid, step),
       else: redo_list_item(s, it, parent_block, parent_bid)
   end
 
@@ -509,12 +507,12 @@ defmodule Yex.Pure.Undo do
     end
   end
 
-  defp redo_map_item(s, it, parent_bid, items_to_delete, s1, s2) do
+  defp redo_map_item(s, it, parent_bid, step) do
     sub = itm(it, :parent_sub)
 
     res =
       if itm(it, :right) != nil do
-        {s, left} = map_left(s, itm(it, :id), items_to_delete, s1, s2)
+        {s, left} = map_left(s, itm(it, :id), step)
 
         if left != nil and itm(Store.item(s, left), :right) != nil do
           nil
@@ -546,7 +544,7 @@ defmodule Yex.Pure.Undo do
     end
   end
 
-  defp map_left(s, left, items_to_delete, s1, s2) do
+  defp map_left(s, left, step) do
     l = Store.item(s, left)
 
     case itm(l, :right) do
@@ -556,11 +554,10 @@ defmodule Yex.Pure.Undo do
       rid ->
         lr = Store.item(s, rid)
 
-        if Store.redone(s, lr) != nil or Store.ds_contains?(items_to_delete, rid) or
-             stack_deleted?(s1, rid) or
-             stack_deleted?(s2, rid) do
+        if Store.redone(s, lr) != nil or Store.ds_contains?(step.insertions, rid) or
+             Enum.any?(step.stacks, &stack_deleted?(&1, rid)) do
           {s, nl} = chase_redone_keep(s, rid)
-          map_left(s, nl, items_to_delete, s1, s2)
+          map_left(s, nl, step)
         else
           {s, left}
         end

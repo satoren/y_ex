@@ -181,32 +181,32 @@ defmodule Yex.Pure.Awareness do
   def apply_entries(st, entries) do
     t = now()
 
-    {st, added, updated, changed, removed} =
-      Enum.reduce(entries, {st, [], [], [], []}, &apply_entry(&1, &2, t))
-
-    cond do
-      added != [] or changed != [] or removed != [] ->
-        {st, %{added: added, updated: changed, removed: removed},
-         %{added: added, updated: updated, removed: removed}}
-
-      updated != [] ->
-        {st, nil, %{added: added, updated: updated, removed: removed}}
-
-      true ->
-        {st, nil, nil}
-    end
+    {kinds, st} = Enum.map_reduce(entries, st, &apply_entry(&1, &2, t))
+    added = clients(kinds, [:added])
+    removed = clients(kinds, [:removed])
+    changed = clients(kinds, [:changed])
+    updated = clients(kinds, [:changed, :updated])
+    {st, summary(added, changed, removed), summary(added, updated, removed)}
   end
 
-  defp apply_entry({id, clock, json}, {st, a, u, c, r} = acc, t) do
+  defp clients(kinds, wanted), do: for({kind, id} <- kinds, kind in wanted, do: id)
+
+  defp summary([], [], []), do: nil
+  defp summary(added, updated, removed), do: %{added: added, updated: updated, removed: removed}
+
+  # `{{what it did to the client, client}, state}`
+  defp apply_entry({id, clock, json}, st, t) do
     new = if json == "null", do: nil, else: json
 
     case st.states do
       %{^id => old} ->
-        if newer?(clock, new, old), do: replace_entry(acc, id, clock, new, old, t), else: acc
+        if newer?(clock, new, old),
+          do: replace_entry(st, id, clock, new, old, t),
+          else: {{:ignored, id}, st}
 
       _ ->
-        a = if new == nil, do: a, else: a ++ [id]
-        {put_entry(st, id, {clock, t, new}), a, u, c, r}
+        kind = if new == nil, do: :ignored, else: :added
+        {{kind, id}, put_entry(st, id, {clock, t, new})}
     end
   end
 
@@ -214,16 +214,16 @@ defmodule Yex.Pure.Awareness do
   defp newer?(clock, nil, {clock, _ts, data}), do: data != nil
   defp newer?(clock, _new, {old_clock, _ts, _data}), do: clock > old_clock
 
-  defp replace_entry({st, a, u, c, r}, id, clock, nil, {_, _, data}, t) do
-    if id == st.client_id and data != nil,
-      # our own state is not for others to remove
-      do: {put_entry(st, id, {clock + 1, t, data}), a, u, c, r},
-      else: {put_entry(st, id, {clock, t, nil}), a, u, c, r ++ [id]}
-  end
+  # our own state is not for others to remove
+  defp replace_entry(%{client_id: id} = st, id, clock, nil, {_, _, data}, t) when data != nil,
+    do: {{:ignored, id}, put_entry(st, id, {clock + 1, t, data})}
 
-  defp replace_entry({st, a, u, c, r}, id, clock, new, {_, _, data}, t) do
-    c = if data != nil and data != new, do: c ++ [id], else: c
-    {put_entry(st, id, {clock, t, new}), a, u ++ [id], c, r}
+  defp replace_entry(st, id, clock, nil, _old, t),
+    do: {{:removed, id}, put_entry(st, id, {clock, t, nil})}
+
+  defp replace_entry(st, id, clock, new, {_, _, data}, t) do
+    kind = if data != nil and data != new, do: :changed, else: :updated
+    {{kind, id}, put_entry(st, id, {clock, t, new})}
   end
 
   defp put_entry(st, id, entry), do: %{st | states: Map.put(st.states, id, entry)}

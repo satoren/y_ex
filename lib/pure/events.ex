@@ -239,9 +239,22 @@ defmodule Yex.Pure.Events do
         {index, attrs || %{}}
 
       _ ->
-        text? = text?(Store.branch(s, bid))
-        right = if map_size(now) > 0, do: id
-        find_place(s, text?, {left, now}, itm(Store.item(s, id), :left), 0, %{}, right, 0)
+        place_near(s, text?(Store.branch(s, bid)), id, left, now)
+    end
+  end
+
+  defp place_near(s, text?, id, left, now) do
+    l = itm(Store.item(s, id), :left)
+
+    case nearest(s, left, now, l, if(map_size(now) > 0, do: id)) do
+      {:right, marked} ->
+        %{^marked => {index, attrs}} = now
+        {index - visible_size(s, text?, id, marked, 0), attrs || %{}}
+
+      {:left, marked} ->
+        {index, attrs} = Map.get(left, marked, {0, nil})
+        {size, formats} = passed(s, text?, l, marked, 0, %{})
+        {index + size, live_formats(Map.merge(attrs || %{}, formats))}
     end
   end
 
@@ -250,14 +263,42 @@ defmodule Yex.Pure.Events do
 
   defp marker_map(marks), do: Map.new(marks, fn {index, id, attrs} -> {id, {index, attrs}} end)
 
-  # `ln` / `rn`: what is visible between the struct looked for and `l` / before `r`;
-  # `formats`: those passed on the left, nearest wins
-  defp find_place(_s, _text?, _marks, nil, ln, formats, _r, _rn),
-    do: {ln, live_formats(formats)}
+  # The nearest struct with a marker, looking both ways at once: `l` and what is left of it
+  # (nil: the start of the list), or something right of `r`.
+  defp nearest(_s, _left, _now, nil, _r), do: {:left, nil}
+  defp nearest(_s, left, _now, l, _r) when is_map_key(left, l), do: {:left, l}
 
-  defp find_place(s, text?, {left, now} = marks, l, ln, formats, r, rn) do
+  defp nearest(s, left, now, l, r) do
+    case right_of(s, r) do
+      next when is_map_key(now, next) -> {:right, next}
+      next -> nearest(s, left, now, itm(Store.item(s, l), :left), next)
+    end
+  end
+
+  # gives up at a format: the ones before it are not those at the marker
+  defp right_of(_s, nil), do: nil
+
+  defp right_of(s, r) do
+    case Store.item(s, r) do
+      itm(content: {:format, _, _}) -> nil
+      itm(right: next) -> next
+    end
+  end
+
+  # what is visible from `id` up to `stop`
+  defp visible_size(_s, _text?, stop, stop, n), do: n
+
+  defp visible_size(s, text?, id, stop, n) do
+    it = Store.item(s, id)
+    visible_size(s, text?, itm(it, :right), stop, n + size(s, text?, it))
+  end
+
+  # what is visible from `l` back to `first`, with the formats there (the nearest wins)
+  defp passed(_s, _text?, nil, _first, n, formats), do: {n, formats}
+
+  defp passed(s, text?, l, first, n, formats) do
     it = Store.item(s, l)
-    ln = ln + size(s, text?, it)
+    n = n + size(s, text?, it)
 
     formats =
       case it do
@@ -265,35 +306,9 @@ defmodule Yex.Pure.Events do
         _ -> formats
       end
 
-    case left do
-      %{^l => {index, attrs}} ->
-        {index + ln, live_formats(Map.merge(attrs || %{}, formats))}
-
-      _ ->
-        case step_right(s, text?, now, r, rn) do
-          {:found, index, attrs} -> {index, attrs || %{}}
-          {r, rn} -> find_place(s, text?, marks, itm(it, :left), ln, formats, r, rn)
-        end
-    end
-  end
-
-  # gives up at a format: the ones before it are not those at the marker
-  defp step_right(_s, _text?, _now, nil, rn), do: {nil, rn}
-
-  defp step_right(s, text?, now, r, rn) do
-    case Store.item(s, r) do
-      itm(content: {:format, _, _}) ->
-        {nil, rn}
-
-      it ->
-        rn = rn + size(s, text?, it)
-        next = itm(it, :right)
-
-        case now do
-          %{^next => {index, attrs}} -> {:found, index - rn, attrs}
-          _ -> {next, rn}
-        end
-    end
+    if l == first,
+      do: {n, formats},
+      else: passed(s, text?, itm(it, :left), first, n, formats)
   end
 
   defp size(s, text?, it) do

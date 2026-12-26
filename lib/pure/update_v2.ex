@@ -336,7 +336,6 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp write_content(e, {:type, kind, tag}, _) do
     case kind do
-      :xml_hook when tag == nil -> push(e, :type_ref, 5)
       k when k in [:xml_element, :xml_hook] -> e |> push(:type_ref, type_ref(k)) |> write_key(tag)
       :weak_link -> e |> push(:type_ref, 7) |> rest(tag)
       k -> push(e, :type_ref, type_ref(k))
@@ -672,12 +671,9 @@ defmodule Yex.Pure.UpdateV2 do
     {r, d} = rd(d, :type_ref)
 
     case Map.get(@type_refs_rev, r, :undefined) do
-      :xml_element ->
+      k when k in [:xml_element, :xml_hook] ->
         {tag, d} = rd_key(d)
-        {{:type, :xml_element, tag}, 1, d}
-
-      :xml_hook ->
-        {{:type, :xml_hook, nil}, 1, d}
+        {{:type, k, tag}, 1, d}
 
       :weak_link ->
         {raw, rest} = Content.read_weak_source_raw(d.rest)
