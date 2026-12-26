@@ -1,6 +1,7 @@
 defmodule Yex.LocalDocTest do
   use ExUnit.Case, async: true
   alias Yex.LocalDoc
+  alias Yex.LocalDocEvents, as: Events
   doctest LocalDoc
   doctest LocalDoc.Text
   doctest LocalDoc.Array
@@ -194,7 +195,7 @@ defmodule Yex.LocalDocTest do
           {LocalDoc.Map, :set, [doc, @m, :k, 1]},
           {LocalDoc.Text, :insert, [doc, @a, 0, "x"]},
           {LocalDoc, :to_json, [doc, "t"]},
-          {LocalDoc, :observe, [doc, %Yex.Text{doc: nil, reference: <<0, "t">>}]}
+          {LocalDoc, :changes, [doc, doc, %Yex.Text{doc: nil, reference: <<0, "t">>}]}
         ],
         do: assert_raise(FunctionClauseError, fn -> apply(mod, fun, args) end)
 
@@ -274,16 +275,16 @@ defmodule Yex.LocalDocTest do
   end
 
   test "events are taken from the document and nothing is sent" do
-    {doc, _} = LocalDoc.observe(LocalDoc.new(), @m, :shallow)
-    {doc, deep} = LocalDoc.observe_deep(doc, @m, :deep)
-    {doc, _} = LocalDoc.monitor(doc, :update_v1, :update)
+    {doc, _} = Events.observe(LocalDoc.new(), @m, :shallow)
+    {doc, deep} = Events.observe_deep(doc, @m, :deep)
+    {doc, _} = Events.monitor(doc, :update_v1, :update)
 
     {doc, update} =
       LocalDoc.transaction_with_update(doc, :me, fn d ->
         LocalDoc.Map.set(d, @m, "t", Yex.TextPrelim.from("a"))
       end)
 
-    {doc, events} = LocalDoc.take_events(doc)
+    {doc, events} = Events.take_events(doc)
 
     assert [
              {:shallow, %Yex.MapEvent{target: @m, keys: keys}, :me},
@@ -297,18 +298,18 @@ defmodule Yex.LocalDocTest do
     doc = LocalDoc.Text.insert(doc, t, 1, "b")
 
     assert {doc, [{:deep, [%Yex.TextEvent{target: ^t, path: ["t"]}], nil}, {:update, _, nil}]} =
-             LocalDoc.take_events(doc)
+             Events.take_events(doc)
 
-    doc = doc |> LocalDoc.unsubscribe(deep) |> LocalDoc.Text.insert(t, 0, "c")
-    assert {doc, [{:update, _, nil}]} = LocalDoc.take_events(doc)
-    assert {_, []} = LocalDoc.take_events(doc)
+    doc = doc |> Events.unsubscribe(deep) |> LocalDoc.Text.insert(t, 0, "c")
+    assert {doc, [{:update, _, nil}]} = Events.take_events(doc)
+    assert {_, []} = Events.take_events(doc)
     refute_received _
   end
 
   test "undo tracks its scope and origins" do
     opts = %Yex.UndoManager.Options{tracked_origins: [:me], capture_timeout: 0}
     {doc, um} = LocalDoc.undo_manager(LocalDoc.new(), @t, opts)
-    {doc, _} = LocalDoc.observe_undo(doc, um, :undo)
+    {doc, _} = Events.observe_undo(doc, um, :undo)
 
     doc =
       doc
@@ -318,7 +319,7 @@ defmodule Yex.LocalDocTest do
     assert LocalDoc.undo_stack_sizes(doc, um) == %{undo: 1, redo: 0}
 
     assert {doc, [{:undo, %Yex.UndoManager.StackItemEvent{type: :added, item: item}, :me}]} =
-             LocalDoc.take_events(doc)
+             Events.take_events(doc)
 
     {:ok, doc} = LocalDoc.undo_put_meta(doc, um, item, :cursor)
     assert LocalDoc.undo_get_meta(doc, um, item) == {:ok, :cursor}
@@ -345,7 +346,7 @@ defmodule Yex.LocalDocTest do
     Yex.Map.set(Yex.Doc.get_map(parent, "m"), "sub", sub)
     {:ok, u} = Yex.encode_state_as_update(parent)
 
-    {doc, _} = LocalDoc.monitor(LocalDoc.new(), :subdocs, :sub)
+    {doc, _} = Events.monitor(LocalDoc.new(), :subdocs, :sub)
     {:links, links} = Process.info(self(), :links)
     {:monitored_by, monitors} = Process.info(self(), :monitored_by)
     {:ok, doc} = LocalDoc.apply_update(doc, u)
@@ -357,12 +358,12 @@ defmodule Yex.LocalDocTest do
     assert LocalDoc.Map.get(doc, @m, "sub") == %LocalDoc.Subdoc{guid: "sub-1"}
 
     assert {doc, [{:sub, %{added: [%LocalDoc.Subdoc{guid: "sub-1"}]}, _}]} =
-             LocalDoc.take_events(doc)
+             Events.take_events(doc)
 
     doc = LocalDoc.Map.delete(doc, @m, "sub")
 
     assert {_, [{:sub, %{removed: [%LocalDoc.Subdoc{guid: "sub-1"}]}, _}]} =
-             LocalDoc.take_events(doc)
+             Events.take_events(doc)
 
     assert_raise ArgumentError, ~r/only be inserted into another Yex.Doc/, fn ->
       LocalDoc.Map.set(doc, @m, "sub", Yex.Doc.new())

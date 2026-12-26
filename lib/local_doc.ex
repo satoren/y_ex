@@ -46,22 +46,13 @@ defmodule Yex.LocalDoc do
   Writes return the new document, or `{doc, value}` when there is something to return.
   Reads return the value alone. Writes outside `transaction/3` commit one by one.
 
-  ## Events
+  ## Changes
 
-  Nothing is sent anywhere. `observe/3`, `observe_deep/3`, `monitor/3` and
-  `observe_undo/3` make later transactions record events in the document, and
-  `take_events/1` takes them out. Events pile up until then, so take them after each
-  write once something is observed:
-
-      iex> alias Yex.LocalDoc
-      iex> text = LocalDoc.text("text")
-      iex> {doc, _id} = LocalDoc.observe(LocalDoc.new(), text, :my_tag)
-      iex> doc = LocalDoc.Text.insert(doc, text, 0, "hi")
-      iex> {_doc, [{:my_tag, %Yex.TextEvent{delta: delta}, _origin}]} = LocalDoc.take_events(doc)
-      iex> delta
-      [%{insert: "hi"}]
-
-  To get only the update an edit produced, `transaction_with_update/3` needs no observer.
+  Nothing is sent anywhere, and nothing is recorded: a document is a value, so the one
+  before an edit is still there to compare with. `changes/3` and `changes_deep/3` give
+  the events of what changed between two states (those of `Yex.SharedType.observe/2` and
+  `observe_deep/2`), and `diff/2` the update. To get the update of one edit as it
+  commits, `transaction_with_update/3`.
 
   ## Sub documents
 
@@ -116,7 +107,6 @@ defmodule Yex.LocalDoc do
   @type version :: :v1 | :v2
 
   @typedoc "`{tag, event, origin}`: the tag given on subscribing, and the transaction's origin."
-  @type event :: {tag :: term(), event :: term(), origin :: term()}
 
   @max_client_id 9_007_199_254_740_991
 
@@ -397,48 +387,60 @@ defmodule Yex.LocalDoc do
   def sticky_index_offset(%__MODULE__{} = doc, %Yex.StickyIndex{} = sticky),
     do: Ops.sticky_index_offset(doc, sticky)
 
-  # ------------------------------------------------------------------ events
+  # ------------------------------------------------------------------ changes
 
   @doc """
-  Records an event for each transaction that changes the shared type itself:
-  `{tag, event, origin}` with the event structs of `Yex.SharedType.observe/2`, whose
-  `target` is the type's struct. Returns `{doc, subscription_id}`.
-  """
-  @spec observe(t(), shared_type(), term()) :: {t(), subscription :: integer()}
-  def observe(%__MODULE__{} = doc, type, tag \\ nil) when is_shared_type(type),
-    do: Ops.subscribe(doc, type, %{kind: :observe, metadata: tag, doc: nil})
+  The update that turns `old` into `new` (v1): what changed since `old`, nil when nothing
+  did. `new` must have been made from `old`, by any number of edits and updates.
 
-  @doc "Like `observe/3` for the type and everything nested in it; the event is a list."
-  @spec observe_deep(t(), shared_type(), term()) :: {t(), subscription :: integer()}
-  def observe_deep(%__MODULE__{} = doc, type, tag \\ nil) when is_shared_type(type),
-    do: Ops.subscribe(doc, type, %{kind: :observe_deep, metadata: tag, doc: nil})
+      iex> alias Yex.LocalDoc
+      iex> text = LocalDoc.text("t")
+      iex> old = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "hello")
+      iex> new = LocalDoc.Text.insert(old, text, 5, "!")
+      iex> {:ok, full} = LocalDoc.encode_state_as_update(old)
+      iex> {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(), full)
+      iex> {:ok, peer} = LocalDoc.apply_update(peer, LocalDoc.diff(old, new))
+      iex> LocalDoc.Text.to_string(peer, text)
+      "hello!"
+      iex> LocalDoc.diff(new, new)
+      nil
+  """
+  @spec diff(t(), t()) :: binary() | nil
+  def diff(%__MODULE__{store: old}, %__MODULE__{store: new}),
+    do: Yex.Pure.Changes.update(old, new)
 
   @doc """
-  Records an event for every transaction with changes: the update it produced
-  (`:update_v1`, `:update_v2`), a `Yex.TransactionCleanupEvent` (`:transaction_cleanup`),
-  or, when sub documents changed, a `Yex.SubdocsEvent` (`:subdocs`).
+  The event of what changed in `type` itself between `old` and `new`, as one transaction
+  from `old` to `new` would have reported it (`Yex.TextEvent`, `Yex.ArrayEvent`,
+  `Yex.MapEvent` ...), nil when nothing in it did. `new` must have been made from `old`.
+
+      iex> alias Yex.LocalDoc
+      iex> list = LocalDoc.array("a")
+      iex> old = LocalDoc.Array.push(LocalDoc.new(), list, "a")
+      iex> new = old |> LocalDoc.Array.push(list, "b") |> LocalDoc.Array.delete(list, 0, 1)
+      iex> %Yex.ArrayEvent{change: change} = LocalDoc.changes(old, new, list)
+      iex> change
+      [%{delete: 1}, %{insert: ["b"]}]
   """
-  @spec monitor(t(), :update_v1 | :update_v2 | :transaction_cleanup | :subdocs, term()) ::
-          {t(), subscription :: integer()}
-  def monitor(%__MODULE__{} = doc, kind, tag \\ nil)
-      when kind in [:update_v1, :update_v2, :transaction_cleanup, :subdocs],
-      do: subscribe(doc, %{kind: kind, metadata: tag})
+  @spec changes(t(), t(), shared_type()) :: struct() | nil
+  def changes(%__MODULE__{} = old, %__MODULE__{} = new, type) when is_shared_type(type),
+    do: old |> type_events(new, type) |> elem(0)
 
-  @doc "Records the stack events of an undo manager (`Yex.UndoManager.StackItemEvent` ...)."
-  @spec observe_undo(t(), Yex.UndoManager.t(), term()) :: {t(), subscription :: integer()}
-  def observe_undo(doc, %Yex.UndoManager{} = um, tag \\ nil),
-    do: subscribe(doc, %{kind: :undo_manager, um: um.reference, metadata: tag})
+  @doc """
+  Like `changes/3` for `type` and everything nested in it: the events of each type that
+  changed, shallowest first, nil when none did.
+  """
+  @spec changes_deep(t(), t(), shared_type()) :: [struct()] | nil
+  def changes_deep(%__MODULE__{} = old, %__MODULE__{} = new, type) when is_shared_type(type),
+    do: old |> type_events(new, type) |> elem(1)
 
-  @doc "Ends a subscription."
-  @spec unsubscribe(t(), integer()) :: t()
-  def unsubscribe(%__MODULE__{store: s} = doc, id),
-    do: %{doc | store: %{s | subs: Elixir.Map.delete(s.subs, id)}}
+  defp type_events(%__MODULE__{store: old}, %__MODULE__{store: new}, type) do
+    check_no_transaction!(%__MODULE__{store: new})
 
-  @doc "Takes out the events recorded since the last call, oldest first."
-  @spec take_events(t()) :: {t(), [event()]}
-  def take_events(%__MODULE__{store: s} = doc) do
-    events = for {sub, event, origin} <- s.outbox, do: {sub.metadata, event, origin}
-    {%{doc | store: %{s | outbox: []}}, Enum.reverse(events)}
+    case Yex.Pure.Changes.view(old, new) do
+      nil -> {nil, nil}
+      s -> Yex.Pure.Events.type_events(s, nil, Ops.id_of(type))
+    end
   end
 
   @doc false

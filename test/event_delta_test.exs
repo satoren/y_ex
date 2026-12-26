@@ -5,15 +5,16 @@ defmodule Yex.Pure.EventDeltaTest do
   use ExUnit.Case, async: true
   import Yex.Pure.Item
   alias Yex.LocalDoc
+  alias Yex.LocalDocEvents, as: Events
   alias Yex.Pure.{Store, Text, Update}
 
   defp new(client, kind, full?) do
     doc = LocalDoc.new(client_id: client)
     s = %{doc.store | offset_kind: kind}
     doc = %{doc | store: %{s | extra: Map.put(s.extra, :full_events, full?)}}
-    {doc, _} = LocalDoc.observe(doc, LocalDoc.text("t"), :t)
-    {doc, _} = LocalDoc.observe(doc, LocalDoc.array("a"), :a)
-    {doc, _} = LocalDoc.observe_deep(doc, LocalDoc.array("a"), :deep)
+    {doc, _} = Events.observe(doc, LocalDoc.text("t"), :t)
+    {doc, _} = Events.observe(doc, LocalDoc.array("a"), :a)
+    {doc, _} = Events.observe_deep(doc, LocalDoc.array("a"), :deep)
     doc
   end
 
@@ -87,7 +88,7 @@ defmodule Yex.Pure.EventDeltaTest do
   end
 
   defp events(doc) do
-    {doc, events} = LocalDoc.take_events(doc)
+    {doc, events} = Events.take_events(doc)
     {events, doc}
   end
 

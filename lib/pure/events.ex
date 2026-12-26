@@ -32,6 +32,35 @@ defmodule Yex.Pure.Events do
     |> emit_deep(t, changed, deep)
   end
 
+  @doc false
+  # The events of the transaction in `s.txn` (Yex.Pure.Changes builds one from two
+  # documents) for `bid` alone, nil when it did not change, and for `bid` and everything
+  # in it, nil when none of that changed. Returns {shallow, deep}.
+  def type_events(%{txn: t} = s, doc, bid) do
+    s = %{s | txn: Map.put(t, :touched, touched(s, t))}
+    t = s.txn
+    changed = Enum.filter(t.changed, fn {b, _} -> Types.alive?(s, b) end)
+
+    shallow =
+      case List.keyfind(changed, bid, 0) do
+        {^bid, keys} -> s |> build_event(t, doc, bid, keys, bid) |> elem(0)
+        nil -> nil
+      end
+
+    # in the order Events.emit/1 gives them
+    entries = Enum.reverse(for {b, keys} <- changed, bid in ancestors(s, b), do: {b, keys})
+
+    deep =
+      if entries != [] and Types.alive?(s, bid) do
+        {events, _s} =
+          Enum.map_reduce(entries, s, fn {b, keys}, s -> build_event(s, t, doc, b, keys, bid) end)
+
+        Enum.sort_by(events, &length(&1.path))
+      end
+
+    {shallow, deep}
+  end
+
   defp emit_shallow(s, t, changed, observers) do
     for {bid, keys} <- changed, sub <- observers, sub.target == bid, reduce: s do
       s ->
