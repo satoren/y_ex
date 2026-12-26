@@ -102,34 +102,7 @@ defmodule Yex.Pure.Undo do
 
   defp gc?(it), do: itm(it, :content) == {:gc}
 
-  # Walks the items of an id set without splitting them.
-  defp each_item(s, ids, acc, fun) do
-    Enum.reduce(ids, {s, acc}, fn {client, ranges}, sacc ->
-      Enum.reduce(ranges, sacc, fn {clock, len}, {s, acc} ->
-        case Store.find_start(s, {client, clock}) do
-          nil -> {s, acc}
-          start -> walk(s, start, clock + len, acc, fun)
-        end
-      end)
-    end)
-  end
-
-  defp walk(s, {c, k} = id, end_clock, acc, fun) do
-    if k >= end_clock do
-      {s, acc}
-    else
-      case Map.get(s.items, id) do
-        nil ->
-          {s, acc}
-
-        it ->
-          {s, acc} = if gc?(it), do: {s, acc}, else: fun.(s, it, acc)
-          walk(s, {c, k + itm(it, :len)}, end_clock, acc, fun)
-      end
-    end
-  end
-
-  # Collects the start ids of the items covering an id set, splitting at the borders.
+  # The ids of the structs over an id set, split at its borders.
   defp collect_split(s, ids) do
     Enum.reduce(ids, {s, []}, fn {client, ranges}, sacc ->
       Enum.reduce(ranges, sacc, fn {clock, len}, {s, acc} ->
@@ -146,33 +119,6 @@ defmodule Yex.Pure.Undo do
         {s, acc ++ Enum.reverse(got)}
       end)
     end)
-  end
-
-  def keep(s, id, flag) do
-    case Map.get(s.items, id) do
-      nil ->
-        s
-
-      itm(keep: ^flag) ->
-        s
-
-      it ->
-        s = Store.put_item(s, itm(it, keep: flag))
-
-        case itm(it, :parent) do
-          {:item, pid} -> keep(s, pid, flag)
-          _ -> s
-        end
-    end
-  end
-
-  defp keep_in_scope(s, um, ids, flag) do
-    {s, _} =
-      each_item(s, ids, nil, fn s, it, acc ->
-        if in_scope?(s, um, it), do: {keep(s, itm(it, :id), flag), acc}, else: {s, acc}
-      end)
-
-    s
   end
 
   defp merge_ids(a, b) do
@@ -243,11 +189,6 @@ defmodule Yex.Pure.Undo do
             {s, %{um | last_change: 0}}
 
           not um.redoing ->
-            s =
-              Enum.reduce(um.redo, s, fn item, s ->
-                keep_in_scope(s, um, item.deletions, false)
-              end)
-
             {s, %{um | redo: []}}
 
           true ->
@@ -261,6 +202,8 @@ defmodule Yex.Pure.Undo do
         end)
 
       ds = t.ds
+      # what this deleted, as it was: the garbage collection takes the content at commit
+      saved = Yex.Pure.Revert.save(s, ds, &in_scope?(s, um, &1))
       now = System.os_time(:millisecond)
       stack = if um.undoing, do: um.redo, else: um.undo
 
@@ -276,18 +219,24 @@ defmodule Yex.Pure.Undo do
             %{
               top
               | deletions: merge_ids(top.deletions, ds),
-                insertions: merge_ids(top.insertions, insertions)
+                insertions: merge_ids(top.insertions, insertions),
+                saved: %{
+                  items: Map.merge(top.saved.items, saved.items),
+                  branches: Map.merge(top.saved.branches, saved.branches)
+                }
             }
             | rest
           ]
         else
-          [%{id: next_item_id(), deletions: ds, insertions: insertions, meta: nil} | stack]
+          [
+            %{id: next_item_id(), deletions: ds, insertions: insertions, saved: saved, meta: nil}
+            | stack
+          ]
         end
 
       um = if um.undoing, do: %{um | redo: stack}, else: %{um | undo: stack}
       um = if not um.undoing and not um.redoing, do: %{um | last_change: now}, else: um
 
-      s = keep_in_scope(s, um, ds, true)
       s = put(s, ref, um)
 
       [top | _] = stack
@@ -316,11 +265,6 @@ defmodule Yex.Pure.Undo do
 
   def clear(s, ref) do
     um = get(s, ref)
-
-    s =
-      Enum.reduce(um.undo ++ um.redo, s, fn item, s ->
-        keep_in_scope(s, um, item.deletions, false)
-      end)
 
     undo_cleared = um.undo != []
     redo_cleared = um.redo != []
@@ -376,9 +320,12 @@ defmodule Yex.Pure.Undo do
         s = put(s, ref, um)
         other = if undoing, do: um.redo, else: um.undo
 
+        s = Yex.Pure.Revert.restore(s, item.saved, item.deletions)
         s = Txn.begin(s, um.struct, make_ref())
         {performed, s} = try_process(s, um, item, rest, other)
         s = Txn.commit(s)
+        # what was put back and stayed deleted goes again
+        s = if s.skip_gc, do: s, else: Store.gc_ds(s, item.deletions)
 
         if performed do
           kind = if undoing, do: :undo, else: :redo
@@ -704,7 +651,6 @@ defmodule Yex.Pure.Undo do
         itm(it, :len)
       )
 
-    new = itm(new, keep: true)
     s = Store.put_item(s, itm(Store.item(s, itm(it, :id)), redone: next_id))
     {s, nid} = Store.integrate(s, new)
     {s, nid}
