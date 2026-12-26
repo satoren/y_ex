@@ -166,14 +166,15 @@ defmodule Yex.Nif do
       {false, {ppid, id}} ->
         child = DocProc.proc(ref)
 
-        DocProc.raw(ppid, fn ps ->
-          ps = no_txn!(ps)
-          DocProc.raw(child, fn cs -> {:ok, %{cs | should_load: true}} end)
-          ps = Yex.Pure.Txn.begin(ps, nil, make_ref())
-          ps = %{ps | txn: %{ps.txn | subdocs_loaded: ps.txn.subdocs_loaded ++ [id]}}
-          {:ok, Yex.Pure.Txn.commit(ps)}
-        end)
+        DocProc.raw(ppid, fn ps -> {:ok, load_child(no_txn!(ps), child, id)} end)
     end
+  end
+
+  defp load_child(ps, child, id) do
+    DocProc.raw(child, fn cs -> {:ok, %{cs | should_load: true}} end)
+    ps = Yex.Pure.Txn.begin(ps, nil, make_ref())
+    ps = %{ps | txn: %{ps.txn | subdocs_loaded: ps.txn.subdocs_loaded ++ [id]}}
+    Yex.Pure.Txn.commit(ps)
   end
 
   def doc_destroy(%Yex.Doc{reference: ref}) do
@@ -196,24 +197,24 @@ defmodule Yex.Nif do
         Subdocs.destroy_local(pid)
 
       {ppid, id} ->
-        DocProc.raw(ppid, fn ps ->
-          ps = no_txn!(ps)
+        DocProc.raw(ppid, fn ps -> {:ok, destroy_child(no_txn!(ps), pid, id)} end)
+    end
+  end
 
-          case Subdocs.subdocs(ps)[id] do
-            %{pid: ^pid} = e ->
-              deleted = match?(itm(deleted: true), Store.get_item(ps, id))
-              ps = Yex.Pure.Txn.begin(ps, nil, make_ref())
-              ps = Subdocs.replace_destroyed(ps, id, e)
-              t = ps.txn
-              t = %{t | subdocs_removed: t.subdocs_removed ++ [{:entry, e}]}
-              t = if deleted, do: t, else: %{t | subdocs_added: t.subdocs_added ++ [id]}
-              {:ok, Yex.Pure.Txn.commit(%{ps | txn: t})}
+  defp destroy_child(ps, pid, id) do
+    case Subdocs.subdocs(ps)[id] do
+      %{pid: ^pid} = e ->
+        deleted = match?(itm(deleted: true), Store.get_item(ps, id))
+        ps = Yex.Pure.Txn.begin(ps, nil, make_ref())
+        ps = Subdocs.replace_destroyed(ps, id, e)
+        t = ps.txn
+        t = %{t | subdocs_removed: t.subdocs_removed ++ [{:entry, e}]}
+        t = if deleted, do: t, else: %{t | subdocs_added: t.subdocs_added ++ [id]}
+        Yex.Pure.Txn.commit(%{ps | txn: t})
 
-            _ ->
-              Subdocs.destroy_local(pid)
-              {:ok, ps}
-          end
-        end)
+      _ ->
+        Subdocs.destroy_local(pid)
+        ps
     end
   end
 
@@ -518,45 +519,38 @@ defmodule Yex.Nif do
   def sync_message_decode_v1(msg) do
     Decode.guard(fn ->
       {tag, rest} = Lib0.read_var_uint(msg)
-
-      case tag do
-        0 ->
-          {sub, rest} = Lib0.read_var_uint(rest)
-
-          if not Enum.member?([0, 1, 2], sub),
-            do: throw({:plain, "Unexpected tag value: #{sub}"})
-
-          {data, _} = Lib0.read_var_buf(rest)
-
-          case sub do
-            0 -> {:ok, {:sync, {:sync_step1, data}}}
-            1 -> {:ok, {:sync, {:sync_step2, data}}}
-            2 -> {:ok, {:sync, {:sync_update, data}}}
-          end
-
-        1 ->
-          {data, _} = Lib0.read_var_buf(rest)
-          {:ok, {:awareness, data}}
-
-        2 ->
-          {perm, rest} = Lib0.read_var_uint(rest)
-
-          if perm == 0 do
-            {reason, _} = Lib0.read_var_string(rest)
-            {:ok, {:auth, reason}}
-          else
-            {:ok, {:auth, nil}}
-          end
-
-        3 ->
-          {:ok, :query_awareness}
-
-        t ->
-          {data, _} = Lib0.read_var_buf(rest)
-          {:ok, {:custom, t, data}}
-      end
+      {:ok, decode_msg(tag, rest)}
     end)
   end
+
+  defp decode_msg(0, rest) do
+    {sub, rest} = Lib0.read_var_uint(rest)
+    kind = sync_kind(sub)
+    {data, _} = Lib0.read_var_buf(rest)
+    {:sync, {kind, data}}
+  end
+
+  defp decode_msg(1, rest) do
+    {data, _} = Lib0.read_var_buf(rest)
+    {:awareness, data}
+  end
+
+  defp decode_msg(2, rest) do
+    {perm, rest} = Lib0.read_var_uint(rest)
+    {:auth, if(perm == 0, do: elem(Lib0.read_var_string(rest), 0))}
+  end
+
+  defp decode_msg(3, _rest), do: :query_awareness
+
+  defp decode_msg(tag, rest) do
+    {data, _} = Lib0.read_var_buf(rest)
+    {:custom, tag, data}
+  end
+
+  defp sync_kind(0), do: :sync_step1
+  defp sync_kind(1), do: :sync_step2
+  defp sync_kind(2), do: :sync_update
+  defp sync_kind(sub), do: throw({:plain, "Unexpected tag value: #{sub}"})
 
   def sync_message_encode_v1(msg) do
     {:ok, encode_msg!(msg)}
@@ -638,17 +632,19 @@ defmodule Yex.Nif do
   def apply_sync_update_payload_v1_in_transaction(doc, payload, origin) do
     case Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
       {:ok, update} ->
-        write(doc, nil, fn local ->
-          local = LocalDoc.begin_transaction(local, origin)
-
-          case LocalDoc.apply_update(local, update) do
-            {:ok, local} -> {LocalDoc.commit_transaction(local), :ok}
-            error -> {LocalDoc.commit_transaction(local), error}
-          end
-        end)
+        write(doc, nil, &apply_in_transaction(&1, update, origin))
 
       err ->
         err
+    end
+  end
+
+  defp apply_in_transaction(local, update, origin) do
+    local = LocalDoc.begin_transaction(local, origin)
+
+    case LocalDoc.apply_update(local, update) do
+      {:ok, local} -> {LocalDoc.commit_transaction(local), :ok}
+      error -> {LocalDoc.commit_transaction(local), error}
     end
   end
 
@@ -724,25 +720,17 @@ defmodule Yex.Nif do
       {structs, _, rest} = Update.decode(update)
       if rest != <<>>, do: throw(:trailing_bytes)
 
+      # (clients with nothing but skips are left out)
+      ranges =
+        for {c, l} <- structs, l = Enum.reject(l, &(&1.kind == :skip)), l != [], do: {c, l}
+
       from =
-        structs
-        |> Enum.flat_map(fn {c, l} ->
-          case Enum.reject(l, &(&1.kind == :skip)) do
-            [] -> []
-            l -> [{c, l |> Enum.map(fn %{id: {_, k}} -> k end) |> Enum.min()}]
-          end
-        end)
-        |> Map.new()
+        Map.new(ranges, fn {c, l} -> {c, l |> Enum.map(&elem(&1.id, 1)) |> Enum.min()} end)
 
       to =
-        structs
-        |> Enum.flat_map(fn {c, l} ->
-          case Enum.reject(l, &(&1.kind == :skip)) do
-            [] -> []
-            l -> [{c, l |> Enum.map(fn %{id: {_, k}, len: len} -> k + len end) |> Enum.max()}]
-          end
+        Map.new(ranges, fn {c, l} ->
+          {c, l |> Enum.map(&(elem(&1.id, 1) + &1.len)) |> Enum.max()}
         end)
-        |> Map.new()
 
       {:ok, %{from: from, to: to}}
     end)
@@ -831,13 +819,7 @@ defmodule Yex.Nif do
       case rest do
         <<2, rest2::binary>> ->
           {perm, _} = Lib0.read_var_uint(rest2)
-
-          if perm == 0 do
-            {reason, _} = UpdateV2.next_string(d)
-            {:ok, {:auth, reason}}
-          else
-            {:ok, {:auth, nil}}
-          end
+          {:ok, {:auth, if(perm == 0, do: elem(UpdateV2.next_string(d), 0))}}
 
         _ ->
           sync_message_decode_v1(rest)

@@ -68,17 +68,15 @@ defmodule Yex.Pure.JsonPath do
   defp take_bracket(<<c::utf8, rest::binary>>, n, q, acc) do
     n = if c == ?[, do: n + 1, else: n
 
-    cond do
-      c == ?] and n - 1 == 0 and not q ->
-        {acc, rest}
-
-      true ->
-        take_bracket(
-          rest,
-          if(c == ?], do: n - 1, else: n),
-          if(c == ?', do: not q, else: q),
-          acc <> <<c::utf8>>
-        )
+    if c == ?] and n - 1 == 0 and not q do
+      {acc, rest}
+    else
+      take_bracket(
+        rest,
+        if(c == ?], do: n - 1, else: n),
+        if(c == ?', do: not q, else: q),
+        acc <> <<c::utf8>>
+      )
     end
   end
 

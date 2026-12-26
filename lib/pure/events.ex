@@ -578,115 +578,113 @@ defmodule Yex.Pure.Events do
 
     st =
       case itm(it, :content) do
-        c when elem(c, 0) in [:type, :embed] ->
-          cond do
-            adds?(t, it) ->
-              if not deletes?(t, it) do
-                st = add_op(s, st)
-                st = %{st | action: :insert, insert_embed: {:v, item_values(s, doc, it) |> hd()}}
-                add_op(s, st)
-              else
-                st
-              end
-
-            deletes?(t, it) ->
-              st = if st.action != :delete, do: %{add_op(s, st) | action: :delete}, else: st
-              %{st | delete: st.delete + 1}
-
-            not itm(it, :deleted) ->
-              st = if st.action != :retain, do: %{add_op(s, st) | action: :retain}, else: st
-              %{st | retain: st.retain + 1}
-
-            true ->
-              st
-          end
-
-        {:string, u} ->
-          cond do
-            adds?(t, it) ->
-              if not deletes?(t, it) do
-                st = if st.action != :insert, do: %{add_op(s, st) | action: :insert}, else: st
-                %{st | insert: [u | st.insert]}
-              else
-                st
-              end
-
-            deletes?(t, it) ->
-              st = if st.action != :delete, do: %{add_op(s, st) | action: :delete}, else: st
-              %{st | delete: st.delete + Text.index_len(s, it)}
-
-            not itm(it, :deleted) ->
-              st = if st.action != :retain, do: %{add_op(s, st) | action: :retain}, else: st
-              %{st | retain: st.retain + Text.index_len(s, it)}
-
-            true ->
-              st
-          end
-
-        {:format, key, value} ->
-          st =
-            cond do
-              adds?(t, it) ->
-                if not deletes?(t, it) do
-                  # like yrs: an added null format always counts (its current value is
-                  # looked up as "absent", which is not "null")
-                  if value == nil or Map.get(st.cur, key) != value do
-                    st = if st.action == :retain, do: add_op(s, st), else: st
-
-                    if value == Map.get(st.old, key),
-                      do: %{st | attrs: Map.delete(st.attrs, key)},
-                      else: %{st | attrs: Map.put(st.attrs, key, value)}
-                  else
-                    st
-                  end
-                else
-                  st
-                end
-
-              deletes?(t, it) ->
-                st = %{st | old: Map.put(st.old, key, value)}
-                cur = Map.get(st.cur, key)
-
-                if cur != value do
-                  st = if st.action == :retain, do: add_op(s, st), else: st
-                  %{st | attrs: Map.put(st.attrs, key, cur)}
-                else
-                  st
-                end
-
-              not itm(it, :deleted) ->
-                st = %{st | old: Map.put(st.old, key, value)}
-
-                case Map.fetch(st.attrs, key) do
-                  {:ok, attr} when attr != value ->
-                    st = if st.action == :retain, do: add_op(s, st), else: st
-
-                    if value == nil,
-                      do: %{st | attrs: Map.delete(st.attrs, key)},
-                      else: %{st | attrs: Map.put(st.attrs, key, value)}
-
-                  _ ->
-                    st
-                end
-
-              true ->
-                st
-            end
-
-          if not itm(it, :deleted) do
-            st = if st.action == :insert, do: add_op(s, st), else: st
-            cur = if value == nil, do: Map.delete(st.cur, key), else: Map.put(st.cur, key, value)
-            %{st | cur: cur}
-          else
-            st
-          end
-
-        _ ->
-          st
+        c when elem(c, 0) in [:type, :embed] -> walk_embed(s, doc, it, change(t, it), st)
+        {:string, u} -> walk_string(s, it, u, change(t, it), st)
+        {:format, key, value} -> walk_format(s, it, key, value, change(t, it), st)
+        _ -> st
       end
 
     text_walk(s, t, doc, itm(it, :right), st)
   end
+
+  # what the transaction did to an item (:none: added and deleted, or deleted before)
+  defp change(t, it) do
+    cond do
+      adds?(t, it) -> if deletes?(t, it), do: :none, else: :add
+      deletes?(t, it) -> :delete
+      itm(it, :deleted) -> :none
+      true -> :keep
+    end
+  end
+
+  defp walk_embed(s, doc, it, :add, st) do
+    st = add_op(s, st)
+    add_op(s, %{st | action: :insert, insert_embed: {:v, item_values(s, doc, it) |> hd()}})
+  end
+
+  defp walk_embed(s, _doc, _it, change, st), do: walk_over(s, 1, change, st)
+
+  defp walk_string(s, _it, u, :add, st) do
+    st = switch_action(s, st, :insert)
+    %{st | insert: [u | st.insert]}
+  end
+
+  defp walk_string(_s, _it, _u, :none, st), do: st
+  defp walk_string(s, it, _u, change, st), do: walk_over(s, Text.index_len(s, it), change, st)
+
+  defp walk_over(s, n, :delete, st) do
+    st = switch_action(s, st, :delete)
+    %{st | delete: st.delete + n}
+  end
+
+  defp walk_over(s, n, :keep, st) do
+    st = switch_action(s, st, :retain)
+    %{st | retain: st.retain + n}
+  end
+
+  defp walk_over(_s, _n, :none, st), do: st
+
+  defp walk_format(s, it, key, value, change, st) do
+    st = format_change(s, key, value, change, st)
+
+    if itm(it, :deleted) do
+      st
+    else
+      st = end_action(s, st, :insert)
+      cur = if value == nil, do: Map.delete(st.cur, key), else: Map.put(st.cur, key, value)
+      %{st | cur: cur}
+    end
+  end
+
+  defp format_change(s, key, value, :add, st) do
+    # like yrs: an added null format always counts (its current value is looked up as
+    # "absent", which is not "null")
+    if value == nil or Map.get(st.cur, key) != value do
+      st = end_action(s, st, :retain)
+
+      if value == Map.get(st.old, key),
+        do: %{st | attrs: Map.delete(st.attrs, key)},
+        else: %{st | attrs: Map.put(st.attrs, key, value)}
+    else
+      st
+    end
+  end
+
+  defp format_change(s, key, value, :delete, st) do
+    st = %{st | old: Map.put(st.old, key, value)}
+    cur = Map.get(st.cur, key)
+
+    if cur == value do
+      st
+    else
+      st = end_action(s, st, :retain)
+      %{st | attrs: Map.put(st.attrs, key, cur)}
+    end
+  end
+
+  defp format_change(s, key, value, :keep, st) do
+    st = %{st | old: Map.put(st.old, key, value)}
+
+    case st.attrs do
+      %{^key => attr} when attr != value ->
+        st = end_action(s, st, :retain)
+
+        if value == nil,
+          do: %{st | attrs: Map.delete(st.attrs, key)},
+          else: %{st | attrs: Map.put(st.attrs, key, value)}
+
+      _ ->
+        st
+    end
+  end
+
+  defp format_change(_s, _key, _value, :none, st), do: st
+
+  defp switch_action(_s, %{action: action} = st, action), do: st
+  defp switch_action(s, st, action), do: %{add_op(s, st) | action: action}
+
+  defp end_action(s, %{action: action} = st, action), do: add_op(s, st)
+  defp end_action(_s, st, _action), do: st
 
   defp add_op(_s, %{action: nil} = st), do: st
 

@@ -107,40 +107,29 @@ defmodule Yex.LocalDoc.Text.Index do
 
   @doc false
   # Sticky.at/4 for the indexed text
-  def sticky(%__MODULE__{length: len} = index, i, assoc) do
-    cond do
-      assoc == :before and i == 0 ->
-        {from_branch(index.branch), assoc}
+  def sticky(%__MODULE__{} = index, 0, :before), do: {from_branch(index.branch), :before}
+  def sticky(%__MODULE__{} = index, i, :before), do: sticky_at(index, i - 1, :before)
+  def sticky(%__MODULE__{} = index, i, assoc), do: sticky_at(index, i, assoc)
 
-      true ->
-        i = if assoc == :before, do: i - 1, else: i
+  defp sticky_at(%{length: len}, i, _assoc) when i > len or i < 0, do: nil
+  defp sticky_at(%{last: nil} = index, _i, assoc), do: {from_branch(index.branch), assoc}
 
-        cond do
-          i > len or i < 0 ->
-            nil
+  defp sticky_at(%{length: len} = index, len, :before),
+    do: {{:relative, Store.last_id(Store.item(index.store, index.last))}, :before}
 
-          index.last == nil ->
-            {from_branch(index.branch), assoc}
+  defp sticky_at(%{length: len} = index, len, assoc), do: {from_branch(index.branch), assoc}
 
-          i == len ->
-            if assoc == :before,
-              do: {{:relative, Store.last_id(Store.item(index.store, index.last))}, assoc},
-              else: {from_branch(index.branch), assoc}
-
-          true ->
-            k = search(index.starts, i, 0, tuple_size(index.starts) - 1)
-            {{c, clock}, str, _w} = elem(index.parts, k)
-            rel = i - elem(index.starts, k)
-
-            off =
-              if str != nil and index.store.offset_kind != :utf16,
-                do: Content.utf16_offset_for_bytes(str, Yex.Pure.Sticky.char_start(str, rel)),
-                else: rel
-
-            {{:relative, {c, clock + off}}, assoc}
-        end
-    end
+  defp sticky_at(index, i, assoc) do
+    k = search(index.starts, i, 0, tuple_size(index.starts) - 1)
+    {{c, clock}, str, _w} = elem(index.parts, k)
+    off = clock_offset(index.store, str, i - elem(index.starts, k))
+    {{:relative, {c, clock + off}}, assoc}
   end
+
+  defp clock_offset(%{offset_kind: kind}, str, rel) when str == nil or kind == :utf16, do: rel
+
+  defp clock_offset(_s, str, rel),
+    do: Content.utf16_offset_for_bytes(str, Yex.Pure.Sticky.char_start(str, rel))
 
   defp from_branch({:root, name}), do: {:root, name}
   defp from_branch({:item, id}), do: {:nested, id}

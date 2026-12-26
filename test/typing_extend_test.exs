@@ -59,15 +59,11 @@ defmodule Yex.Pure.TypingExtendTest do
 
   defp same!(a, b, msg) do
     if a.items != b.items do
-      diff =
-        for {k, v} <- a.items,
-            b.items[k] != v,
-            do: {k, v, b.items[k]}
-
-      IO.inspect({msg, diff, Map.keys(b.items) -- Map.keys(a.items)}, limit: :infinity)
+      diff = for {k, v} <- a.items, b.items[k] != v, do: {k, v, b.items[k]}
+      extra = Map.keys(b.items) -- Map.keys(a.items)
+      flunk("#{msg}\n" <> inspect({diff, extra}, limit: :infinity))
     end
 
-    assert a.items == b.items, msg
     assert a.sv == b.sv, msg
     assert Map.keys(a.index) == Map.keys(b.index), msg
 

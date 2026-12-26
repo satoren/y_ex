@@ -171,7 +171,9 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, pos.right)
 
     pos =
-      if not itm(it, :deleted) do
+      if itm(it, :deleted) do
+        pos
+      else
         case itm(it, :content) do
           {:string, _} -> %{pos | index: pos.index + index_len(s, it)}
           {:embed, _} -> %{pos | index: pos.index + itm(it, :len)}
@@ -179,8 +181,6 @@ defmodule Yex.Pure.Text do
           {:format, k, v} -> %{pos | attrs: update_attrs(pos.attrs, k, v)}
           _ -> pos
         end
-      else
-        pos
       end
 
     %{pos | left: pos.right, right: itm(it, :right)}
@@ -500,9 +500,7 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, pos.right)
     valid_target = itm(it, :deleted) or match?({:format, _, _}, itm(it, :content))
 
-    if not (len > 0 or (neg != %{} and valid_target)) do
-      {s, pos, neg}
-    else
+    if len > 0 or (neg != %{} and valid_target) do
       cond do
         itm(it, :deleted) ->
           format_loop(s, forward(s, pos), len, attrs, neg)
@@ -538,6 +536,8 @@ defmodule Yex.Pure.Text do
             format_loop(s, forward(s, pos), len - clen, attrs, neg)
           end
       end
+    else
+      {s, pos, neg}
     end
   end
 

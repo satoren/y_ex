@@ -103,13 +103,8 @@ defmodule Yex.LocalDoc.UndoHistory do
         case Revert.undo_item(before, item, origin, h.scope, rest, Map.fetch!(h, to)) do
           {true, s} ->
             # what this did goes on the other stack, to be undone in turn
-            back =
-              case Revert.capture(before, s) do
-                nil -> []
-                change -> [Map.put(change, :meta, item.meta)]
-              end
-
-            h = %{h | from => rest, to => back ++ Map.fetch!(h, to), last_change: 0}
+            others = push(Revert.capture(before, s), item.meta, Map.fetch!(h, to))
+            h = %{h | from => rest, to => others, last_change: 0}
             {:ok, %{doc | store: s}, h}
 
           {false, _} ->
@@ -117,6 +112,9 @@ defmodule Yex.LocalDoc.UndoHistory do
         end
     end
   end
+
+  defp push(nil, _meta, stack), do: stack
+  defp push(change, meta, stack), do: [Map.put(change, :meta, meta) | stack]
 
   @doc "Makes the next record start a new item."
   @spec stop_capturing(t()) :: t()
