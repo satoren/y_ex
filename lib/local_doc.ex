@@ -463,6 +463,29 @@ defmodule Yex.LocalDoc do
     end
   end
 
+  @doc """
+  Undoes in `current` what changed from `old` to `new`, keeping whatever else changed
+  since: the content added in between is deleted and the content deleted comes back, as
+  `undo/2` does for a stack item. `current` is `new` or a later state of it, `old` an
+  earlier state of `new`. Returns `{doc, true}`, or `{current, false}` when there was
+  nothing left to undo.
+
+      iex> alias Yex.LocalDoc
+      iex> text = LocalDoc.text("text")
+      iex> old = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "hello")
+      iex> new = LocalDoc.Text.delete(old, text, 1, 3)
+      iex> current = LocalDoc.Text.insert(new, text, 2, " world")
+      iex> {doc, true} = LocalDoc.revert(current, old, new)
+      iex> LocalDoc.Text.to_string(doc, text)
+      "hello world"
+  """
+  @spec revert(t(), t(), t(), term()) :: {t(), boolean()}
+  def revert(%__MODULE__{} = current, %__MODULE__{} = old, %__MODULE__{} = new, origin \\ nil) do
+    check_no_transaction!(current)
+    {performed, s} = Yex.Pure.Revert.revert(current.store, old.store, new.store, origin)
+    {%{current | store: s}, performed}
+  end
+
   @doc false
   # `sub` holds the kind and metadata, plus what the holder needs to deliver its events
   def subscribe(%__MODULE__{store: s} = doc, sub) do
