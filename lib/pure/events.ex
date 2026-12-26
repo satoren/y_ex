@@ -244,7 +244,7 @@ defmodule Yex.Pure.Events do
       _ ->
         text? = text?(Store.branch(s, bid))
         right = if map_size(now) > 0, do: id
-        find_place(s, text?, left, now, itm(Store.item(s, id), :left), 0, %{}, right, 0)
+        find_place(s, text?, {left, now}, itm(Store.item(s, id), :left), 0, %{}, right, 0)
     end
   end
 
@@ -255,10 +255,10 @@ defmodule Yex.Pure.Events do
 
   # `ln` / `rn`: what is visible between the struct looked for and `l` / before `r`;
   # `formats`: those passed on the left, nearest wins
-  defp find_place(_s, _text?, _left, _now, nil, ln, formats, _r, _rn),
+  defp find_place(_s, _text?, _marks, nil, ln, formats, _r, _rn),
     do: {ln, live_formats(formats)}
 
-  defp find_place(s, text?, left, now, l, ln, formats, r, rn) do
+  defp find_place(s, text?, {left, now} = marks, l, ln, formats, r, rn) do
     it = Store.item(s, l)
     ln = ln + size(s, text?, it)
 
@@ -275,7 +275,7 @@ defmodule Yex.Pure.Events do
       _ ->
         case step_right(s, text?, now, r, rn) do
           {:found, index, attrs} -> {index, attrs || %{}}
-          {r, rn} -> find_place(s, text?, left, now, itm(it, :left), ln, formats, r, rn)
+          {r, rn} -> find_place(s, text?, marks, itm(it, :left), ln, formats, r, rn)
         end
     end
   end
@@ -322,13 +322,16 @@ defmodule Yex.Pure.Events do
       marks =
         for {vi, id, attrs} <- Map.get(t.marks0, bid, []),
             vi < index or vi > index + before,
-            do: {if(vi < index, do: vi, else: vi - before + now), id, attrs}
+            do: {moved(vi, index, now - before), id, attrs}
 
       Store.put_marks(s, bid, marks)
     else
       s
     end
   end
+
+  defp moved(vi, index, _by) when vi < index, do: vi
+  defp moved(vi, _index, by), do: vi + by
 
   # what was and what is visible from `id` up to `to`
   defp widths(_s, _t, _text?, to, to, before, now), do: {before, now}
@@ -438,36 +441,36 @@ defmodule Yex.Pure.Events do
     n = count_touched(t, it, n)
 
     {ops, last} =
-      cond do
-        itm(it, :deleted) ->
-          if deletes?(t, it) and not adds?(t, it) do
-            case last do
-              %{delete: n} -> {ops, %{delete: n + itm(it, :len)}}
-              _ -> {push(ops, last), %{delete: itm(it, :len)}}
-            end
-          else
-            {ops, last}
-          end
-
-        not Store.countable?(it) ->
-          {ops, last}
-
-        adds?(t, it) ->
-          values = item_values(s, doc, it)
-
-          case last do
-            %{insert: l} -> {ops, %{insert: Enum.reverse(values) ++ l}}
-            _ -> {push(ops, last), %{insert: Enum.reverse(values)}}
-          end
-
-        true ->
-          case last do
-            %{retain: n} -> {ops, %{retain: n + itm(it, :len)}}
-            _ -> {push(ops, last), %{retain: itm(it, :len)}}
-          end
-      end
+      if itm(it, :deleted) or Store.countable?(it),
+        do: list_op(s, doc, it, change(t, it), ops, last),
+        else: {ops, last}
 
     list_walk(s, t, doc, itm(it, :right), ops, last, n)
+  end
+
+  defp list_op(_s, _doc, _it, :none, ops, last), do: {ops, last}
+
+  defp list_op(s, doc, it, :add, ops, last) do
+    values = s |> item_values(doc, it) |> Enum.reverse()
+
+    case last do
+      %{insert: l} -> {ops, %{insert: values ++ l}}
+      _ -> {push(ops, last), %{insert: values}}
+    end
+  end
+
+  defp list_op(_s, _doc, it, :delete, ops, last) do
+    case last do
+      %{delete: n} -> {ops, %{delete: n + itm(it, :len)}}
+      _ -> {push(ops, last), %{delete: itm(it, :len)}}
+    end
+  end
+
+  defp list_op(_s, _doc, it, :keep, ops, last) do
+    case last do
+      %{retain: n} -> {ops, %{retain: n + itm(it, :len)}}
+      _ -> {push(ops, last), %{retain: itm(it, :len)}}
+    end
   end
 
   defp push(ops, nil), do: ops
@@ -485,40 +488,43 @@ defmodule Yex.Pure.Events do
   def map_keys(s, t, doc, bid, keys) do
     b = Store.branch(s, bid)
 
-    Enum.reduce(keys, %{}, fn key, acc ->
-      case Map.get(b.map, key) do
-        nil ->
-          acc
+    for key <- keys,
+        id = Map.get(b.map, key),
+        change = key_change(s, t, doc, Store.item(s, id)),
+        into: %{},
+        do: {key, change}
+  end
 
-        id ->
-          it = Store.item(s, id)
+  defp key_change(s, t, doc, it) do
+    case {adds?(t, it), deletes?(t, it)} do
+      {true, deleted?} ->
+        prev = first_non_added_left(s, t, itm(it, :left))
+        prev = if prev != nil and deletes?(t, prev), do: prev
+        added_change(s, doc, it, prev, deleted?)
 
-          change =
-            if adds?(t, it) do
-              prev = first_non_added_left(s, t, itm(it, :left))
+      {false, true} ->
+        %{action: :delete, old_value: last_value(s, doc, it)}
 
-              if deletes?(t, it) do
-                if prev != nil and deletes?(t, prev),
-                  do: %{action: :delete, old_value: last_value(s, doc, prev)},
-                  else: nil
-              else
-                if prev != nil and deletes?(t, prev),
-                  do: %{
-                    action: :update,
-                    old_value: last_value(s, doc, prev),
-                    new_value: last_value(s, doc, it)
-                  },
-                  else: %{action: :add, new_value: last_value(s, doc, it)}
-              end
-            else
-              if deletes?(t, it),
-                do: %{action: :delete, old_value: last_value(s, doc, it)},
-                else: nil
-            end
+      {false, false} ->
+        nil
+    end
+  end
 
-          if change, do: Map.put(acc, key, change), else: acc
-      end
-    end)
+  # `prev` is the entry this one replaced
+  defp added_change(_s, _doc, _it, nil, true), do: nil
+
+  defp added_change(s, doc, _it, prev, true),
+    do: %{action: :delete, old_value: last_value(s, doc, prev)}
+
+  defp added_change(s, doc, it, nil, false),
+    do: %{action: :add, new_value: last_value(s, doc, it)}
+
+  defp added_change(s, doc, it, prev, false) do
+    %{
+      action: :update,
+      old_value: last_value(s, doc, prev),
+      new_value: last_value(s, doc, it)
+    }
   end
 
   defp first_non_added_left(_s, _t, nil), do: nil
@@ -688,49 +694,40 @@ defmodule Yex.Pure.Events do
 
   defp add_op(_s, %{action: nil} = st), do: st
 
-  defp add_op(_s, st) do
+  defp add_op(_s, %{action: :delete} = st),
+    do: close_op(%{st | delete: 0}, if(st.delete > 0, do: %{delete: st.delete}))
+
+  defp add_op(_s, %{action: :insert} = st) do
+    ins =
+      case st.insert_embed do
+        {:v, v} -> v
+        nil -> st.insert |> Enum.reverse() |> IO.iodata_to_binary() |> Content.to_utf8()
+      end
+
     op =
-      case st.action do
-        :delete ->
-          if st.delete > 0, do: %{delete: st.delete}
-
-        :insert ->
-          ins =
-            case st.insert_embed do
-              {:v, v} -> v
-              nil -> st.insert |> Enum.reverse() |> IO.iodata_to_binary() |> Content.to_utf8()
-            end
-
-          if st.insert_embed != nil or ins != "" do
-            attrs =
-              st.cur
-              |> Enum.reject(fn {_, v} -> v == nil end)
-              |> Map.new(fn {k, v} -> {k, Types.out_any(v)} end)
-
-            if attrs == %{}, do: %{insert: ins}, else: %{insert: ins, attributes: attrs}
-          end
-
-        :retain ->
-          if st.retain > 0 do
-            if st.attrs == %{},
-              do: %{retain: st.retain},
-              else: %{
-                retain: st.retain,
-                attributes: Map.new(st.attrs, fn {k, v} -> {k, Types.out_any(v)} end)
-              }
-          end
+      if st.insert_embed != nil or ins != "" do
+        attrs = for {k, v} <- st.cur, v != nil, into: %{}, do: {k, Types.out_any(v)}
+        with_attributes(%{insert: ins}, attrs)
       end
 
-    st =
-      case st.action do
-        :delete -> %{st | delete: 0}
-        :insert -> %{st | insert: [], insert_embed: nil}
-        :retain -> %{st | retain: 0}
-      end
-
-    st = if op, do: %{st | delta: [op | st.delta]}, else: st
-    %{st | action: nil}
+    close_op(%{st | insert: [], insert_embed: nil}, op)
   end
+
+  defp add_op(_s, %{action: :retain} = st) do
+    op =
+      if st.retain > 0 do
+        attrs = Map.new(st.attrs, fn {k, v} -> {k, Types.out_any(v)} end)
+        with_attributes(%{retain: st.retain}, attrs)
+      end
+
+    close_op(%{st | retain: 0}, op)
+  end
+
+  defp with_attributes(op, attrs) when attrs == %{}, do: op
+  defp with_attributes(op, attrs), do: Map.put(op, :attributes, attrs)
+
+  defp close_op(st, nil), do: %{st | action: nil}
+  defp close_op(st, op), do: %{st | action: nil, delta: [op | st.delta]}
 
   _ = Ref
 end

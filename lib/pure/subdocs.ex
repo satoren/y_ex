@@ -179,27 +179,10 @@ defmodule Yex.Pure.Subdocs do
       subs = subdocs(s)
 
       # added subdocuments take the parent's client id and collection id (yrs)
-      Enum.each(added, fn id ->
-        case subs[id] do
-          %{pid: pid} when pid != nil ->
-            client_id = s.client_id
-            collection_id = s.collection_id
-
-            DocProc.raw(pid, fn cs ->
-              {:ok,
-               %{cs | client_id: client_id, collection_id: collection_id || cs.collection_id}}
-            end)
-
-          _ ->
-            :ok
-        end
-      end)
+      Enum.each(added, &adopt(subs[&1], s.client_id, s.collection_id))
 
       removed_entries =
-        Enum.flat_map(removed, fn
-          {:entry, _} -> []
-          id -> if e = subs[id], do: [{id, e}], else: []
-        end)
+        for id <- removed, not match?({:entry, _}, id), e = subs[id], do: {id, e}
 
       removed_docs =
         Enum.flat_map(removed, fn
@@ -225,6 +208,14 @@ defmodule Yex.Pure.Subdocs do
       Enum.reduce(removed_entries, s, fn {id, e}, s -> replace_destroyed(s, id, e) end)
     end
   end
+
+  defp adopt(%{pid: pid}, client_id, collection_id) when pid != nil do
+    DocProc.raw(pid, fn cs ->
+      {:ok, %{cs | client_id: client_id, collection_id: collection_id || cs.collection_id}}
+    end)
+  end
+
+  defp adopt(_entry, _client_id, _collection_id), do: :ok
 
   defp notify_subdocs(s, ev, origin) do
     Txn.subs_of(s, &(&1.kind == :subdocs))

@@ -53,23 +53,30 @@ defmodule Yex.RevertTest do
   defp random_op do
     f = :rand.uniform()
     n = :rand.uniform(6)
-    attrs = Enum.random([%{"b" => true}, %{"b" => nil}, %{"i" => 1}, %{"b" => true, "i" => 2}])
-    key = Enum.random(["x", "y", "z"])
 
     case :rand.uniform(15) do
-      k when k <= 3 -> {:text, f, {:insert, Enum.random(["ab", "x", "é", "😀z", "hello "])}}
-      4 -> {:text, f, {:insert, "B", attrs}}
-      k when k <= 6 -> {:text, f, {:delete, n}}
-      7 -> {:text, f, {:format, n, attrs}}
+      k when k <= 7 -> {:text, f, random_text_op(k, n)}
       8 -> {:array, f, {:insert, Enum.take(["s", "x", true], n)}}
       9 -> {:array, f, {:insert, nested()}}
       10 -> {:array, f, {:delete, n}}
       11 -> {:array, f, {:nested, "v#{n}"}}
-      12 -> {:map, key, :delete}
-      13 -> {:map, key, nested()}
-      _ -> {:map, key, "v#{n}"}
+      12 -> {:map, random_key(), :delete}
+      13 -> {:map, random_key(), nested()}
+      _ -> {:map, random_key(), "v#{n}"}
     end
   end
+
+  defp random_key, do: Enum.random(["x", "y", "z"])
+
+  defp random_text_op(k, _n) when k <= 3,
+    do: {:insert, Enum.random(["ab", "x", "é", "😀z", "hello "])}
+
+  defp random_text_op(4, _n), do: {:insert, "B", random_attrs()}
+  defp random_text_op(7, n), do: {:format, n, random_attrs()}
+  defp random_text_op(_k, n), do: {:delete, n}
+
+  defp random_attrs,
+    do: Enum.random([%{"b" => true}, %{"b" => nil}, %{"i" => 1}, %{"b" => true, "i" => 2}])
 
   defp nested,
     do: Enum.random([%Yex.MapPrelim{map: %{"k" => "0"}}, %Yex.ArrayPrelim{list: ["1"]}])

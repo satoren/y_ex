@@ -45,14 +45,7 @@ defmodule Yex.Pure.Snapshot do
         {client, r} = read_client(r)
         {m, r} = Lib0.read_var_uint(r)
 
-        {ranges, r, _} =
-          Enum.reduce(1..m//1, {[], r, 0}, fn _, {acc, r, pos} ->
-            {a, r} = Lib0.read_var_uint(r)
-            {b, r} = Lib0.read_var_uint(r)
-            {start, len} = if v2, do: {pos + a, b + 1}, else: {a, b}
-            acc = if len > 0, do: [{start, len} | acc], else: acc
-            {acc, r, Lib0.clock_end(start, len)}
-          end)
+        {ranges, r} = read_ranges(r, m, v2, 0, [])
 
         ds =
           if ranges == [],
@@ -73,6 +66,16 @@ defmodule Yex.Pure.Snapshot do
       end)
 
     {sv, Store.normalize_ds(ds)}
+  end
+
+  defp read_ranges(r, 0, _v2, _pos, acc), do: {acc, r}
+
+  defp read_ranges(r, m, v2, pos, acc) do
+    {a, r} = Lib0.read_var_uint(r)
+    {b, r} = Lib0.read_var_uint(r)
+    {start, len} = if v2, do: {pos + a, b + 1}, else: {a, b}
+    acc = if len > 0, do: [{start, len} | acc], else: acc
+    read_ranges(r, m - 1, v2, Lib0.clock_end(start, len), acc)
   end
 
   defp read_client(r) do
@@ -105,9 +108,9 @@ defmodule Yex.Pure.Snapshot do
         end
       end)
 
-    Enum.reduce(ds, s, fn {c, ranges}, s ->
-      Enum.reduce(ranges, s, fn {k, l}, s -> Store.iterate_range(s, c, k, l, fn s, _ -> s end) end)
-    end)
+    for {c, ranges} <- ds, {k, l} <- ranges, reduce: s do
+      s -> Store.iterate_range(s, c, k, l, fn s, _ -> s end)
+    end
   end
 
   @doc "yjs encodeStateFromSnapshot (v1). Returns the update bytes."

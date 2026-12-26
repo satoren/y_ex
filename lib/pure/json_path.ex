@@ -148,28 +148,24 @@ defmodule Yex.Pure.JsonPath do
 
   def eval(s, doc, tokens), do: run(s, doc, List.to_tuple(tokens), 0, :root, false)
 
+  defp run(_s, _doc, toks, i, cur, _desc) when i == tuple_size(toks), do: [cur]
+
   defp run(s, doc, toks, i, cur, desc) do
-    if i == tuple_size(toks) do
-      [cur]
-    else
-      case step(s, doc, elem(toks, i), cur) do
-        {:one, v} ->
-          run(s, doc, toks, i + 1, v, desc)
+    case step(s, doc, elem(toks, i), cur) do
+      {:one, v} ->
+        run(s, doc, toks, i + 1, v, desc)
 
-        {:many, vs} ->
-          desc = desc or elem(toks, i) == :descend
-          Enum.flat_map(vs, &run(s, doc, toks, i + 1, &1, desc))
+      {:many, vs} ->
+        desc = desc or elem(toks, i) == :descend
+        Enum.flat_map(vs, &run(s, doc, toks, i + 1, &1, desc))
 
-        :none when desc ->
-          # inside '..' a segment that does not match is retried on every child
-          case children(s, doc, cur) do
-            nil -> []
-            vs -> Enum.flat_map(vs, &run(s, doc, toks, i, &1, desc))
-          end
+      :none when desc ->
+        # inside '..' a segment that does not match is retried on every child
+        vs = children(s, doc, cur) || []
+        Enum.flat_map(vs, &run(s, doc, toks, i, &1, desc))
 
-        :none ->
-          []
-      end
+      :none ->
+        []
     end
   end
 
@@ -276,18 +272,17 @@ defmodule Yex.Pure.JsonPath do
     do: for({_k, it} <- Types.map_entries(s, bid_of(m)), do: Types.item_value(s, doc, it))
 
   defp children(s, doc, %Yex.UndefinedRef{} = u) do
-    case bid_of(u) do
-      nil ->
+    bid = bid_of(u)
+
+    case bid && Store.branch(s, bid) do
+      _ when bid == nil ->
         nil
 
-      bid ->
-        case Store.branch(s, bid) do
-          %{start: nil} ->
-            for {_k, it} <- Types.map_entries(s, bid), do: Types.item_value(s, doc, it)
+      %{start: nil} ->
+        for {_k, it} <- Types.map_entries(s, bid), do: Types.item_value(s, doc, it)
 
-          _ ->
-            Types.list_values(s, doc, bid)
-        end
+      _ ->
+        Types.list_values(s, doc, bid)
     end
   end
 

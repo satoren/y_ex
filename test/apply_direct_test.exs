@@ -23,6 +23,16 @@ defmodule Yex.ApplyDirectTest do
     end
   end
 
+  defp some_edits(d, t, a, m, strings),
+    do: Enum.reduce(1..:rand.uniform(3), d, fn _, d -> try_edit(d, t, a, m, strings) end)
+
+  # an index inside a multi-byte character is refused: skip that edit
+  defp try_edit(d, t, a, m, strings) do
+    edit(d, t, a, m, Text.length(d, t), Array.length(d, a), strings)
+  rescue
+    ArgumentError -> d
+  end
+
   defp updates(seed) do
     :rand.seed(:exsss, {seed, 17, 29})
     t = LocalDoc.text("t")
@@ -38,19 +48,7 @@ defmodule Yex.ApplyDirectTest do
         d = Enum.at(docs, k)
 
         {d, u} =
-          LocalDoc.transaction_with_update(d, fn d ->
-            Enum.reduce(1..:rand.uniform(3), d, fn _, d ->
-              n = Text.length(d, t)
-              l = Array.length(d, a)
-
-              # an index inside a multi-byte character is refused: skip that edit
-              try do
-                edit(d, t, a, m, n, l, strings)
-              rescue
-                ArgumentError -> d
-              end
-            end)
-          end)
+          LocalDoc.transaction_with_update(d, &some_edits(&1, t, a, m, strings))
 
         # every doc hears about it at some point: share it now with a random other one
         other = rem(k + :rand.uniform(2), 3)

@@ -168,20 +168,17 @@ defmodule Yex.Pure.Weak do
 
   @doc "Visible values of the quoted range (yrs LinkSource::unquote)."
   def unquote(s, doc, bid) do
-    s
-    |> units(source(s, bid))
-    |> Enum.flat_map(fn {it, from, n} ->
-      if Store.countable?(it) do
-        case itm(it, :content) do
-          {:type, _, _} -> [Types.out_value(s, doc, it)]
-          {:doc, _, _} -> [Types.out_value(s, doc, it)]
-          c -> c |> Content.values() |> Enum.slice(from, n) |> Enum.map(&Types.out_any/1)
-        end
-      else
-        []
-      end
-    end)
+    for {it, from, n} <- units(s, source(s, bid)),
+        Store.countable?(it),
+        value <- unit_values(s, doc, it, itm(it, :content), from, n),
+        do: value
   end
+
+  defp unit_values(s, doc, it, content, _from, _n) when elem(content, 0) in [:type, :doc],
+    do: [Types.out_value(s, doc, it)]
+
+  defp unit_values(_s, _doc, _it, content, from, n),
+    do: content |> Content.values() |> Enum.slice(from, n) |> Enum.map(&Types.out_any/1)
 
   @doc "Current value of a linked map entry (yrs WeakRef::try_deref_value)."
   def deref(s, doc, bid) do
@@ -252,32 +249,20 @@ defmodule Yex.Pure.Weak do
   defp first_of(_s, _), do: nil
 
   defp walk(s, it, start_id, start_assoc, stop, acc) do
-    {c, k} = itm(it, :id)
-
-    from =
-      case start_id do
-        {^c, sk} when sk >= k and sk < k + itm(it, :len) ->
-          sk - k + if(start_assoc == :after, do: 1, else: 0)
-
-        _ ->
-          0
-      end
-
-    {to, done} =
-      case stop do
-        {{^c, ek}, assoc} when ek >= k and ek < k + itm(it, :len) ->
-          {if(assoc == :after, do: ek - k + 1, else: ek - k), true}
-
-        _ ->
-          {itm(it, :len), false}
-      end
-
+    from = bound(it, start_id, start_assoc) || 0
+    last = stop && bound(it, elem(stop, 0), elem(stop, 1))
+    to = last || itm(it, :len)
     acc = if to > from and not itm(it, :deleted), do: [{it, from, to - from} | acc], else: acc
+    right = itm(it, :right)
 
-    cond do
-      done -> Enum.reverse(acc)
-      itm(it, :right) == nil -> Enum.reverse(acc)
-      true -> walk(s, Store.item(s, itm(it, :right)), start_id, start_assoc, stop, acc)
-    end
+    if last != nil or right == nil,
+      do: Enum.reverse(acc),
+      else: walk(s, Store.item(s, right), start_id, start_assoc, stop, acc)
   end
+
+  # how far into the struct the position is; nil when it is in another one
+  defp bound(itm(id: {c, k}, len: len), {c, at}, assoc) when at >= k and at < k + len,
+    do: if(assoc == :after, do: at - k + 1, else: at - k)
+
+  defp bound(_it, _id, _assoc), do: nil
 end

@@ -4,7 +4,8 @@ defmodule Yex.Pure.Update do
   import Bitwise
   import Yex.Pure.Item
   alias Yex.Pure.{Lib0, Content, Store}
-  @compile {:inline, read_id: 1, gc_item?: 1, dep_missing?: 3}
+  @compile {:inline, read_id: 1, gc_item?: 1, dep_missing?: 3, read_parent: 2}
+  @compile {:inline, left_of: 2, right_of: 2, put_own_id: 4, info: 4, flag: 2}
 
   # ------------------------------------------------------------------ decoding
 
@@ -41,6 +42,21 @@ defmodule Yex.Pure.Update do
 
   defp read_structs(<<>>, _n, _c, _k, _acc), do: throw(:unexpected_end)
 
+  # a struct with an origin gets its parent (and key) from there
+  defp read_parent(r, info) when (info &&& 0xC0) != 0, do: {nil, r}
+
+  defp read_parent(r, _info) do
+    case Lib0.read_var_uint(r) do
+      {1, r} ->
+        {name, r} = Lib0.read_var_string(r)
+        {{:root, name}, r}
+
+      {_, r} ->
+        {id, r} = read_id(r)
+        {{:id, id}, r}
+    end
+  end
+
   defp read_struct(info, r, client, clock) do
     case info &&& 0x1F do
       0 ->
@@ -54,26 +70,8 @@ defmodule Yex.Pure.Update do
       ref ->
         {origin, r} = if (info &&& 0x80) != 0, do: read_id(r), else: {nil, r}
         {right_origin, r} = if (info &&& 0x40) != 0, do: read_id(r), else: {nil, r}
-        cant_copy = (info &&& 0xC0) == 0
-
-        {parent, r} =
-          if cant_copy do
-            {is_key, r} = Lib0.read_var_uint(r)
-
-            if is_key == 1 do
-              {name, r} = Lib0.read_var_string(r)
-              {{:root, name}, r}
-            else
-              {id, r} = read_id(r)
-              {{:id, id}, r}
-            end
-          else
-            {nil, r}
-          end
-
-        {parent_sub, r} =
-          if cant_copy and (info &&& 0x20) != 0, do: Lib0.read_var_string(r), else: {nil, r}
-
+        {parent, r} = read_parent(r, info)
+        {parent_sub, r} = if (info &&& 0xE0) == 0x20, do: Lib0.read_var_string(r), else: {nil, r}
         {content, len, r} = Content.decode(ref, r, nil)
 
         st = %{
@@ -365,36 +363,20 @@ defmodule Yex.Pure.Update do
     end
   end
 
+  defp put_own_id(acc, nil, _c, _cb), do: acc
+  defp put_own_id(acc, {c, k}, c, cb), do: put_uint(<<acc::binary, cb::binary>>, k)
+  defp put_own_id(acc, {oc, k}, _c, _cb), do: acc |> put_uint(oc) |> put_uint(k)
+
   # put_item/3 for a whole item, with the bytes of its own client id at hand: typing makes
   # mostly strings whose origins are of the same client
   defp put_own_item(
          acc,
-         itm(origin: o, right_origin: ro, parent_sub: ps, content: {:string, str}) = it,
+         itm(origin: o, right_origin: ro, parent_sub: ps, content: {:string, str}),
          c,
          cb
        )
        when o != nil or ro != nil do
-    info =
-      4 ||| if(o, do: 0x80, else: 0) ||| if(ro, do: 0x40, else: 0) |||
-        if(ps, do: 0x20, else: 0)
-
-    _ = it
-    acc = <<acc::binary, info>>
-
-    acc =
-      case o do
-        nil -> acc
-        {^c, k} -> put_uint(<<acc::binary, cb::binary>>, k)
-        {oc, k} -> acc |> put_uint(oc) |> put_uint(k)
-      end
-
-    acc =
-      case ro do
-        nil -> acc
-        {^c, k} -> put_uint(<<acc::binary, cb::binary>>, k)
-        {rc, k} -> acc |> put_uint(rc) |> put_uint(k)
-      end
-
+    acc = <<acc::binary, info(4, o, ro, ps)>> |> put_own_id(o, c, cb) |> put_own_id(ro, c, cb)
     <<put_uint(acc, byte_size(str))::binary, str::binary>>
   end
 
@@ -497,53 +479,45 @@ defmodule Yex.Pure.Update do
   def write_item(_s, itm(content: {:gc}, len: len), offset),
     do: [<<0>>, Lib0.var_uint(len - offset)]
 
-  def write_item(s, it, offset) do
-    {c, k} = itm(it, :id)
-    origin = if offset > 0, do: {c, k + offset - 1}, else: itm(it, :origin)
-    content = if offset > 0, do: elem(split_content(it, offset), 1), else: itm(it, :content)
-    len = itm(it, :len) - offset
+  def write_item(_s, itm(id: {c, k}, len: len) = it, offset) do
+    {origin, content} =
+      if offset > 0,
+        do: {{c, k + offset - 1}, elem(split_content(it, offset), 1)},
+        else: {itm(it, :origin), itm(it, :content)}
 
-    info =
-      (Content.ref(content) &&& 0x1F) ||| if(origin, do: 0x80, else: 0) |||
-        if(itm(it, :right_origin), do: 0x40, else: 0) |||
-        if(itm(it, :parent_sub), do: 0x20, else: 0)
+    ps = itm(it, :parent_sub)
+    write_fields(origin, itm(it, :right_origin), itm(it, :parent), ps, content, len - offset)
+  end
 
-    parent_info =
-      if origin == nil and itm(it, :right_origin) == nil do
-        p =
-          case itm(it, :parent) do
-            {:root, name} ->
-              [Lib0.var_uint(1), Lib0.var_string(name)]
-
-            {:item, pid} ->
-              [Lib0.var_uint(0), write_id(pid)]
-
-            {:id, pid} ->
-              [Lib0.var_uint(0), write_id(pid)]
-
-            nil ->
-              # parent lost (e.g. through gc), but item still referenced
-              [Lib0.var_uint(1), Lib0.var_string("")]
-          end
-
-        [p, if(itm(it, :parent_sub), do: Lib0.var_string(itm(it, :parent_sub)), else: [])]
-      else
-        []
-      end
-
-    _ = s
-
+  defp write_fields(origin, right_origin, parent, parent_sub, content, len) do
     [
-      <<info>>,
+      info(Content.ref(content), origin, right_origin, parent_sub),
       if(origin, do: write_id(origin), else: []),
-      if(itm(it, :right_origin), do: write_id(itm(it, :right_origin)), else: []),
-      parent_info,
+      if(right_origin, do: write_id(right_origin), else: []),
+      if(origin || right_origin, do: [], else: write_parent(parent, parent_sub)),
       case content do
         {:deleted} -> Lib0.var_uint(len)
         other -> Content.encode(other)
       end
     ]
   end
+
+  @doc false
+  # the first byte of a struct: the kind of content and which fields follow
+  def info(ref, origin, right_origin, parent_sub) do
+    (ref &&& 0x1F) ||| flag(origin, 0x80) ||| flag(right_origin, 0x40) ||| flag(parent_sub, 0x20)
+  end
+
+  defp flag(nil, _bit), do: 0
+  defp flag(_field, bit), do: bit
+
+  defp write_parent(parent, nil), do: write_parent(parent)
+  defp write_parent(parent, key), do: [write_parent(parent), Lib0.var_string(key)]
+
+  defp write_parent({:root, name}), do: [Lib0.var_uint(1), Lib0.var_string(name)]
+  defp write_parent({_, id}), do: [Lib0.var_uint(0), write_id(id)]
+  # parent lost (e.g. through gc), but item still referenced
+  defp write_parent(nil), do: [Lib0.var_uint(1), Lib0.var_string("")]
 
   defp split_content(itm(content: {:deleted}), _offset), do: {{:deleted}, {:deleted}}
   defp split_content(it, offset), do: Content.split(itm(it, :content), offset)
@@ -559,15 +533,11 @@ defmodule Yex.Pure.Update do
   # only the clients the transaction touched can have structs past `before_state`: a server
   # document holds many clients, and a keystroke touches one
   def encode_txn_update(s, before_state, ds, touched) do
+    changed =
+      for {c, _} <- touched, k = public_clock(s, c), newer?(before_state, c, k), do: c
+
     specs =
-      touched
-      |> Map.keys()
-      |> Enum.flat_map(fn c ->
-        case public_clock(s, c) do
-          nil -> []
-          k -> if newer?(before_state, c, k), do: [c], else: []
-        end
-      end)
+      changed
       |> Enum.sort(:desc)
       |> Enum.map(fn c -> {c, max(Map.get(before_state, c, 0), first_clock(s, c))} end)
 
@@ -620,37 +590,8 @@ defmodule Yex.Pure.Update do
   def write_decoded(%{kind: :gc, len: len}), do: [<<0>>, Lib0.var_uint(len)]
   def write_decoded(%{kind: :skip, len: len}), do: [<<10>>, Lib0.var_uint(len)]
 
-  def write_decoded(%{kind: :item} = st) do
-    info =
-      (Content.ref(st.content) &&& 0x1F) ||| if(st.origin, do: 0x80, else: 0) |||
-        if(st.right_origin, do: 0x40, else: 0) ||| if(st.parent_sub, do: 0x20, else: 0)
-
-    parent_info =
-      if st.origin == nil and st.right_origin == nil do
-        p =
-          case st.parent do
-            {:root, name} -> [Lib0.var_uint(1), Lib0.var_string(name)]
-            {:id, pid} -> [Lib0.var_uint(0), write_id(pid)]
-            {:item, pid} -> [Lib0.var_uint(0), write_id(pid)]
-            nil -> [Lib0.var_uint(1), Lib0.var_string("")]
-          end
-
-        [p, if(st.parent_sub, do: Lib0.var_string(st.parent_sub), else: [])]
-      else
-        []
-      end
-
-    [
-      <<info>>,
-      if(st.origin, do: write_id(st.origin), else: []),
-      if(st.right_origin, do: write_id(st.right_origin), else: []),
-      parent_info,
-      case st.content do
-        {:deleted} -> Lib0.var_uint(st.len)
-        other -> Content.encode(other)
-      end
-    ]
-  end
+  def write_decoded(%{kind: :item} = st),
+    do: write_fields(st.origin, st.right_origin, st.parent, st.parent_sub, st.content, st.len)
 
   # ------------------------------------------------------------------ applying
 
@@ -860,70 +801,39 @@ defmodule Yex.Pure.Update do
   defp dep_missing?(_sv, _client, _), do: nil
 
   defp integrate_struct(s, %{kind: :gc, id: {c, k}, len: len}, offset) do
-    it = Store.new_item({c, k + offset}, nil, nil, nil, nil, nil, nil, {:gc}, len - offset)
+    id = {c, k + offset}
+    len = len - offset
+    it = itm(id: id, len: len, content: {:gc}, deleted: true)
     # like yrs, the range counts as deleted by this transaction (its update carries it)
-    s |> Store.add_struct(itm(it, deleted: true)) |> Store.add_to_ds(c, k + offset, len - offset)
+    s |> Store.add_struct(it) |> Store.add_to_ds(c, k + offset, len)
   end
 
   defp integrate_struct(s, st, offset) do
-    {s, left, left_it} =
-      case st.origin do
-        nil -> {s, nil, nil}
-        o -> Store.clean_end_item(s, o)
-      end
-
-    {s, right, right_it, split?} =
-      case st.right_origin do
-        nil -> {s, nil, nil, false}
-        ro -> Store.clean_start_item(s, ro)
-      end
+    {s, left, left_it} = left_of(s, st.origin)
+    {s, right, right_it, split?} = right_of(s, st.right_origin)
 
     # a split at the right origin may have changed the left item too
     left_it = if split? and left, do: Store.item(s, left), else: left_it
+    near = left_it || right_it
 
     {s, parent, parent_sub} =
-      cond do
-        gc_item?(left_it) or gc_item?(right_it) ->
-          {s, nil, nil}
-
-        st.parent == nil ->
-          cond do
-            left_it != nil -> {s, itm(left_it, :parent), itm(left_it, :parent_sub)}
-            right_it != nil -> {s, itm(right_it, :parent), itm(right_it, :parent_sub)}
-            true -> {s, nil, nil}
-          end
-
-        match?({:id, _}, st.parent) ->
-          {:id, pid} = st.parent
-
-          case Store.get_item(s, pid) do
-            itm(content: {:type, _, _}, id: start) ->
-              if Map.has_key?(s.branches, {:item, start}),
-                do: {s, {:item, start}, st.parent_sub},
-                else: {s, nil, nil}
-
-            _ ->
-              {s, nil, nil}
-          end
-
-        match?({:root, _}, st.parent) ->
-          {:root, name} = st.parent
-          {s, bid} = Store.get_or_create_root(s, name, :undefined)
-          {s, bid, st.parent_sub}
-      end
+      if gc_item?(near) or gc_item?(right_it),
+        do: {s, nil, nil},
+        else: struct_parent(s, st.parent, st.parent_sub, near)
 
     it =
-      Store.new_item(
-        st.id,
-        left,
+      itm(
+        id: st.id,
+        len: st.len,
+        left: left,
+        right: right,
         # clean_end left the origin as the last unit of `left`
-        left && st.origin,
-        right,
-        right,
-        parent,
-        parent_sub,
-        st.content,
-        st.len
+        origin: left && st.origin,
+        right_origin: right,
+        parent: parent,
+        parent_sub: parent_sub,
+        content: st.content,
+        ulen: Store.string_bytes(st.content)
       )
 
     # the struct is new here (it starts past the state or in a hole) and its neighbours
@@ -934,6 +844,32 @@ defmodule Yex.Pure.Update do
         else: Store.integrate(s, it, offset)
 
     s
+  end
+
+  defp left_of(s, nil), do: {s, nil, nil}
+  defp left_of(s, origin), do: Store.clean_end_item(s, origin)
+
+  defp right_of(s, nil), do: {s, nil, nil, false}
+  defp right_of(s, right_origin), do: Store.clean_start_item(s, right_origin)
+
+  # (`near`: a neighbour, whose parent it shares when it brings none)
+  defp struct_parent(s, nil, _key, nil), do: {s, nil, nil}
+
+  defp struct_parent(s, nil, _key, near),
+    do: {s, itm(near, :parent), itm(near, :parent_sub)}
+
+  defp struct_parent(s, {:root, name}, key, _near) do
+    {s, bid} = Store.get_or_create_root(s, name, :undefined)
+    {s, bid, key}
+  end
+
+  defp struct_parent(s, {:id, pid}, key, _near) do
+    with itm(content: {:type, _, _}, id: start) <- Store.get_item(s, pid),
+         true <- is_map_key(s.branches, {:item, start}) do
+      {s, {:item, start}, key}
+    else
+      _ -> {s, nil, nil}
+    end
   end
 
   defp gc_item?(itm(content: {:gc})), do: true
@@ -964,25 +900,24 @@ defmodule Yex.Pure.Update do
 
       ranges = subtract_ranges(ranges, holes)
 
-      Enum.reduce(ranges, {s, un}, fn {clock, len}, {s, un} ->
-        end_clock = clock + len
-
-        if clock < state do
-          un = if state < end_clock, do: add_range(un, client, state, end_clock - state), else: un
-
-          s =
-            Store.iterate_range(s, client, clock, min(end_clock, state) - clock, fn s, it ->
-              if itm(it, :deleted) or itm(it, :content) == {:gc} or itm(it, :parent) == nil,
-                do: s,
-                else: Store.delete(s, itm(it, :id))
-            end)
-
-          {s, un}
-        else
-          {s, add_range(un, client, clock, len)}
-        end
-      end)
+      Enum.reduce(ranges, {s, un}, &delete_range(&2, client, &1, state))
     end)
+  end
+
+  # deletes what is known of the range; the rest waits in `un`
+  defp delete_range({s, un}, client, {clock, len}, state) when clock >= state,
+    do: {s, add_range(un, client, clock, len)}
+
+  defp delete_range({s, un}, client, {clock, len}, state) do
+    stop = clock + len
+    un = if state < stop, do: add_range(un, client, state, stop - state), else: un
+    {Store.iterate_range(s, client, clock, min(stop, state) - clock, &delete_struct/2), un}
+  end
+
+  defp delete_struct(s, it) do
+    if itm(it, :deleted) or itm(it, :content) == {:gc} or itm(it, :parent) == nil,
+      do: s,
+      else: Store.delete(s, itm(it, :id))
   end
 
   defp intersect_ranges(_rs, []), do: []
@@ -1065,26 +1000,19 @@ defmodule Yex.Pure.Update do
   end
 
   def state_vector_of_decoded(structs_by_client) do
-    structs_by_client
-    |> Enum.map(fn {c, l} ->
-      l = Enum.reject(l, &(&1.kind == :skip)) |> Enum.sort_by(fn %{id: {_, k}} -> k end)
-
-      # state vector of an update only counts structs contiguous from clock 0
-      clock =
-        Enum.reduce_while(l, nil, fn %{id: {_, k}, len: len}, acc ->
-          cond do
-            acc == nil and k == 0 -> {:cont, len}
-            acc == nil -> {:halt, nil}
-            k <= acc -> {:cont, max(acc, k + len)}
-            true -> {:halt, acc}
-          end
-        end)
-
-      {c, clock}
-    end)
-    |> Enum.reject(fn {_, k} -> k == nil end)
-    |> Map.new()
+    for {c, l} <- structs_by_client,
+        clock = l |> Enum.reject(&(&1.kind == :skip)) |> Enum.sort_by(& &1.id) |> tiled(nil),
+        into: %{},
+        do: {c, clock}
   end
+
+  # a state vector of an update only counts structs contiguous from clock 0
+  defp tiled([%{id: {_, 0}, len: len} | rest], nil), do: tiled(rest, len)
+
+  defp tiled([%{id: {_, k}, len: len} | rest], clock) when clock != nil and k <= clock,
+    do: tiled(rest, max(clock, k + len))
+
+  defp tiled(_structs, clock), do: clock
 
   def diff_update(update, sv) do
     {structs, ds, _} = decode(update)

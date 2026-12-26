@@ -159,19 +159,7 @@ defmodule Yex.Pure.Xml do
     |> Enum.map(fn {insert, attrs} ->
       attrs = attrs |> Enum.sort_by(&elem(&1, 0))
 
-      open =
-        Enum.map(attrs, fn {node, at} ->
-          inner =
-            case at do
-              m when is_map(m) ->
-                Enum.map(m, fn {k, v} -> [" ", k, "=\"", any_string(v), "\""] end)
-
-              _ ->
-                []
-            end
-
-          ["<", node, inner, ">"]
-        end)
+      open = Enum.map(attrs, fn {node, at} -> ["<", node, format_attrs(at), ">"] end)
 
       body =
         case insert do
@@ -185,6 +173,11 @@ defmodule Yex.Pure.Xml do
     end)
     |> IO.iodata_to_binary()
   end
+
+  defp format_attrs(m) when is_map(m),
+    do: for({k, v} <- m, do: [" ", k, "=\"", any_string(v), "\""])
+
+  defp format_attrs(_value), do: []
 
   def parent(s, doc, bid) do
     case bid do

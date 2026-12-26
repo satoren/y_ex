@@ -8,50 +8,39 @@ defmodule Yex.Pure.Sticky do
 
   # ------------------------------------------------------------------ creation
 
+  def at(_s, bid, 0, :before), do: {from_branch(bid), :before}
+
   def at(s, bid, index, assoc) do
-    if assoc == :before and index == 0 do
-      {from_branch(bid), assoc}
-    else
-      index = if assoc == :before, do: index - 1, else: index
-      len = Text.length(s, bid)
-      b = Store.branch(s, bid)
+    index = if assoc == :before, do: index - 1, else: index
+    b = Store.branch(s, bid)
 
-      cond do
-        index > len ->
-          nil
-
-        b == nil or b.start == nil ->
-          {from_branch(bid), assoc}
-
-        true ->
-          case forward(s, b.start, index) do
-            :error ->
-              nil
-
-            {:end, last} ->
-              if assoc == :before,
-                do: {{:relative, Store.last_id(Store.item(s, last))}, assoc},
-                else: {from_branch(bid), assoc}
-
-            {:at, id, rel} ->
-              it = Store.item(s, id)
-              {c, k} = id
-
-              off =
-                case itm(it, :content) do
-                  {:string, u} when s.offset_kind != :utf16 ->
-                    # :before stepped one byte back, which may land inside a multi-byte
-                    # character: snap to its start, like yrs
-                    Content.utf16_offset_for_bytes(u, char_start(u, rel))
-
-                  _ ->
-                    rel
-                end
-
-              {{:relative, {c, k + off}}, assoc}
-          end
-      end
+    cond do
+      index > Text.length(s, bid) -> nil
+      b == nil or b.start == nil -> {from_branch(bid), assoc}
+      true -> s |> forward(b.start, index) |> at_found(s, bid, assoc)
     end
+  end
+
+  defp at_found(:error, _s, _bid, _assoc), do: nil
+
+  defp at_found({:end, last}, s, _bid, :before),
+    do: {{:relative, Store.last_id(Store.item(s, last))}, :before}
+
+  defp at_found({:end, _last}, _s, bid, assoc), do: {from_branch(bid), assoc}
+
+  defp at_found({:at, {c, k} = id, rel}, s, _bid, assoc) do
+    off =
+      case itm(Store.item(s, id), :content) do
+        {:string, u} when s.offset_kind != :utf16 ->
+          # :before stepped one byte back, which may land inside a multi-byte
+          # character: snap to its start, like yrs
+          Content.utf16_offset_for_bytes(u, char_start(u, rel))
+
+        _ ->
+          rel
+      end
+
+    {{:relative, {c, k + off}}, assoc}
   end
 
   @doc "The start of the UTF-8 character holding byte `rel` of `u`."
@@ -115,90 +104,76 @@ defmodule Yex.Pure.Sticky do
   # ------------------------------------------------------------------ resolution
 
   @doc "Returns {:ok, %{index, assoc}} or :error."
-  def get_offset(s, {scope, assoc}) do
-    case scope do
-      {:relative, {c, k} = id} ->
-        if Store.get_state(s, c) <= k do
-          :error
-        else
-          case follow_redone(s, id) do
-            nil ->
-              # yrs's undo manager keeps what it tracks in the document: a position in a
-              # deleted type then still resolves, to its start
-              case kept(s, id) do
-                itm(parent: {:item, _}) -> {:ok, %{index: 0, assoc: assoc}}
-                _ -> :error
-              end
+  def get_offset(s, {{:relative, id}, assoc}) do
+    case known_item(s, id) do
+      :error ->
+        :error
 
-            {it, start} ->
-              case itm(it, :parent) do
-                {_, _} = pbid ->
-                  if Store.branch(s, pbid) == nil do
-                    :error
-                  else
-                    parent_deleted =
-                      case pbid do
-                        {:item, pid} -> itm(Store.item(s, pid), :deleted)
-                        _ -> false
-                      end
-
-                    index =
-                      if parent_deleted do
-                        0
-                      else
-                        base =
-                          if itm(it, :deleted) or not Store.countable?(it) do
-                            0
-                          else
-                            st = if assoc == :after, do: start, else: start + 1
-
-                            case itm(it, :content) do
-                              {:string, u} -> units_to_index(s, u, st)
-                              _ -> st
-                            end
-                          end
-
-                        base + left_len(s, itm(it, :left), 0)
-                      end
-
-                    {:ok, %{index: index, assoc: assoc}}
-                  end
-
-                _ ->
-                  :error
-              end
-          end
+      nil ->
+        # yrs's undo manager keeps what it tracks in the document: a position in a
+        # deleted type then still resolves, to its start
+        case kept(s, id) do
+          itm(parent: {:item, _}) -> {:ok, %{index: 0, assoc: assoc}}
+          _ -> :error
         end
 
-      {:nested, {c, k} = id} ->
-        if Store.get_state(s, c) <= k do
-          :error
-        else
-          case follow_redone(s, id) do
-            {itm(content: {:type, _, _}, id: tid), _} ->
-              bid = {:item, tid}
-              index = if assoc == :after, do: Text.length(s, bid), else: 0
-              {:ok, %{index: index, assoc: assoc}}
+      {itm(parent: {_, _} = pbid) = it, start} ->
+        if Store.branch(s, pbid) == nil,
+          do: :error,
+          else: {:ok, %{index: item_index(s, it, pbid, start, assoc), assoc: assoc}}
 
-            _ ->
-              # (as above) a deleted type that an undo manager keeps: it is empty
-              case kept(s, id) do
-                itm(content: {:type, _, _}) -> {:ok, %{index: 0, assoc: assoc}}
-                _ -> :error
-              end
-          end
+      _ ->
+        :error
+    end
+  end
+
+  def get_offset(s, {{:nested, id}, assoc}) do
+    case known_item(s, id) do
+      :error ->
+        :error
+
+      {itm(content: {:type, _, _}, id: tid), _} ->
+        {:ok, %{index: branch_index(s, {:item, tid}, assoc), assoc: assoc}}
+
+      _ ->
+        # (as above) a deleted type that an undo manager keeps: it is empty
+        case kept(s, id) do
+          itm(content: {:type, _, _}) -> {:ok, %{index: 0, assoc: assoc}}
+          _ -> :error
         end
+    end
+  end
 
-      {:root, name} ->
-        bid = {:root, name}
+  def get_offset(s, {{:root, _} = bid, assoc}) do
+    if Store.branch(s, bid) == nil,
+      do: :error,
+      else: {:ok, %{index: branch_index(s, bid, assoc), assoc: assoc}}
+  end
 
-        case Store.branch(s, bid) do
-          nil ->
-            :error
+  defp known_item(s, {c, k} = id) do
+    if Store.get_state(s, c) <= k, do: :error, else: follow_redone(s, id)
+  end
 
-          _ ->
-            {:ok, %{index: if(assoc == :after, do: Text.length(s, bid), else: 0), assoc: assoc}}
-        end
+  defp branch_index(s, bid, :after), do: Text.length(s, bid)
+  defp branch_index(_s, _bid, _assoc), do: 0
+
+  # the index of unit `start` of `it`, or 0 in a deleted type
+  defp item_index(s, it, pbid, start, assoc) do
+    if deleted_type?(s, pbid),
+      do: 0,
+      else: own_index(s, it, start, assoc) + left_len(s, itm(it, :left), 0)
+  end
+
+  defp deleted_type?(s, {:item, pid}), do: itm(Store.item(s, pid), :deleted)
+  defp deleted_type?(_s, _bid), do: false
+
+  defp own_index(s, it, start, assoc) do
+    st = if assoc == :after, do: start, else: start + 1
+
+    case itm(it, :content) do
+      _ when itm(it, :deleted) -> 0
+      {:string, u} -> units_to_index(s, u, st)
+      _ -> if Store.countable?(it), do: st, else: 0
     end
   end
 
@@ -223,16 +198,16 @@ defmodule Yex.Pure.Sticky do
 
   # the struct holding `id` as an undo manager saved it (Yex.Pure.Undo), or nil
   defp kept(s, {c, k}) do
-    s
-    |> Yex.Pure.Undo.managers()
-    |> Map.values()
-    |> Enum.flat_map(fn um -> um.undo ++ um.redo end)
-    |> Enum.find_value(fn item ->
-      Enum.find_value(item.saved.items, fn
-        {{^c, sk}, it} -> if sk <= k and k < sk + itm(it, :len), do: it
-        _ -> nil
-      end)
-    end)
+    managers = s |> Yex.Pure.Undo.managers() |> Map.values()
+
+    saved =
+      for um <- managers,
+          item <- um.undo ++ um.redo,
+          {{^c, sk}, it} <- item.saved.items,
+          sk <= k and k < sk + itm(it, :len),
+          do: it
+
+    List.first(saved)
   end
 
   # {item, offset within the item} following redone links, or nil for gc'd structs
@@ -337,26 +312,8 @@ defmodule Yex.Pure.Sticky do
   def from_json(json) do
     case Yex.Pure.Json.decode(json) do
       {:ok, m} when is_map(m) ->
-        if Enum.any?(Map.keys(m), &(not Enum.member?(["item", "type", "tname", "assoc"], &1))),
-          do: throw(:bad)
-
-        scope =
-          cond do
-            Map.get(m, "item") != nil -> {:relative, json_id(m["item"])}
-            Map.get(m, "tname") != nil -> {:root, json_str(m["tname"])}
-            Map.get(m, "type") != nil -> {:nested, json_id(m["type"])}
-            true -> throw(:bad)
-          end
-
-        assoc =
-          case Map.get(m, "assoc") do
-            nil -> :after
-            0 -> :after
-            -1 -> :before
-            _ -> throw(:bad)
-          end
-
-        {:ok, {scope, assoc}}
+        if Map.keys(m) -- ["item", "type", "tname", "assoc"] != [], do: throw(:bad)
+        {:ok, {json_scope(m), json_assoc(Map.get(m, "assoc"))}}
 
       _ ->
         :error
@@ -364,6 +321,15 @@ defmodule Yex.Pure.Sticky do
   catch
     _, _ -> :error
   end
+
+  defp json_scope(%{"item" => id}) when id != nil, do: {:relative, json_id(id)}
+  defp json_scope(%{"tname" => name}) when name != nil, do: {:root, json_str(name)}
+  defp json_scope(%{"type" => id}) when id != nil, do: {:nested, json_id(id)}
+  defp json_scope(_m), do: throw(:bad)
+
+  defp json_assoc(a) when a == nil or a === 0, do: :after
+  defp json_assoc(-1), do: :before
+  defp json_assoc(_a), do: throw(:bad)
 
   defp json_id(%{"client" => c, "clock" => k} = m)
        when is_integer(c) and c >= 0 and is_integer(k) and k >= 0 and map_size(m) == 2,

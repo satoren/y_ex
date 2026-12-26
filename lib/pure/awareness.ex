@@ -182,46 +182,51 @@ defmodule Yex.Pure.Awareness do
     t = now()
 
     {st, added, updated, changed, removed} =
-      Enum.reduce(entries, {st, [], [], [], []}, fn {id, clock, json}, {st, a, u, c, r} ->
-        new = if json == "null", do: nil, else: json
+      Enum.reduce(entries, {st, [], [], [], []}, &apply_entry(&1, &2, t))
 
-        case Map.get(st.states, id) do
-          {sclock, _ts, sdata} ->
-            is_removed = sclock == clock and new == nil and sdata != nil
+    cond do
+      added != [] or changed != [] or removed != [] ->
+        {st, %{added: added, updated: changed, removed: removed},
+         %{added: added, updated: updated, removed: removed}}
 
-            if sclock < clock or is_removed do
-              case new do
-                nil ->
-                  if id == st.client_id and sdata != nil do
-                    {%{st | states: Map.put(st.states, id, {clock + 1, t, sdata})}, a, u, c, r}
-                  else
-                    {%{st | states: Map.put(st.states, id, {clock, t, nil})}, a, u, c, r ++ [id]}
-                  end
+      updated != [] ->
+        {st, nil, %{added: added, updated: updated, removed: removed}}
 
-                _ ->
-                  c = if sdata != nil and sdata != new, do: c ++ [id], else: c
-                  {%{st | states: Map.put(st.states, id, {clock, t, new})}, a, u ++ [id], c, r}
-              end
-            else
-              {st, a, u, c, r}
-            end
-
-          nil ->
-            st = %{st | states: Map.put(st.states, id, {clock, t, new})}
-            if new != nil, do: {st, a ++ [id], u, c, r}, else: {st, a, u, c, r}
-        end
-      end)
-
-    if added != [] or updated != [] or removed != [] do
-      change =
-        if added != [] or changed != [] or removed != [],
-          do: %{added: added, updated: changed, removed: removed}
-
-      {st, change, %{added: added, updated: updated, removed: removed}}
-    else
-      {st, nil, nil}
+      true ->
+        {st, nil, nil}
     end
   end
+
+  defp apply_entry({id, clock, json}, {st, a, u, c, r} = acc, t) do
+    new = if json == "null", do: nil, else: json
+
+    case st.states do
+      %{^id => old} ->
+        if newer?(clock, new, old), do: replace_entry(acc, id, clock, new, old, t), else: acc
+
+      _ ->
+        a = if new == nil, do: a, else: a ++ [id]
+        {put_entry(st, id, {clock, t, new}), a, u, c, r}
+    end
+  end
+
+  # (a removal counts at the clock of the state it removes)
+  defp newer?(clock, nil, {clock, _ts, data}), do: data != nil
+  defp newer?(clock, _new, {old_clock, _ts, _data}), do: clock > old_clock
+
+  defp replace_entry({st, a, u, c, r}, id, clock, nil, {_, _, data}, t) do
+    if id == st.client_id and data != nil,
+      # our own state is not for others to remove
+      do: {put_entry(st, id, {clock + 1, t, data}), a, u, c, r},
+      else: {put_entry(st, id, {clock, t, nil}), a, u, c, r ++ [id]}
+  end
+
+  defp replace_entry({st, a, u, c, r}, id, clock, new, {_, _, data}, t) do
+    c = if data != nil and data != new, do: c ++ [id], else: c
+    {put_entry(st, id, {clock, t, new}), a, u ++ [id], c, r}
+  end
+
+  defp put_entry(st, id, entry), do: %{st | states: Map.put(st.states, id, entry)}
 
   def states(st) do
     for {id, {_, _, d}} <- st.states, d != nil, into: %{} do

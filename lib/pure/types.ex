@@ -2,6 +2,7 @@ defmodule Yex.Pure.Types do
   @moduledoc false
   # Operations on shared types (list / map semantics) over the pure store.
   import Yex.Pure.Item
+  @compile {:inline, input_content: 2}
   alias Yex.LocalDoc
   alias Yex.Pure.{Store, Content}
 
@@ -131,20 +132,20 @@ defmodule Yex.Pure.Types do
   end
 
   def out_type(s, doc, bid0) do
-    b = Store.branch(s, bid0)
-    bid = Yex.Pure.Ref.encode(bid0)
-
-    case b && b.kind do
-      :text -> %Yex.Text{doc: doc, reference: bid}
-      :array -> %Yex.Array{doc: doc, reference: bid}
-      :map -> %Yex.Map{doc: doc, reference: bid}
-      :xml_element -> %Yex.XmlElement{doc: doc, reference: bid}
-      :xml_fragment -> %Yex.XmlFragment{doc: doc, reference: bid}
-      :xml_text -> %Yex.XmlText{doc: doc, reference: bid}
-      :weak_link -> %Yex.WeakLink{doc: doc, reference: bid}
-      _ -> %Yex.UndefinedRef{doc: doc}
+    case Store.branch(s, bid0) do
+      nil -> %Yex.UndefinedRef{doc: doc}
+      b -> out_handle(b.kind, doc, Yex.Pure.Ref.encode(bid0))
     end
   end
+
+  defp out_handle(:text, doc, ref), do: %Yex.Text{doc: doc, reference: ref}
+  defp out_handle(:array, doc, ref), do: %Yex.Array{doc: doc, reference: ref}
+  defp out_handle(:map, doc, ref), do: %Yex.Map{doc: doc, reference: ref}
+  defp out_handle(:xml_element, doc, ref), do: %Yex.XmlElement{doc: doc, reference: ref}
+  defp out_handle(:xml_fragment, doc, ref), do: %Yex.XmlFragment{doc: doc, reference: ref}
+  defp out_handle(:xml_text, doc, ref), do: %Yex.XmlText{doc: doc, reference: ref}
+  defp out_handle(:weak_link, doc, ref), do: %Yex.WeakLink{doc: doc, reference: ref}
+  defp out_handle(_kind, doc, _ref), do: %Yex.UndefinedRef{doc: doc}
 
   @doc "Whether the item holds a nested shared type."
   def nested?(it), do: match?({:type, _, _}, itm(it, :content))
@@ -162,24 +163,40 @@ defmodule Yex.Pure.Types do
     id = {s.client_id, Store.get_state(s, s.client_id)}
     origin = if left, do: Store.last_id(Store.item(s, left)), else: nil
 
-    {content, rest} =
-      case input do
-        {:any, v} -> {{:any, [v]}, nil}
-        {:any_list, vs} -> {{:any, vs}, nil}
-        {:string, u} -> {{:string, u}, nil}
-        {:embed, v} -> {{:embed, v}, nil}
-        {:format, k, v} -> {{:format, k, v}, nil}
-        {:prelim, :weak, p} -> Yex.Pure.Weak.prelim_content(s, p)
-        {:prelim, {:xml_element, tag}, p} -> {{:type, :xml_element, tag}, {:xml_element, p}}
-        {:prelim, kind, data} -> {{:type, kind, nil}, {kind, data}}
-        {:subdoc, d} -> Yex.Pure.Subdocs.content(s, d)
-      end
+    {content, rest} = input_content(s, input)
 
-    it = Store.new_item(id, left, origin, right, right, bid, parent_sub, content)
+    it =
+      itm(
+        id: id,
+        len: Content.len(content),
+        left: left,
+        right: right,
+        origin: origin,
+        right_origin: right,
+        parent: bid,
+        parent_sub: parent_sub,
+        content: content,
+        ulen: Store.string_bytes(content)
+      )
+
     {s, id} = Store.integrate(s, it)
     s = if rest, do: fill_prelim(s, {:item, id}, rest), else: s
     {s, id}
   end
+
+  # {content, what to fill the new type with}
+  defp input_content(_s, {:string, _} = content), do: {content, nil}
+  defp input_content(_s, {:any, v}), do: {{:any, [v]}, nil}
+  defp input_content(_s, {:any_list, vs}), do: {{:any, vs}, nil}
+  defp input_content(_s, {:embed, _} = content), do: {content, nil}
+  defp input_content(_s, {:format, _, _} = content), do: {content, nil}
+  defp input_content(s, {:prelim, :weak, p}), do: Yex.Pure.Weak.prelim_content(s, p)
+
+  defp input_content(_s, {:prelim, {:xml_element, tag}, p}),
+    do: {{:type, :xml_element, tag}, {:xml_element, p}}
+
+  defp input_content(_s, {:prelim, kind, data}), do: {{:type, kind, nil}, {kind, data}}
+  defp input_content(s, {:subdoc, d}), do: Yex.Pure.Subdocs.content(s, d)
 
   def fill_prelim(s, bid, {:map, m}) do
     Enum.reduce(m, s, fn {k, v}, s -> map_set(s, bid, k, nested_input(v)) end)
@@ -492,21 +509,11 @@ defmodule Yex.Pure.Types do
   end
 
   def map_get_item(s, bid, key) do
-    case Store.branch(s, bid) do
-      nil ->
-        nil
-
-      b ->
-        case Map.get(b.map, key) do
-          nil ->
-            nil
-
-          id ->
-            case Store.item(s, id) do
-              itm(deleted: true) -> nil
-              it -> it
-            end
-        end
+    with %{map: %{^key => id}} <- Store.branch(s, bid),
+         itm(deleted: false) = it <- Store.item(s, id) do
+      it
+    else
+      _ -> nil
     end
   end
 
@@ -523,11 +530,7 @@ defmodule Yex.Pure.Types do
         []
 
       b ->
-        b.map
-        |> Enum.flat_map(fn {k, id} ->
-          it = Store.item(s, id)
-          if itm(it, :deleted), do: [], else: [{k, it}]
-        end)
+        for {k, id} <- b.map, itm(deleted: false) = it <- [Store.item(s, id)], do: {k, it}
     end
   end
 
@@ -557,14 +560,7 @@ defmodule Yex.Pure.Types do
         map_entries(s, bid) |> Map.new(fn {k, it} -> {k, item_json(s, it, itm(it, :len) - 1)} end)
 
       :array ->
-        list_items(s, bid)
-        |> Enum.flat_map(fn it ->
-          case itm(it, :content) do
-            {:type, _, _} -> [item_json(s, it, 0)]
-            {:doc, _, _} -> [item_json(s, it, 0)]
-            c -> c |> Content.values() |> Enum.map(&json_any/1)
-          end
-        end)
+        s |> list_items(bid) |> Enum.flat_map(&items_json(s, &1, itm(&1, :content)))
 
       k when k in [:text, :xml_text] ->
         Yex.Pure.Text.to_string(s, bid)
@@ -576,6 +572,12 @@ defmodule Yex.Pure.Types do
         nil
     end
   end
+
+  defp items_json(s, it, content) when elem(content, 0) in [:type, :doc],
+    do: [item_json(s, it, 0)]
+
+  defp items_json(_s, _it, content),
+    do: content |> Content.values() |> Enum.map(&json_any/1)
 
   defp item_json(s, it, i) do
     case itm(it, :content) do

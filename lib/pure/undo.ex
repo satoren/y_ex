@@ -104,24 +104,21 @@ defmodule Yex.Pure.Undo do
 
   # The ids of the structs over an id set, split at its borders.
   defp collect_split(s, ids) do
-    Enum.reduce(ids, {s, []}, fn {client, ranges}, sacc ->
-      Enum.reduce(ranges, sacc, fn {clock, len}, {s, acc} ->
+    for {client, ranges} <- ids, {clock, len} <- ranges, reduce: {s, []} do
+      {s, acc} ->
         ref = make_ref()
         Process.put(ref, [])
+        s = Store.iterate_range(s, client, clock, len, &note_struct(&1, &2, ref))
+        {s, acc ++ Enum.reverse(Process.delete(ref))}
+    end
+  end
 
-        s =
-          Store.iterate_range(s, client, clock, len, fn s, it ->
-            # (a collected struct counts when a redo made something of it, as yrs keeps it)
-            if not gc?(it) or Store.redone(s, it) != nil,
-              do: Process.put(ref, [itm(it, :id) | Process.get(ref)])
+  # (a collected struct counts when a redo made something of it, as yrs keeps it)
+  defp note_struct(s, it, ref) do
+    if not gc?(it) or Store.redone(s, it) != nil,
+      do: Process.put(ref, [itm(it, :id) | Process.get(ref)])
 
-            s
-          end)
-
-        got = Process.delete(ref)
-        {s, acc ++ Enum.reverse(got)}
-      end)
-    end)
+    s
   end
 
   defp merge_ids(a, b) do
@@ -135,23 +132,19 @@ defmodule Yex.Pure.Undo do
   end
 
   defp add_ancestors(s, bid, acc) do
-    if MapSet.member?(acc, bid) do
-      acc
-    else
-      acc = MapSet.put(acc, bid)
+    if MapSet.member?(acc, bid),
+      do: acc,
+      else: add_parents(s, bid, MapSet.put(acc, bid))
+  end
 
-      case bid do
-        {:item, id} ->
-          case Map.get(s.items, id) do
-            itm(parent: p) when p != nil -> add_ancestors(s, p, acc)
-            _ -> acc
-          end
-
-        _ ->
-          acc
-      end
+  defp add_parents(s, {:item, id}, acc) do
+    case s.items do
+      %{^id => itm(parent: p)} when p != nil -> add_ancestors(s, p, acc)
+      _ -> acc
     end
   end
+
+  defp add_parents(_s, _bid, acc), do: acc
 
   defp tracked?(um, origin) do
     cond do
@@ -183,70 +176,67 @@ defmodule Yex.Pure.Undo do
   defp handle_after(s, ref, t, changed) do
     um = get(s, ref)
 
-    if not Enum.any?(um.scope, &MapSet.member?(changed, &1)) or not tracked?(um, t.origin) do
-      s
-    else
-      {s, um} =
-        cond do
-          um.undoing ->
-            {s, %{um | last_change: 0}}
+    if Enum.any?(um.scope, &MapSet.member?(changed, &1)) and tracked?(um, t.origin),
+      do: record(s, ref, um, t),
+      else: s
+  end
 
-          not um.redoing ->
-            {s, %{um | redo: []}}
+  defp record(s, ref, um, t) do
+    # what this deleted, as it was: the garbage collection takes the content at commit
+    change = %{
+      deletions: t.ds,
+      insertions: insertions(s, t),
+      saved: Yex.Pure.Revert.save(s, t.ds, &in_scope?(s, um, &1))
+    }
 
-          true ->
-            {s, um}
-        end
+    {um, kind, type, top} = put_change(um, change, System.os_time(:millisecond))
+    s |> put(ref, um) |> notify(ref, item_event(type, kind, top, t.origin), t.origin)
+  end
 
-      insertions =
-        Enum.reduce(s.sv, %{}, fn {client, clock}, acc ->
-          before = Map.get(t.before_state, client, 0)
-          if clock > before, do: Map.put(acc, client, [{before, clock - before}]), else: acc
-        end)
+  defp insertions(s, t) do
+    for {client, clock} <- s.sv,
+        before = Map.get(t.before_state, client, 0),
+        clock > before,
+        into: %{},
+        do: {client, [{before, clock - before}]}
+  end
 
-      ds = t.ds
-      # what this deleted, as it was: the garbage collection takes the content at commit
-      saved = Yex.Pure.Revert.save(s, ds, &in_scope?(s, um, &1))
-      now = System.os_time(:millisecond)
-      stack = if um.undoing, do: um.redo, else: um.undo
+  # {the manager, which stack changed, how, its top item}
+  defp put_change(%{undoing: true} = um, change, _now) do
+    item = new_stack_item(change)
+    {%{um | redo: [item | um.redo], last_change: 0}, :redo, :added, item}
+  end
 
-      extend =
-        not um.undoing and not um.redoing and stack != [] and um.last_change > 0 and
-          now - um.last_change < um.capture_timeout
+  defp put_change(%{redoing: true} = um, change, _now) do
+    item = new_stack_item(change)
+    {%{um | undo: [item | um.undo]}, :undo, :added, item}
+  end
 
-      stack =
-        if extend do
-          [top | rest] = stack
+  defp put_change(um, change, now) do
+    {type, [top | _] = stack} =
+      case um.undo do
+        [top | rest] when um.last_change > 0 and now - um.last_change < um.capture_timeout ->
+          {:updated, [join_change(top, change) | rest]}
 
-          [
-            %{
-              top
-              | deletions: merge_ids(top.deletions, ds),
-                insertions: merge_ids(top.insertions, insertions),
-                saved: %{
-                  items: Map.merge(top.saved.items, saved.items),
-                  branches: Map.merge(top.saved.branches, saved.branches)
-                }
-            }
-            | rest
-          ]
-        else
-          [
-            %{id: next_item_id(), deletions: ds, insertions: insertions, saved: saved, meta: nil}
-            | stack
-          ]
-        end
+        stack ->
+          {:added, [new_stack_item(change) | stack]}
+      end
 
-      um = if um.undoing, do: %{um | redo: stack}, else: %{um | undo: stack}
-      um = if not um.undoing and not um.redoing, do: %{um | last_change: now}, else: um
+    {%{um | undo: stack, redo: [], last_change: now}, :undo, type, top}
+  end
 
-      s = put(s, ref, um)
+  defp new_stack_item(change), do: Map.merge(change, %{id: next_item_id(), meta: nil})
 
-      [top | _] = stack
-      kind = if um.undoing, do: :redo, else: :undo
-      type = if extend, do: :updated, else: :added
-      notify(s, ref, item_event(type, kind, top, t.origin), t.origin)
-    end
+  defp join_change(item, change) do
+    %{
+      item
+      | deletions: merge_ids(item.deletions, change.deletions),
+        insertions: merge_ids(item.insertions, change.insertions),
+        saved: %{
+          items: Map.merge(item.saved.items, change.saved.items),
+          branches: Map.merge(item.saved.branches, change.saved.branches)
+        }
+    }
   end
 
   defp item_event(type, kind, item, origin) do
@@ -293,12 +283,15 @@ defmodule Yex.Pure.Undo do
   def put_meta(s, ref, id, value) do
     um = get(s, ref)
 
-    upd = fn stack ->
-      Enum.map(stack, fn i -> if i.id == id, do: %{i | meta: value}, else: i end)
-    end
-
-    put(s, ref, %{um | undo: upd.(um.undo), redo: upd.(um.redo)})
+    put(s, ref, %{
+      um
+      | undo: Enum.map(um.undo, &item_meta(&1, id, value)),
+        redo: Enum.map(um.redo, &item_meta(&1, id, value))
+    })
   end
+
+  defp item_meta(%{id: id} = item, id, value), do: %{item | meta: value}
+  defp item_meta(item, _id, _value), do: item
 
   # ------------------------------------------------------------------ undo / redo
 
@@ -312,30 +305,25 @@ defmodule Yex.Pure.Undo do
 
   defp pop_loop(s, ref, undoing) do
     um = get(s, ref)
-    stack = if undoing, do: um.undo, else: um.redo
+    {from, to} = if undoing, do: {:undo, :redo}, else: {:redo, :undo}
 
-    case stack do
+    case Map.fetch!(um, from) do
       [] ->
         {false, s}
 
       [item | rest] ->
-        um = if undoing, do: %{um | undo: rest}, else: %{um | redo: rest}
+        um = %{um | from => rest}
         s = put(s, ref, um)
-        other = if undoing, do: um.redo, else: um.undo
-
         s = Yex.Pure.Revert.restore(s, item.saved, item.deletions)
         s = Txn.begin(s, um.struct, make_ref())
-        {performed, s} = try_process(s, um, item, rest, other)
+        {performed, s} = try_process(s, um, item, rest, Map.fetch!(um, to))
         s = Txn.commit(s)
         # what was put back and stayed deleted goes again
         s = if s.skip_gc, do: s, else: Store.gc_ds(s, item.deletions)
 
-        if performed do
-          kind = if undoing, do: :undo, else: :redo
-          {true, notify(s, ref, item_event(:popped, kind, item, um.struct), um.struct)}
-        else
-          pop_loop(s, ref, undoing)
-        end
+        if performed,
+          do: {true, notify(s, ref, item_event(:popped, from, item, um.struct), um.struct)},
+          else: pop_loop(s, ref, undoing)
     end
   end
 
@@ -352,33 +340,8 @@ defmodule Yex.Pure.Undo do
   defp try_process(s, um, item, s1, s2) do
     {s, ins_ids} = collect_split(s, item.insertions)
 
-    to_delete =
-      Enum.reduce_while(ins_ids, {s, []}, fn id, {s, acc} ->
-        it = Store.item(s, id)
-
-        res =
-          if Store.redone(s, it) != nil do
-            case follow_redone(s, itm(it, :id)) do
-              nil -> nil
-              {s, rid} -> {s, Store.item(s, rid)}
-            end
-          else
-            {s, it}
-          end
-
-        case res do
-          nil ->
-            {:halt, {:abort, s}}
-
-          {s, it} ->
-            if not itm(it, :deleted) and in_scope?(s, um, it),
-              do: {:cont, {s, [itm(it, :id) | acc]}},
-              else: {:cont, {s, acc}}
-        end
-      end)
-
-    case to_delete do
-      {:abort, s} ->
+    case to_delete(s, um, ins_ids, []) do
+      {s, nil} ->
         {false, s}
 
       {s, to_delete_rev} ->
@@ -386,10 +349,7 @@ defmodule Yex.Pure.Undo do
 
         to_redo =
           del_ids
-          |> Enum.filter(fn id ->
-            it = Store.item(s, id)
-            in_scope?(s, um, it) and not Store.ds_contains?(item.insertions, id)
-          end)
+          |> Enum.filter(&redo?(s, um, item, &1))
           |> Enum.uniq()
           |> redo_order(s)
 
@@ -402,14 +362,36 @@ defmodule Yex.Pure.Undo do
           end)
 
         # children before parents
-        {s, performed} =
-          Enum.reduce(to_delete_rev, {s, performed}, fn id, {s, _} ->
-            {Store.delete(s, id), true}
-          end)
-
-        {performed, s}
+        s = Enum.reduce(to_delete_rev, s, &Store.delete(&2, &1))
+        {performed or to_delete_rev != [], s}
     end
   end
+
+  # what the insertions `ids` are now and still show, last first; nil when one that was
+  # redone cannot be followed
+  defp to_delete(s, _um, [], acc), do: {s, acc}
+
+  defp to_delete(s, um, [id | rest], acc) do
+    case current(s, Store.item(s, id)) do
+      nil ->
+        {s, nil}
+
+      {s, it} ->
+        show? = not itm(it, :deleted) and in_scope?(s, um, it)
+        to_delete(s, um, rest, if(show?, do: [itm(it, :id) | acc], else: acc))
+    end
+  end
+
+  defp current(s, it) do
+    if Store.redone(s, it) == nil do
+      {s, it}
+    else
+      with {s, rid} <- follow_redone(s, itm(it, :id)), do: {s, Store.item(s, rid)}
+    end
+  end
+
+  defp redo?(s, um, item, id),
+    do: in_scope?(s, um, Store.item(s, id)) and not Store.ds_contains?(item.insertions, id)
 
   # yrs takes the items of one step in the order of a HashSet of pointers, which changes
   # from run to run: the order decides the clocks of what comes back. Tests comparing with
@@ -454,70 +436,60 @@ defmodule Yex.Pure.Undo do
   # Port of yrs ItemPtr::redo / Yjs redoItem. Returns {s, new_id | nil}.
   defp redo_item(s, id, redo_set, items_to_delete, s1, s2) do
     it = Store.item(s, id)
+    redone = Store.redone(s, it)
 
-    if Store.redone(s, it) != nil do
-      case clean_start_opt(s, Store.redone(s, it)) do
-        nil -> {s, nil}
-        {s, rid} -> {s, rid}
-      end
+    if redone != nil do
+      clean_start_opt(s, redone) || {s, nil}
     else
-      parent_block =
-        case itm(it, :parent) do
-          {:item, pid} -> pid
-          _ -> nil
-        end
+      ctx = {redo_set, items_to_delete, s1, s2}
 
-      parent_res =
-        if parent_block != nil and itm(Store.item(s, parent_block), :deleted) do
-          p = Store.item(s, parent_block)
-
-          redone_ok =
-            cond do
-              Store.redone(s, p) != nil ->
-                {s, :ok}
-
-              not MapSet.member?(redo_set, parent_block) ->
-                nil
-
-              true ->
-                case redo_item(s, parent_block, redo_set, items_to_delete, s1, s2) do
-                  {_, nil} -> nil
-                  {s, _} -> {s, :ok}
-                end
-            end
-
-          case redone_ok do
-            nil ->
-              nil
-
-            {s, :ok} ->
-              # follow the redone chain of the parent
-              follow_parent(s, parent_block)
-          end
-        else
-          {s, parent_block}
-        end
-
-      case parent_res do
-        nil ->
-          {s, nil}
-
-        {s, parent_block} ->
-          parent_bid =
-            case parent_block && Store.item(s, parent_block) do
-              itm(content: {:type, _, _}, id: pid) -> {:item, pid}
-              _ -> itm(it, :parent)
-            end
-
-          it = Store.item(s, id)
-
-          if itm(it, :parent_sub) != nil do
-            redo_map_item(s, it, parent_bid, items_to_delete, s1, s2)
-          else
-            redo_list_item(s, it, parent_block, parent_bid)
-          end
+      case redo_parent(s, itm(it, :parent), ctx) do
+        nil -> {s, nil}
+        # (redoing the parent may have cut the item)
+        {s, parent_block} -> redo_in(s, Store.item(s, id), parent_block, ctx)
       end
     end
+  end
+
+  # the item the redone one goes into, brought back too if it is deleted; nil inside
+  # `{s, nil}` for a root type, nil when it cannot come back
+  defp redo_parent(s, {:item, pid}, ctx) do
+    p = Store.item(s, pid)
+
+    if itm(p, :deleted) do
+      # follow the redone chain of the parent
+      with {:ok, s} <- bring_back(s, p, ctx), do: follow_parent(s, pid)
+    else
+      {s, pid}
+    end
+  end
+
+  defp redo_parent(s, _parent, _ctx), do: {s, nil}
+
+  defp bring_back(s, itm(id: pid) = p, {redo_set, items_to_delete, s1, s2}) do
+    cond do
+      Store.redone(s, p) != nil ->
+        {:ok, s}
+
+      MapSet.member?(redo_set, pid) ->
+        {s, rid} = redo_item(s, pid, redo_set, items_to_delete, s1, s2)
+        if rid, do: {:ok, s}
+
+      true ->
+        nil
+    end
+  end
+
+  defp redo_in(s, it, parent_block, {_redo_set, items_to_delete, s1, s2}) do
+    parent_bid =
+      case parent_block && Store.item(s, parent_block) do
+        itm(content: {:type, _, _}, id: pid) -> {:item, pid}
+        _ -> itm(it, :parent)
+      end
+
+    if itm(it, :parent_sub) != nil,
+      do: redo_map_item(s, it, parent_bid, items_to_delete, s1, s2),
+      else: redo_list_item(s, it, parent_block, parent_bid)
   end
 
   defp follow_parent(s, pid) do
@@ -626,21 +598,15 @@ defmodule Yex.Pure.Undo do
   defp trace_parent(s, nil, _pb), do: {s, nil}
 
   defp trace_parent(s, id, pb) do
-    if parent_item_of(s, id) != pb do
-      it = Store.item(s, id)
-
-      case Store.redone(s, it) do
-        nil ->
-          {s, nil}
-
-        rid ->
-          case clean_start_opt(s, rid) do
-            nil -> {s, nil}
-            {s, nid} -> trace_parent(s, nid, pb)
-          end
-      end
-    else
+    if parent_item_of(s, id) == pb do
       {s, id}
+    else
+      rid = Store.redone(s, Store.item(s, id))
+
+      case rid && clean_start_opt(s, rid) do
+        nil -> {s, nil}
+        {s, nid} -> trace_parent(s, nid, pb)
+      end
     end
   end
 
@@ -649,16 +615,17 @@ defmodule Yex.Pure.Undo do
     origin = if left, do: Store.last_id(Store.item(s, left)), else: nil
 
     new =
-      Store.new_item(
-        next_id,
-        left,
-        origin,
-        right,
-        right,
-        parent_bid,
-        itm(it, :parent_sub),
-        itm(it, :content),
-        itm(it, :len)
+      itm(
+        id: next_id,
+        len: itm(it, :len),
+        left: left,
+        right: right,
+        origin: origin,
+        right_origin: right,
+        parent: parent_bid,
+        parent_sub: itm(it, :parent_sub),
+        content: itm(it, :content),
+        ulen: Store.string_bytes(itm(it, :content))
       )
 
     s = Store.put_redone(s, Store.item(s, itm(it, :id)), next_id)

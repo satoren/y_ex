@@ -117,6 +117,7 @@ defmodule Yex.Pure.UpdateV2 do
   defp new_enc, do: []
 
   @compile {:inline, push: 3, rest: 2, left_id: 2, right_id: 2}
+  @compile {:inline, push_parent: 2, push_key: 2, read_parent: 2}
 
   defp push(e, col, v), do: [v, col | e]
   defp rest(e, io), do: [io, :rest | e]
@@ -141,6 +142,8 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   # walking the newest-first list and prepending leaves every column in write order
+  # (ten columns in progress: held in a tuple they would be copied for every value)
+  # credo:disable-for-lines:33 Credo.Check.Refactor.FunctionArity
   defp split([], kc, cl, l, r, i, st, p, t, ln, rs), do: {kc, cl, l, r, i, st, p, t, ln, rs}
 
   defp split([v, :info | e], kc, cl, l, r, i, st, p, t, ln, rs),
@@ -256,7 +259,7 @@ defmodule Yex.Pure.UpdateV2 do
 
     e =
       Enum.reduce(clients, e, fn {c, structs}, e ->
-        structs = if sorted, do: structs, else: Enum.sort_by(structs, fn %{id: {_, k}} -> k end)
+        structs = if sorted, do: structs, else: Enum.sort_by(structs, & &1.id)
         k0 = first_clock(hd(structs))
 
         e =
@@ -304,31 +307,19 @@ defmodule Yex.Pure.UpdateV2 do
     do: write_fields(e, st.origin, st.right_origin, st.parent, st.parent_sub, st.content, st.len)
 
   defp write_fields(e, origin, right_origin, parent, parent_sub, content, len) do
-    info =
-      (Content.ref(content) &&& 0x1F) ||| if(origin, do: 0x80, else: 0) |||
-        if(right_origin, do: 0x40, else: 0) ||| if(parent_sub, do: 0x20, else: 0)
-
-    e = push(e, :info, info)
+    e = push(e, :info, Update.info(Content.ref(content), origin, right_origin, parent_sub))
     e = if origin, do: left_id(e, origin), else: e
     e = if right_origin, do: right_id(e, right_origin), else: e
-
-    e =
-      if origin == nil and right_origin == nil do
-        e =
-          case parent do
-            {:root, name} -> e |> push(:parent, 1) |> push(:str, name)
-            {:id, id} -> e |> push(:parent, 0) |> left_id(id)
-            {:item, id} -> e |> push(:parent, 0) |> left_id(id)
-            nil -> e |> push(:parent, 1) |> push(:str, "")
-          end
-
-        if parent_sub, do: push(e, :str, parent_sub), else: e
-      else
-        e
-      end
-
+    e = if origin || right_origin, do: e, else: e |> push_parent(parent) |> push_key(parent_sub)
     write_content(e, content, len)
   end
+
+  defp push_parent(e, {:root, name}), do: e |> push(:parent, 1) |> push(:str, name)
+  defp push_parent(e, {_, id}), do: e |> push(:parent, 0) |> left_id(id)
+  defp push_parent(e, nil), do: e |> push(:parent, 1) |> push(:str, "")
+
+  defp push_key(e, nil), do: e
+  defp push_key(e, key), do: push(e, :str, key)
 
   defp write_content(e, {:deleted}, len), do: push(e, :len, len)
 
@@ -602,24 +593,8 @@ defmodule Yex.Pure.UpdateV2 do
       ref ->
         {origin, d} = if (info &&& 0x80) != 0, do: rd_left(d), else: {nil, d}
         {right_origin, d} = if (info &&& 0x40) != 0, do: rd_right(d), else: {nil, d}
-        cant_copy = (info &&& 0xC0) == 0
-
-        {parent, d} =
-          if cant_copy do
-            {is_key, d} = rd(d, :parent)
-
-            if is_key == 1 do
-              {name, d} = rd_str(d)
-              {{:root, name}, d}
-            else
-              {id, d} = rd_left(d)
-              {{:id, id}, d}
-            end
-          else
-            {nil, d}
-          end
-
-        {parent_sub, d} = if cant_copy and (info &&& 0x20) != 0, do: rd_str(d), else: {nil, d}
+        {parent, d} = read_parent(d, info)
+        {parent_sub, d} = if (info &&& 0xE0) == 0x20, do: rd_str(d), else: {nil, d}
         {content, len, d} = read_content(d, ref)
 
         st = %{
@@ -634,6 +609,21 @@ defmodule Yex.Pure.UpdateV2 do
         }
 
         read_structs(d, n - 1, client, Lib0.clock_end(clock, len), [st | acc])
+    end
+  end
+
+  # a struct with an origin gets its parent (and key) from there
+  defp read_parent(d, info) when (info &&& 0xC0) != 0, do: {nil, d}
+
+  defp read_parent(d, _info) do
+    case rd(d, :parent) do
+      {1, d} ->
+        {name, d} = rd_str(d)
+        {{:root, name}, d}
+
+      {_, d} ->
+        {id, d} = rd_left(d)
+        {{:id, id}, d}
     end
   end
 

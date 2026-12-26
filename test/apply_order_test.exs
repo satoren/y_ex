@@ -4,6 +4,19 @@ defmodule Yex.ApplyOrderTest do
   alias Yex.LocalDoc.{Array, Map, Text}
 
   # every transaction's update, from several clients editing concurrently
+  defp edit(d, t, a, m) do
+    n = Text.length(d, t)
+    l = Array.length(d, a)
+
+    case :rand.uniform(5) do
+      1 -> Text.insert(d, t, :rand.uniform(n + 1) - 1, "ab")
+      2 when n > 0 -> Text.delete(d, t, :rand.uniform(n) - 1, 1)
+      3 -> Array.insert(d, a, :rand.uniform(l + 1) - 1, :rand.uniform(9))
+      4 when l > 0 -> Array.delete(d, a, :rand.uniform(l) - 1, 1)
+      _ -> Map.set(d, m, "k#{:rand.uniform(5)}", :rand.uniform(9))
+    end
+  end
+
   defp updates(seed) do
     :rand.seed(:exsss, {seed, 3, 5})
     t = LocalDoc.text("t")
@@ -18,26 +31,12 @@ defmodule Yex.ApplyOrderTest do
         d = Enum.at(docs, k)
 
         {d, u} =
-          LocalDoc.transaction_with_update(d, fn d ->
-            n = Text.length(d, t)
-            l = Array.length(d, a)
-
-            case :rand.uniform(5) do
-              1 -> Text.insert(d, t, :rand.uniform(n + 1) - 1, "ab")
-              2 when n > 0 -> Text.delete(d, t, :rand.uniform(n) - 1, 1)
-              3 -> Array.insert(d, a, :rand.uniform(l + 1) - 1, :rand.uniform(9))
-              4 when l > 0 -> Array.delete(d, a, :rand.uniform(l) - 1, 1)
-              _ -> Map.set(d, m, "k#{:rand.uniform(5)}", :rand.uniform(9))
-            end
-          end)
+          LocalDoc.transaction_with_update(d, &edit(&1, t, a, m))
 
         # now and then a client catches up with everything so far
         d =
           if :rand.uniform(4) == 1,
-            do:
-              Enum.reduce(Enum.reverse(ups), d, fn u, d ->
-                elem(LocalDoc.apply_update(d, u), 1)
-              end),
+            do: ups |> Enum.reverse() |> Enum.reduce(d, &elem(LocalDoc.apply_update(&2, &1), 1)),
             else: d
 
         {List.replace_at(docs, k, d), if(u, do: [u | ups], else: ups)}

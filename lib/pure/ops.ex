@@ -134,11 +134,15 @@ defmodule Yex.Pure.Ops do
         {:error, :untyped}
 
       {%{kind: kind}, _} ->
-        cond do
-          not Types.alive?(s, bid) -> {:error, :deleted}
-          kind == :undefined or kind == :xml_hook -> {:error, :unsupported}
-          true -> {:ok, Types.out_type(s, h, bid)}
-        end
+        resolve_type(s, h, bid, kind)
+    end
+  end
+
+  defp resolve_type(s, h, bid, kind) do
+    cond do
+      not Types.alive?(s, bid) -> {:error, :deleted}
+      kind == :undefined or kind == :xml_hook -> {:error, :unsupported}
+      true -> {:ok, Types.out_type(s, h, bid)}
     end
   end
 

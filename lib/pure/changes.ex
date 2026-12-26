@@ -152,28 +152,27 @@ defmodule Yex.Pure.Changes do
          itm(content: oc, len: olen) when oc not in [{:deleted}, {:gc}] <- Store.item(old, oid) do
       {_, rest} = if k > ok, do: Content.split(oc, k - ok), else: {nil, oc}
       {content, _} = if len < olen - (k - ok), do: Content.split(rest, len), else: {rest, nil}
-      s = Store.put_item(s, itm(it, content: content, ulen: Content.ulen(content)))
 
-      # a deleted type lost its branch to the garbage collection too
-      case content do
-        {:type, _, _} ->
-          bid = {:item, {c, k}}
-
-          case old.branches do
-            %{^bid => b} when not is_map_key(s.branches, bid) ->
-              %{s | branches: Map.put(s.branches, bid, b)}
-
-            _ ->
-              s
-          end
-
-        _ ->
-          s
-      end
+      s
+      |> Store.put_item(itm(it, content: content, ulen: Content.ulen(content)))
+      |> put_old_branch(old, {:item, {c, k}}, content)
     else
       _ -> s
     end
   end
+
+  # a deleted type lost its branch to the garbage collection too
+  defp put_old_branch(s, old, bid, {:type, _, _}) do
+    case old.branches do
+      %{^bid => b} when not is_map_key(s.branches, bid) ->
+        %{s | branches: Map.put(s.branches, bid, b)}
+
+      _ ->
+        s
+    end
+  end
+
+  defp put_old_branch(s, _old, _bid, _content), do: s
 
   # the types whose own content changed, with the keys that did (nil for the list), as
   # Store.add_changed/3 records them
@@ -191,17 +190,12 @@ defmodule Yex.Pure.Changes do
           id <- Store.client_structs_between(s, c, k, k + l),
           do: id
 
-    Enum.reduce(added ++ deleted, %{}, fn id, acc ->
-      case Store.item(s, id) do
-        itm(parent: p, parent_sub: sub) when p != nil ->
-          if created_here?(s, before, p),
-            do: acc,
-            else: Map.update(acc, p, MapSet.new([sub]), &MapSet.put(&1, sub))
-
-        _ ->
-          acc
-      end
-    end)
+    for id <- added ++ deleted,
+        itm(parent: p, parent_sub: sub) <- [Store.item(s, id)],
+        p != nil and not created_here?(s, before, p),
+        reduce: %{} do
+      acc -> Map.update(acc, p, MapSet.new([sub]), &MapSet.put(&1, sub))
+    end
   end
 
   defp created_here?(s, before, parent) do

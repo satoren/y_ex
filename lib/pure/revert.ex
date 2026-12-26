@@ -169,34 +169,31 @@ defmodule Yex.Pure.Revert do
     case Store.find_start(s, {c, k}) do
       {_, ^k} = id ->
         it = Store.item(s, id)
-        len = itm(it, :len)
-
-        if itm(it, :content) in [{:deleted}, {:gc}] do
-          case pieces(saved, k, k + len) do
-            [] ->
-              restore_range(s, saved, c, k + len, stop)
-
-            [{pk, _, _} | _] = ps ->
-              # restore up to the first piece that cannot join the one before
-              {group, rest} = take_mergeable(ps, itm(it, :content) == {:gc})
-
-              {gstart, gstop} =
-                {elem(hd(group), 0),
-                 elem(List.last(group), 0) + Content.len(elem(List.last(group), 1))}
-
-              s = if pk > k, do: cut(s, c, pk), else: s
-              s = if gstop < k + len, do: cut(s, c, gstop), else: s
-              s = put_saved(s, Store.item(s, {c, gstart}), group)
-              next = if rest == [], do: k + len, else: gstop
-              restore_range(s, saved, c, max(next, gstart + 1), stop)
-          end
-        else
-          restore_range(s, saved, c, k + len, stop)
-        end
+        collected? = itm(it, :content) in [{:deleted}, {:gc}]
+        ps = if collected?, do: pieces(saved, k, k + itm(it, :len)), else: []
+        {s, next} = restore_struct(s, c, it, ps)
+        restore_range(s, saved, c, next, stop)
 
       _ ->
         s
     end
+  end
+
+  # puts the saved pieces `ps` back over a collected struct; returns where to go on
+  defp restore_struct(s, _c, itm(id: {_, k}, len: len), []), do: {s, k + len}
+
+  defp restore_struct(s, c, itm(id: {_, k}, len: len) = it, [{pk, _, _} | _] = ps) do
+    # restore up to the first piece that cannot join the one before
+    {group, rest} = take_mergeable(ps, itm(it, :content) == {:gc})
+
+    {gstart, gstop} =
+      {elem(hd(group), 0), elem(List.last(group), 0) + Content.len(elem(List.last(group), 1))}
+
+    s = if pk > k, do: cut(s, c, pk), else: s
+    s = if gstop < k + len, do: cut(s, c, gstop), else: s
+    s = put_saved(s, Store.item(s, {c, gstart}), group)
+    next = if rest == [], do: k + len, else: gstop
+    {s, max(next, gstart + 1)}
   end
 
   # the saved content over [from, to): {start, content, saved item} slices in clock order

@@ -3,6 +3,7 @@ defmodule Yex.Pure.Text do
   # Port of yrs `types/text.rs` (rich text over the item list).
   alias Yex.Pure.{Store, Content, Types}
   import Yex.Pure.Item
+  @compile {:inline, split_at: 3, insert_plain: 4, format_visible: 6, drop_format: 6}
 
   # pos: %{left, right, index, attrs}
 
@@ -143,13 +144,7 @@ defmodule Yex.Pure.Text do
           clen = index_len(s, it)
 
           if remaining < clen do
-            off =
-              case itm(it, :content) do
-                {:string, u} -> block_offset(s, u, remaining)
-                _ -> remaining
-              end
-
-            {s, _l, _r} = Store.split_item(s, it, off)
+            {s, _l, _r} = split_at(s, it, remaining)
             # visible units actually passed (less than asked inside a multi-byte char)
             {s, %{pos | index: pos.index + index_len(s, Store.item(s, itm(it, :id)))}, 0}
           else
@@ -196,25 +191,23 @@ defmodule Yex.Pure.Text do
     else
       {s, pos} = find_position(s, bid, index)
 
-      case attrs do
-        nil ->
-          pos = skip_deleted(s, pos)
-          marks = Store.marks(s, bid)
-          before = length(s, bid)
-          at = pos.index
+      if attrs == nil,
+        do: insert_plain(s, bid, skip_deleted(s, pos), u),
+        else: s |> insert_marked(bid, pos, {:string, u}, attrs) |> elem(0)
+    end
+  end
 
-          case Store.extend_own_string(s, bid, pos.left, pos.right, u) do
-            nil ->
-              {s, id} = Types.create_item(s, bid, pos.left, pos.right, {:string, u})
-              shift_marks(s, bid, marks, at, length(s, bid) - before, {at, id, pos.attrs})
+  defp insert_plain(s, bid, %{left: left, right: right, index: at} = pos, u) do
+    marks = Store.marks(s, bid)
+    before = length(s, bid)
 
-            s ->
-              shift_marks(s, bid, marks, at, length(s, bid) - before, nil)
-          end
+    case Store.extend_own_string(s, bid, left, right, u) do
+      nil ->
+        {s, id} = Types.create_item(s, bid, left, right, {:string, u})
+        shift_marks(s, bid, marks, at, length(s, bid) - before, {at, id, pos.attrs})
 
-        attrs ->
-          s |> insert_marked(bid, pos, {:string, u}, attrs) |> elem(0)
-      end
+      s ->
+        shift_marks(s, bid, marks, at, length(s, bid) - before, nil)
     end
   end
 
@@ -396,19 +389,11 @@ defmodule Yex.Pure.Text do
   defp remove_loop(s, pos, remaining, bid, {dl, di} = taken) do
     it = Store.item(s, pos.right)
 
-    if (not itm(it, :deleted) and
-          match?({k, _} when k in [:string, :embed], itm(it, :content))) or
-         (not itm(it, :deleted) and match?({:type, _, _}, itm(it, :content))) do
+    if not itm(it, :deleted) and elem(itm(it, :content), 0) in [:string, :embed, :type] do
       clen = index_len(s, it)
 
       if remaining < clen do
-        off =
-          case itm(it, :content) do
-            {:string, u} -> block_offset(s, u, remaining)
-            _ -> remaining
-          end
-
-        {s, _, _} = Store.split_item(s, it, off)
+        {s, _, _} = split_at(s, it, remaining)
         s = Store.delete(s, itm(it, :id))
         remove_loop(s, forward(s, pos), 0, bid, taken)
       else
@@ -420,6 +405,16 @@ defmodule Yex.Pure.Text do
     else
       remove_loop(s, forward(s, pos), remaining, bid, taken)
     end
+  end
+
+  defp split_at(s, it, n) do
+    off =
+      case itm(it, :content) do
+        {:string, u} -> block_offset(s, u, n)
+        _ -> n
+      end
+
+    Store.split_item(s, it, off)
   end
 
   defp take_len(s, _bid, {0, 0}), do: s
@@ -498,81 +493,68 @@ defmodule Yex.Pure.Text do
 
   defp format_loop(s, pos, len, attrs, neg) do
     it = Store.item(s, pos.right)
-    valid_target = itm(it, :deleted) or match?({:format, _, _}, itm(it, :content))
+    itm(deleted: deleted?, content: content) = it
 
-    if len > 0 or (neg != %{} and valid_target) do
-      cond do
-        itm(it, :deleted) ->
-          format_loop(s, forward(s, pos), len, attrs, neg)
+    case content do
+      # past the range, on to the end of the formats there
+      _ when len <= 0 and neg == %{} ->
+        {s, pos, neg}
 
-        match?({:format, _, _}, itm(it, :content)) ->
-          {:format, k, v} = itm(it, :content)
+      _ when deleted? ->
+        format_loop(s, forward(s, pos), len, attrs, neg)
 
-          {s, neg} =
-            if Map.has_key?(attrs, k) do
-              neg = if Map.get(attrs, k) == v, do: Map.delete(neg, k), else: Map.put(neg, k, v)
-              {Store.delete(s, itm(it, :id)), neg}
-            else
-              {s, neg}
-            end
+      {:format, k, v} ->
+        {s, neg} = drop_format(s, it, k, v, attrs, neg)
+        format_loop(s, forward(s, pos), len, attrs, neg)
 
-          format_loop(s, forward(s, pos), len, attrs, neg)
+      _ when len <= 0 ->
+        {s, pos, neg}
 
-        true ->
-          clen = index_len(s, it)
+      _ ->
+        format_visible(s, pos, it, len, attrs, neg)
+    end
+  end
 
-          if len < clen do
-            off =
-              case itm(it, :content) do
-                {:string, u} -> block_offset(s, u, len)
-                _ -> len
-              end
+  defp drop_format(s, it, k, v, attrs, neg) do
+    case attrs do
+      %{^k => new} ->
+        neg = if new == v, do: Map.delete(neg, k), else: Map.put(neg, k, v)
+        {Store.delete(s, itm(it, :id)), neg}
 
-            {s, l, r} = Store.split_item(s, it, off)
+      _ ->
+        {s, neg}
+    end
+  end
 
-            {s, %{pos | left: l, right: r, index: pos.index + index_len(s, Store.item(s, l))},
-             neg}
-          else
-            format_loop(s, forward(s, pos), len - clen, attrs, neg)
-          end
-      end
+  defp format_visible(s, pos, it, len, attrs, neg) do
+    clen = index_len(s, it)
+
+    if len < clen do
+      {s, l, r} = split_at(s, it, len)
+      index = pos.index + index_len(s, Store.item(s, l))
+      {s, %{pos | left: l, right: r, index: index}, neg}
     else
-      {s, pos, neg}
+      format_loop(s, forward(s, pos), len - clen, attrs, neg)
     end
   end
 
   # ------------------------------------------------------------------ delta
 
   def apply_delta(s, bid, delta) do
-    ops =
-      Enum.map(delta, fn d ->
-        d = normalize_delta(d)
-
-        cond do
-          Map.has_key?(d, :insert) ->
-            attrs = to_attrs(Map.get(d, :attributes) || %{})
-
-            input =
-              case d.insert do
-                v when is_binary(v) -> {:string, Content.internal(v)}
-                v -> embed_input(v)
-              end
-
-            {:insert, input, attrs}
-
-          Map.has_key?(d, :delete) ->
-            {:delete, d.delete}
-
-          Map.has_key?(d, :retain) ->
-            {:retain, d.retain, to_attrs(Map.get(d, :attributes) || %{})}
-
-          true ->
-            :noop
-        end
-      end)
-
-    apply_ops(s, bid, ops)
+    apply_ops(s, bid, Enum.map(delta, &(&1 |> normalize_delta() |> delta_op())))
   end
+
+  defp delta_op(%{insert: v} = d) do
+    input = if is_binary(v), do: {:string, Content.internal(v)}, else: embed_input(v)
+    {:insert, input, to_attrs(Map.get(d, :attributes) || %{})}
+  end
+
+  defp delta_op(%{delete: n}), do: {:delete, n}
+
+  defp delta_op(%{retain: n} = d),
+    do: {:retain, n, to_attrs(Map.get(d, :attributes) || %{})}
+
+  defp delta_op(_d), do: :noop
 
   def embed_input(v) do
     case Types.to_input(v) do
@@ -598,12 +580,12 @@ defmodule Yex.Pure.Text do
 
         {:retain, n, attrs}, {s, pos} when attrs == %{} and n > 0 ->
           # passes over the text only: search markers know the way
-          if pos.index + n <= length(s, bid),
-            do:
-              s
-              |> find_position(bid, pos.index + n)
-              |> then(fn {s, p} -> {s, Map.put(p, :fmt?, true)} end),
-            else: insert_format(s, bid, pos, n, attrs)
+          if pos.index + n <= length(s, bid) do
+            {s, pos} = find_position(s, bid, pos.index + n)
+            {s, Map.put(pos, :fmt?, true)}
+          else
+            insert_format(s, bid, pos, n, attrs)
+          end
 
         {:retain, n, attrs}, {s, pos} ->
           insert_format(s, bid, pos, n, attrs)
@@ -744,57 +726,48 @@ defmodule Yex.Pure.Text do
     it = Store.item(s, id)
 
     acc =
-      if seen(hi, it) or (lo != nil and seen(lo, it)) do
-        case itm(it, :content) do
-          {:string, u} ->
-            acc =
-              cond do
-                hi == nil ->
-                  acc
-
-                not seen(hi, it) ->
-                  %{diff_pack(acc) | ychange: {"removed", itm(it, :id)}}
-
-                lo != nil and not seen(lo, it) ->
-                  %{diff_pack(acc) | ychange: {"added", itm(it, :id)}}
-
-                lo != nil and acc.ychange != nil ->
-                  diff_pack(acc)
-
-                true ->
-                  acc
-              end
-
-            %{acc | buf: [u | acc.buf]}
-
-          {:embed, v} ->
-            acc = diff_pack(acc)
-            %{acc | ops: [with_attrs(%{insert: Types.out_any(v)}, acc.attrs) | acc.ops]}
-
-          {:type, _, _} ->
-            acc = diff_pack(acc)
-
-            %{
-              acc
-              | ops: [with_attrs(%{insert: Types.out_value(s, doc, it)}, acc.attrs) | acc.ops]
-            }
-
-          {:format, k, v} ->
-            if seen(hi, it) do
-              acc = diff_pack(acc)
-              %{acc | attrs: update_attrs(acc.attrs, k, v)}
-            else
-              acc
-            end
-
-          _ ->
-            acc
-        end
-      else
-        acc
-      end
+      if seen(hi, it) or (lo != nil and seen(lo, it)),
+        do: diff_item(s, doc, it, itm(it, :content), hi, lo, acc),
+        else: acc
 
     diff_loop(s, doc, itm(it, :right), hi, lo, acc)
+  end
+
+  defp diff_item(_s, _doc, it, {:string, u}, hi, lo, acc) do
+    acc = if hi == nil, do: acc, else: diff_change(it, hi, lo, acc)
+    %{acc | buf: [u | acc.buf]}
+  end
+
+  defp diff_item(_s, _doc, _it, {:embed, v}, _hi, _lo, acc),
+    do: diff_value(acc, Types.out_any(v))
+
+  defp diff_item(s, doc, it, {:type, _, _}, _hi, _lo, acc),
+    do: diff_value(acc, Types.out_value(s, doc, it))
+
+  defp diff_item(_s, _doc, it, {:format, k, v}, hi, _lo, acc) do
+    if seen(hi, it) do
+      acc = diff_pack(acc)
+      %{acc | attrs: update_attrs(acc.attrs, k, v)}
+    else
+      acc
+    end
+  end
+
+  defp diff_item(_s, _doc, _it, _content, _hi, _lo, acc), do: acc
+
+  defp diff_change(it, hi, lo, acc) do
+    cond do
+      not seen(hi, it) -> %{diff_pack(acc) | ychange: {"removed", itm(it, :id)}}
+      lo == nil -> acc
+      not seen(lo, it) -> %{diff_pack(acc) | ychange: {"added", itm(it, :id)}}
+      acc.ychange != nil -> diff_pack(acc)
+      true -> acc
+    end
+  end
+
+  defp diff_value(acc, value) do
+    acc = diff_pack(acc)
+    %{acc | ops: [with_attrs(%{insert: value}, acc.attrs) | acc.ops]}
   end
 
   defp diff_pack(%{buf: []} = acc), do: acc
@@ -891,21 +864,16 @@ defmodule Yex.Pure.Text do
   defp gap_back(s, nil, _keys), do: s
 
   defp gap_back(s, it, keys) do
-    if visible?(it) do
-      s
-    else
-      {s, keys} =
-        case it do
-          itm(deleted: false, content: {:format, k, _}, id: id) ->
-            if k in keys,
-              do: {Store.delete(s, id), keys},
-              else: {s, [k | keys]}
+    left = itm(it, :left) && Store.item(s, itm(it, :left))
 
-          _ ->
-            {s, keys}
-        end
+    case it do
+      itm(deleted: false, content: {:format, k, _}, id: id) ->
+        if k in keys,
+          do: s |> Store.delete(id) |> gap_back(left, keys),
+          else: gap_back(s, left, [k | keys])
 
-      gap_back(s, itm(it, :left) && Store.item(s, itm(it, :left)), keys)
+      _ ->
+        if visible?(it), do: s, else: gap_back(s, left, keys)
     end
   end
 
@@ -971,24 +939,24 @@ defmodule Yex.Pure.Text do
         itm(deleted: false, content: {:format, k, v}) ->
           sv = Map.get(sa, k)
 
-          if Map.get(ef, k) != id or sv == v do
+          if Map.get(ef, k) != id or sv == v,
             # either overwritten or not needed: the attribute already held
-            s = Store.delete(s, id)
-
-            ca =
-              if not reached and Map.get(ca, k) == v and sv != v,
-                do: if(v == nil, do: Map.delete(ca, k), else: Map.put(ca, k, sv)),
-                else: ca
-
-            {s, ca}
-          else
-            {s, if(reached, do: ca, else: update_attrs(ca, k, v))}
-          end
+            do: {Store.delete(s, id), if(reached, do: ca, else: undo_attr(ca, k, v, sv))},
+            else: {s, if(reached, do: ca, else: update_attrs(ca, k, v))}
 
         _ ->
           {s, ca}
       end
 
     fmt_gap_clean(s, itm(it, :right), end_id, curr, reached, sa, ca, ef)
+  end
+
+  # the attributes without a format `k: v` that is gone; before it `k` was `old`
+  defp undo_attr(attrs, k, v, old) do
+    cond do
+      Map.get(attrs, k) != v or old == v -> attrs
+      v == nil -> Map.delete(attrs, k)
+      true -> Map.put(attrs, k, old)
+    end
   end
 end

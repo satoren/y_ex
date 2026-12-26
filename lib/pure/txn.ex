@@ -1,6 +1,7 @@
 defmodule Yex.Pure.Txn do
   @moduledoc false
   import Yex.Pure.Item
+  @compile {:inline, normalized: 1, collect: 2, wanted?: 3, merge_new: 5}
   alias Yex.Pure.{Store, Update, Events}
 
   def begin(%Store{} = s, origin, ref) do
@@ -36,7 +37,7 @@ defmodule Yex.Pure.Txn do
   defp commit(%Store{txn: nil} = s, _want_update), do: {s, nil}
 
   defp commit(%Store{txn: t} = s, want_update) do
-    ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
+    ds = normalized(t.ds)
     s = %{s | txn: %{t | ds: ds}}
     after_state = Store.public_sv(s)
 
@@ -49,68 +50,65 @@ defmodule Yex.Pure.Txn do
     # the kinds of subscription there are, looked up once
     kinds = sub_kinds(s.subs)
 
-    s =
-      cond do
-        quiet -> s
-        is_map_key(kinds, :observe) or is_map_key(kinds, :observe_deep) -> Events.emit(s)
-        true -> s
-      end
-
-    # like yrs: after the observers, formats that a remote change made redundant are
-    # deleted in this same transaction (the update and the undo manager see them).
-    # extra :no_format_cleanup turns it off (tests: the state the observers saw)
-    t = %{t | ds: ds}
-
-    {s, t, ds} =
-      if not t.local and not is_map_key(s.extra, :no_format_cleanup) and
-           fmt_changed?(s, t, quiet, after_state) do
-        s = Yex.Pure.Text.cleanup_formatting(s)
-        st = s.txn
-        ds = if st.ds == %{}, do: %{}, else: Store.normalize_ds(st.ds)
-        t = %{t | ds: ds, merge: st.merge}
-        {%{s | txn: %{st | ds: ds}}, t, ds}
-      else
-        {s, t, ds}
-      end
-
+    s = if wanted?(kinds, :observe, :observe_deep), do: Events.emit(s), else: s
+    {s, %{ds: ds} = t} = cleanup_formats(s, %{t | ds: ds}, quiet, after_state)
     s = if quiet, do: s, else: Yex.Pure.Undo.after_transaction(s)
 
-    # gc + merge
-    s = if s.skip_gc or ds == %{}, do: s, else: Store.gc_ds(s, ds)
-    s = merge_all(s, t, ds, after_state)
+    s = s |> collect(ds) |> merge_all(t, ds, after_state)
 
     # update messages, after gc and merge like yrs: what this transaction removed again
     # goes out as deleted content
     update =
-      if changed? and
-           (want_update or is_map_key(kinds, :update_v1) or is_map_key(kinds, :update_v2)) do
-        Update.encode_txn_update(s, t.before_state, ds, t.touched)
-      end
+      if changed? and (want_update or wanted?(kinds, :update_v1, :update_v2)),
+        do: Update.encode_txn_update(s, t.before_state, ds, t.touched)
 
     s = %{s | txn: nil}
 
-    s =
-      if changed? and not quiet do
-        cleanup = fn ->
-          %Yex.TransactionCleanupEvent{
-            before_state: t.before_state,
-            after_state: after_state,
-            delete_set: ds_to_public(ds)
-          }
-        end
-
-        s
-        |> notify_if(kinds, :transaction_cleanup, cleanup, t.origin)
-        |> notify_if(kinds, :update_v1, fn -> update end, t.origin)
-        |> notify_if(kinds, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
-      else
-        s
-      end
-
+    # (without subscriptions this does nothing)
+    s = if changed?, do: notify_committed(s, kinds, t, after_state, update), else: s
     s = Yex.Pure.Subdocs.after_commit(s, t)
     s = Store.compact_ds(s)
 
     {s, update}
+  end
+
+  defp collect(s, ds) when ds == %{} or s.skip_gc, do: s
+  defp collect(s, ds), do: Store.gc_ds(s, ds)
+
+  defp wanted?(kinds, a, b), do: is_map_key(kinds, a) or is_map_key(kinds, b)
+
+  defp normalized(ds) when ds == %{}, do: ds
+  defp normalized(ds), do: Store.normalize_ds(ds)
+
+  # like yrs: after the observers, formats that a remote change made redundant are
+  # deleted in this same transaction (the update and the undo manager see them).
+  # extra :no_format_cleanup turns it off (tests: the state the observers saw)
+  defp cleanup_formats(s, %{local: false} = t, quiet, after_state)
+       when not is_map_key(s.extra, :no_format_cleanup) do
+    if fmt_changed?(s, t, quiet, after_state) do
+      s = Yex.Pure.Text.cleanup_formatting(s)
+      ds = normalized(s.txn.ds)
+      {%{s | txn: %{s.txn | ds: ds}}, %{t | ds: ds, merge: s.txn.merge}}
+    else
+      {s, t}
+    end
+  end
+
+  defp cleanup_formats(s, t, _quiet, _after_state), do: {s, t}
+
+  defp notify_committed(s, kinds, t, after_state, update) do
+    cleanup = fn ->
+      %Yex.TransactionCleanupEvent{
+        before_state: t.before_state,
+        after_state: after_state,
+        delete_set: ds_to_public(t.ds)
+      }
+    end
+
+    s
+    |> notify_if(kinds, :transaction_cleanup, cleanup, t.origin)
+    |> notify_if(kinds, :update_v1, fn -> update end, t.origin)
+    |> notify_if(kinds, :update_v2, fn -> Yex.Pure.UpdateV2.from_v1(update) end, t.origin)
   end
 
   # whether a type that holds formats changed (yrs: `has_formatting` of a changed type)
@@ -183,16 +181,17 @@ defmodule Yex.Pure.Txn do
       # ranges inside this transaction's new structs are covered by the pass below
       before = Map.get(t.before_state, client, 0)
       fresh? = Map.get(after_state, client, 0) != before
-
-      Enum.reduce(ranges, s, fn
-        {k, _l}, s when fresh? and k > before ->
-          s
-
-        {k, l}, s ->
-          ids = Store.client_structs_between(s, client, k, k + l + 1)
-          Enum.reduce(Enum.reverse(ids), s, fn id, s -> Store.try_merge_left(s, id) end)
-      end)
+      Enum.reduce(ranges, s, &merge_deleted_range(&2, client, &1, fresh?, before))
     end)
+  end
+
+  defp merge_deleted_range(s, _client, {k, _l}, true, before) when k > before, do: s
+
+  defp merge_deleted_range(s, client, {k, l}, _fresh?, _before) do
+    s
+    |> Store.client_structs_between(client, k, k + l + 1)
+    |> Enum.reverse()
+    |> merge_left_each(s)
   end
 
   defp merge_all(s, t, ds, after_state) do
@@ -202,53 +201,45 @@ defmodule Yex.Pure.Txn do
       :maps.fold(
         fn client, _, s ->
           clock = Map.get(after_state, client, 0)
-          before = Map.get(t.before_state, client, 0)
-
-          if before == clock do
-            s
-          else
-            # only the new structs can merge: the one before them keeps its chances
-            # (its right neighbour by clock is unchanged). They usually start at
-            # `before` back to back.
-            case new_structs(s.items, client, before, clock, []) do
-              nil when ds == %{} ->
-                if only_extended?(s, client, before, clock) do
-                  # typing extended one struct in place (Store.extend_own): nothing new
-                  # to merge, and that struct's own merge chances did not change
-                  s
-                else
-                  merge_from(s, client, before)
-                end
-
-              nil ->
-                merge_from(s, client, before)
-
-              ids_desc ->
-                merge_left_each(ids_desc, s)
-            end
-          end
+          merge_new(s, client, Map.get(t.before_state, client, 0), clock, ds)
         end,
         s,
         t.touched
       )
 
-    Enum.reduce(t.merge, s, fn {c, k}, s ->
-      case Store.find_start(s, {c, k}) do
-        nil ->
-          s
+    Enum.reduce(t.merge, s, &merge_around(&2, &1))
+  end
 
-        start ->
-          it = Store.item(s, start)
-          {_, sk} = start
-          next = {c, sk + itm(it, :len)}
-          s = if Map.has_key?(s.items, next), do: Store.try_merge_left(s, next), else: s
+  defp merge_new(s, _client, clock, clock, _ds), do: s
 
-          case Store.find_start(s, {c, k}) do
-            nil -> s
-            st -> Store.try_merge_left(s, st)
-          end
-      end
-    end)
+  defp merge_new(s, client, before, clock, ds) do
+    # only the new structs can merge: the one before them keeps its chances (its right
+    # neighbour by clock is unchanged). They usually start at `before` back to back.
+    case new_structs(s.items, client, before, clock, []) do
+      nil ->
+        # typing extended one struct in place (Store.extend_own): nothing new to merge,
+        # and that struct's own merge chances did not change
+        if ds == %{} and only_extended?(s, client, before, clock),
+          do: s,
+          else: merge_from(s, client, before)
+
+      ids_desc ->
+        merge_left_each(ids_desc, s)
+    end
+  end
+
+  # tries the struct after the one at `id`, then that one
+  defp merge_around(s, id) do
+    case Store.find_start(s, id) do
+      nil ->
+        s
+
+      {c, sk} = start ->
+        next = {c, sk + itm(Store.item(s, start), :len)}
+        s = if is_map_key(s.items, next), do: Store.try_merge_left(s, next), else: s
+
+        Store.try_merge_left(s, start)
+    end
   end
 
   defp any_changed?(t, sv, after_state) do

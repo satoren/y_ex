@@ -65,20 +65,28 @@ defmodule Yex.Pure.EventDeltaTest do
   defp random_op do
     f = :rand.uniform()
     n = :rand.uniform(6)
-    attrs = Enum.random([%{"b" => true}, %{"b" => nil}, %{"i" => 1}, %{"b" => true, "i" => 2}])
 
     case :rand.uniform(14) do
-      k when k <= 3 -> {:text, f, {:insert, Enum.random(["ab", "x", "é", "😀z", "hello "])}}
-      4 -> {:text, f, {:insert, "B", attrs}}
-      k when k <= 6 -> {:text, f, {:delete, n}}
-      k when k <= 8 -> {:text, f, {:format, n, attrs}}
-      9 -> {:text, f, {:delta, [%{insert: "D", attributes: attrs}, %{retain: 2}, %{insert: "e"}]}}
+      k when k <= 9 -> {:text, f, random_text_op(k, n)}
       10 -> {:array, f, {:insert, Enum.take([1, "x", true], n)}}
       11 -> {:array, f, {:insert, nested()}}
       12 -> {:array, f, {:delete, n}}
       _ -> {:array, f, {:nested, n}}
     end
   end
+
+  defp random_text_op(k, _n) when k <= 3,
+    do: {:insert, Enum.random(["ab", "x", "é", "😀z", "hello "])}
+
+  defp random_text_op(4, _n), do: {:insert, "B", random_attrs()}
+  defp random_text_op(k, n) when k <= 6, do: {:delete, n}
+  defp random_text_op(k, n) when k <= 8, do: {:format, n, random_attrs()}
+
+  defp random_text_op(_k, _n),
+    do: {:delta, [%{insert: "D", attributes: random_attrs()}, %{retain: 2}, %{insert: "e"}]}
+
+  defp random_attrs,
+    do: Enum.random([%{"b" => true}, %{"b" => nil}, %{"i" => 1}, %{"b" => true, "i" => 2}])
 
   # nil when an offset fell inside a character so that the edit ran out of the text
   defp edit(doc, ops) do
@@ -92,6 +100,9 @@ defmodule Yex.Pure.EventDeltaTest do
     {events, doc}
   end
 
+  defp place(place, :text), do: place
+  defp place({at, _live}, :array), do: {at, nil}
+
   defp check_markers(%{store: s}, info) do
     for {bid, kind} <- [{{:root, "t"}, :text}, {{:root, "a"}, :array}],
         marks = Store.marks_list(s, bid),
@@ -99,9 +110,8 @@ defmodule Yex.Pure.EventDeltaTest do
       places = places(s, Store.branch(s, bid).start, kind, 0, %{}, %{})
 
       for {index, id, attrs} <- marks, is_map_key(s.items, id) do
-        {at, live} = places[id]
-        place = if kind == :text, do: {at, live}, else: {at, nil}
-        assert {index, attrs} == place, info <> ": marker at #{inspect(id)}"
+        assert {index, attrs} == place(places[id], kind),
+               info <> ": marker at #{inspect(id)}"
       end
     end
   end
