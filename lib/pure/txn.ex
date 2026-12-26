@@ -3,8 +3,6 @@ defmodule Yex.Pure.Txn do
   import Yex.Pure.Item
   alias Yex.Pure.{Store, Update, Events}
 
-  @no_cleanup MapSet.new()
-
   def begin(%Store{} = s, origin, ref) do
     %{
       s
@@ -20,7 +18,8 @@ defmodule Yex.Pure.Txn do
           # clients whose state or holes changed, see Store.touch/2
           touched: %{},
           merge: [],
-          format_cleanup: @no_cleanup,
+          # formats integrated (ids), see Text.cleanup_formatting/1
+          format_cleanup: [],
           subdocs_added: [],
           subdocs_removed: [],
           subdocs_loaded: [],
@@ -41,19 +40,6 @@ defmodule Yex.Pure.Txn do
     s = %{s | txn: %{t | ds: ds}}
     after_state = Store.public_sv(s)
 
-    # formatting cleanup can delete more: normalize again only then
-    {s, ds} =
-      if MapSet.size(t.format_cleanup) > 0 do
-        s = Yex.Pure.Text.cleanup_formatting(s)
-        t = s.txn
-        ds = if t.ds == %{}, do: %{}, else: Store.normalize_ds(t.ds)
-        {%{s | txn: %{t | ds: ds}}, ds}
-      else
-        {s, ds}
-      end
-
-    t = s.txn
-
     # only the touched clients can differ: comparing those beats comparing the whole maps
     # of a document with many clients
     changed? = ds != %{} or any_changed?(t, s.sv, after_state)
@@ -68,6 +54,23 @@ defmodule Yex.Pure.Txn do
         quiet -> s
         is_map_key(kinds, :observe) or is_map_key(kinds, :observe_deep) -> Events.emit(s)
         true -> s
+      end
+
+    # like yrs: after the observers, formats that a remote change made redundant are
+    # deleted in this same transaction (the update and the undo manager see them).
+    # extra :no_format_cleanup turns it off (tests: the state the observers saw)
+    t = %{t | ds: ds}
+
+    {s, t, ds} =
+      if not t.local and not is_map_key(s.extra, :no_format_cleanup) and
+           fmt_changed?(s, t, quiet, after_state) do
+        s = Yex.Pure.Text.cleanup_formatting(s)
+        st = s.txn
+        ds = if st.ds == %{}, do: %{}, else: Store.normalize_ds(st.ds)
+        t = %{t | ds: ds, merge: st.merge}
+        {%{s | txn: %{st | ds: ds}}, t, ds}
+      else
+        {s, t, ds}
       end
 
     s = if quiet, do: s, else: Yex.Pure.Undo.after_transaction(s)
@@ -108,6 +111,39 @@ defmodule Yex.Pure.Txn do
     s = Store.compact_ds(s)
 
     {s, update}
+  end
+
+  # whether a type that holds formats changed (yrs: `has_formatting` of a changed type)
+  defp fmt_changed?(s, t, false, _after) do
+    Enum.any?(t.changed, fn {bid, _} -> match?(%{^bid => %{fmt: true}}, s.branches) end)
+  end
+
+  # without observers or an undo manager the changed types are not kept: find them from
+  # the structs this transaction added and deleted, only in a document with formats
+  defp fmt_changed?(s, t, true, after_state) do
+    Enum.any?(s.branches, &match?({_, %{fmt: true}}, &1)) and
+      (Enum.any?(after_state, fn {c, stop} ->
+         fmt_parent_in?(s, t, c, Map.get(t.before_state, c, 0), stop)
+       end) or
+         Enum.any?(t.ds, fn {c, ranges} ->
+           Enum.any?(ranges, fn {k, l} -> fmt_parent_in?(s, t, c, k, k + l) end)
+         end))
+  end
+
+  defp fmt_parent_in?(_s, _t, _c, k, stop) when k >= stop, do: false
+
+  defp fmt_parent_in?(s, t, c, k, stop) do
+    case Store.find_start(s, {c, k}) do
+      nil ->
+        false
+
+      {_, sk} = id ->
+        it = Store.item(s, id)
+        p = itm(it, :parent)
+
+        (itm(it, :content) != {:gc} and match?(%{^p => %{fmt: true}}, s.branches) and
+           not Store.created_here?(s, t, p)) or fmt_parent_in?(s, t, c, sk + itm(it, :len), stop)
+    end
   end
 
   def ds_to_public(ds),

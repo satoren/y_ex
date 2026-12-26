@@ -206,11 +206,11 @@ defmodule Yex.Pure.Content do
     {a, b}
   end
 
-  @doc "UTF-8 bytes of the first `n` UTF-16 units (a split pair counts as U+FFFD)."
+  @doc "UTF-8 bytes of the first `n` UTF-16 units (a pair cut in two counts whole, as in yrs)."
   def bytes_for_units(s, n) do
     case byte_at16(s, n) do
       {:ok, b} -> min(b, byte_size(s))
-      {:mid, b} -> b + 3
+      {:mid, b} -> b + 4
     end
   end
 

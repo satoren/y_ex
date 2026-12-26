@@ -362,12 +362,22 @@ defmodule Yex.Pure.Text do
       raise ArgumentError, "Index out of bounds"
     end
 
-    # like yrs, formats around the gap are cleaned up only when formatting was active
-    # where the range starts (Yjs always cleans up)
-    if start != nil and start_attrs != %{} do
+    # Like yrs, formats around the gap are cleaned up only when the position knows its
+    # attributes: when formatting was active where a plain delete starts, and always in
+    # apply_delta (`fmt?`). Yjs always cleans up.
+    if start != nil and (start_attrs != %{} or Map.get(pos, :fmt?, false)) do
       # a probe marker: any delete in the branch drops the markers
       s = Store.put_marks(s, bid, [{-1, nil, nil}])
-      s = clean_format_gap(s, start, pos.right, start_attrs, pos.attrs)
+      {end_id, end_attrs} = advance_end(s, pos.right, pos.attrs)
+      s = clean_between(s, start, end_id, start_attrs, end_attrs)
+      # the attributes at the position are the ones past the formats that follow it
+      # (the position keeps its place: its attributes are no longer those there, so no
+      # marker is taken from it, see mark_start/3)
+      pos =
+        if end_attrs == pos.attrs,
+          do: pos,
+          else: Map.put(%{pos | attrs: end_attrs}, :moved_attrs, true)
+
       {s, pos, Store.marks_list(s, bid) != []}
     else
       {s, pos, true}
@@ -417,23 +427,18 @@ defmodule Yex.Pure.Text do
   defp take_len(s, bid, {dl, di}),
     do: Store.update_branch(s, bid, fn b -> %{b | len: b.len - dl, ilen: b.ilen - di} end)
 
-  defp clean_format_gap(s, start, end_id, start_attrs, end_attrs) do
-    {end_id, end_attrs} = advance_end(s, end_id, end_attrs)
-    clean_between(s, start, end_id, start_attrs, end_attrs)
-  end
-
   defp advance_end(_s, nil, attrs), do: {nil, attrs}
 
   defp advance_end(s, id, attrs) do
     it = Store.item(s, id)
 
-    # deleted units are passed over, as Yjs's cleanupFormattingGap does: whether their
-    # content is still there (kept for an undo manager) must not matter
+    # like yrs's clean_format_gap: text and embeds end the gap even when deleted, as long
+    # as the garbage collection left their content (Yjs passes over deleted ones)
     case itm(it, :content) do
-      {:string, _} when not itm(it, :deleted) ->
+      {:string, _} ->
         {id, attrs}
 
-      {:embed, _} when not itm(it, :deleted) ->
+      {:embed, _} ->
         {id, attrs}
 
       {:format, k, v} when not itm(it, :deleted) ->
@@ -478,6 +483,8 @@ defmodule Yex.Pure.Text do
   end
 
   # where an edit started: the next one is often near
+  defp mark_start(s, _bid, %{moved_attrs: true}), do: s
+
   defp mark_start(s, bid, pos), do: Store.mark_after(s, bid, pos.left, pos.index, pos.attrs, true)
 
   defp do_insert_format(s, bid, pos, len, attrs) do
@@ -576,7 +583,7 @@ defmodule Yex.Pure.Text do
 
   def apply_ops(s, bid, ops) do
     b = Store.branch(s, bid)
-    pos = %{left: nil, right: b.start, index: 0, attrs: %{}}
+    pos = %{left: nil, right: b.start, index: 0, attrs: %{}, fmt?: true}
 
     {s, _} =
       Enum.reduce(ops, {s, pos}, fn
@@ -592,7 +599,10 @@ defmodule Yex.Pure.Text do
         {:retain, n, attrs}, {s, pos} when attrs == %{} and n > 0 ->
           # passes over the text only: search markers know the way
           if pos.index + n <= length(s, bid),
-            do: find_position(s, bid, pos.index + n),
+            do:
+              s
+              |> find_position(bid, pos.index + n)
+              |> then(fn {s, p} -> {s, Map.put(p, :fmt?, true)} end),
             else: insert_format(s, bid, pos, n, attrs)
 
         {:retain, n, attrs}, {s, pos} ->
@@ -813,5 +823,172 @@ defmodule Yex.Pure.Text do
 
   # ------------------------------------------------------------------ remote formatting cleanup
 
-  def cleanup_formatting(s), do: s
+  #
+  # yrs's Transaction::cleanup_fmt: a type where a format was inserted is cleaned whole;
+  # around a deleted struct of another type that holds formats, repeated keys of the gap
+  # it leaves are removed ("contextless").
+  def cleanup_formatting(%Store{txn: t} = s) do
+    whole =
+      Enum.reduce(Map.get(t, :format_cleanup, []), MapSet.new(), fn id, acc ->
+        case s.items do
+          %{^id => itm(deleted: false, parent: p)} -> MapSet.put(acc, p)
+          _ -> acc
+        end
+      end)
+
+    {whole, gaps} =
+      t.ds
+      |> Enum.sort()
+      |> Enum.reduce({whole, []}, fn {c, ranges}, acc ->
+        Enum.reduce(ranges, acc, fn {k, l}, acc -> ds_walk(s, c, k, k + l, acc) end)
+      end)
+
+    s = gaps |> Enum.reverse() |> Enum.reduce(s, &cleanup_gap_contextless(&2, &1))
+    Enum.reduce(whole, s, &cleanup_text_fmt(&2, &1))
+  end
+
+  defp ds_walk(_s, _c, k, stop, acc) when k >= stop, do: acc
+
+  defp ds_walk(s, c, k, stop, {whole, gaps} = acc) do
+    case Store.find_start(s, {c, k}) do
+      nil ->
+        acc
+
+      {_, sk} = id ->
+        it = Store.item(s, id)
+        p = itm(it, :parent)
+
+        acc =
+          cond do
+            itm(it, :content) == {:gc} -> acc
+            MapSet.member?(whole, p) -> acc
+            not match?(%{^p => %{fmt: true}}, s.branches) -> acc
+            match?({:format, _, _}, itm(it, :content)) -> {MapSet.put(whole, p), gaps}
+            true -> {whole, [id | gaps]}
+          end
+
+        ds_walk(s, c, sk + itm(it, :len), stop, acc)
+    end
+  end
+
+  defp visible?(it), do: not itm(it, :deleted) and Store.countable?(it)
+
+  defp cleanup_gap_contextless(s, id) do
+    gap_back(s, gap_last(s, Store.item(s, id)), MapSet.new())
+  end
+
+  defp gap_last(s, it) do
+    case itm(it, :right) do
+      nil ->
+        it
+
+      r ->
+        r = Store.item(s, r)
+        if visible?(r), do: it, else: gap_last(s, r)
+    end
+  end
+
+  defp gap_back(s, nil, _keys), do: s
+
+  defp gap_back(s, it, keys) do
+    if visible?(it) do
+      s
+    else
+      {s, keys} =
+        case it do
+          itm(deleted: false, content: {:format, k, _}, id: id) ->
+            if MapSet.member?(keys, k),
+              do: {Store.delete(s, id), keys},
+              else: {s, MapSet.put(keys, k)}
+
+          _ ->
+            {s, keys}
+        end
+
+      gap_back(s, itm(it, :left) && Store.item(s, itm(it, :left)), keys)
+    end
+  end
+
+  defp cleanup_text_fmt(s, bid) do
+    case Store.branch(s, bid) do
+      nil -> s
+      b -> text_fmt_loop(s, b.start, b.start, %{}, %{})
+    end
+  end
+
+  defp text_fmt_loop(s, _start, nil, _sa, _ca), do: s
+
+  defp text_fmt_loop(s, start, e, sa, ca) do
+    it = Store.item(s, e)
+
+    {s, start, sa, ca} =
+      case it do
+        itm(deleted: true) ->
+          {s, start, sa, ca}
+
+        itm(content: {:format, k, v}) ->
+          {s, start, sa, update_attrs(ca, k, v)}
+
+        _ ->
+          {s, ca} = fmt_gap(s, start, e, sa, ca)
+          {s, e, ca, ca}
+      end
+
+    text_fmt_loop(s, start, itm(it, :right), sa, ca)
+  end
+
+  defp fmt_gap(s, start, curr, sa, ca) do
+    {end_id, end_fmts} = fmt_gap_end(s, start, %{})
+    fmt_gap_clean(s, start, end_id, curr, false, sa, ca, end_fmts)
+  end
+
+  defp fmt_gap_end(_s, nil, fmts), do: {nil, fmts}
+
+  defp fmt_gap_end(s, id, fmts) do
+    case Store.item(s, id) do
+      it when not itm(it, :deleted) and elem(itm(it, :content), 0) != :format ->
+        if Store.countable?(it),
+          do: {id, fmts},
+          else: fmt_gap_end(s, itm(it, :right), fmts)
+
+      itm(deleted: false, content: {:format, k, _}) = it ->
+        fmt_gap_end(s, itm(it, :right), Map.put(fmts, k, id))
+
+      it ->
+        fmt_gap_end(s, itm(it, :right), fmts)
+    end
+  end
+
+  defp fmt_gap_clean(s, id, id, _curr, _reached, _sa, ca, _ef), do: {s, ca}
+  defp fmt_gap_clean(s, nil, _end, _curr, _reached, _sa, ca, _ef), do: {s, ca}
+
+  defp fmt_gap_clean(s, id, end_id, curr, reached, sa, ca, ef) do
+    reached = reached or curr == id
+    it = Store.item(s, id)
+
+    {s, ca} =
+      case it do
+        itm(deleted: false, content: {:format, k, v}) ->
+          sv = Map.get(sa, k)
+
+          if Map.get(ef, k) != id or sv == v do
+            # either overwritten or not needed: the attribute already held
+            s = Store.delete(s, id)
+
+            ca =
+              if not reached and Map.get(ca, k) == v and sv != v,
+                do: if(v == nil, do: Map.delete(ca, k), else: Map.put(ca, k, sv)),
+                else: ca
+
+            {s, ca}
+          else
+            {s, if(reached, do: ca, else: update_attrs(ca, k, v))}
+          end
+
+        _ ->
+          {s, ca}
+      end
+
+    fmt_gap_clean(s, itm(it, :right), end_id, curr, reached, sa, ca, ef)
+  end
 end

@@ -123,7 +123,12 @@ defmodule Yex.Pure.Sticky do
         else
           case follow_redone(s, id) do
             nil ->
-              :error
+              # yrs's undo manager keeps what it tracks in the document: a position in a
+              # deleted type then still resolves, to its start
+              case kept(s, id) do
+                itm(parent: {:item, _}) -> {:ok, %{index: 0, assoc: assoc}}
+                _ -> :error
+              end
 
             {it, start} ->
               case itm(it, :parent) do
@@ -176,7 +181,11 @@ defmodule Yex.Pure.Sticky do
               {:ok, %{index: index, assoc: assoc}}
 
             _ ->
-              :error
+              # (as above) a deleted type that an undo manager keeps: it is empty
+              case kept(s, id) do
+                itm(content: {:type, _, _}) -> {:ok, %{index: 0, assoc: assoc}}
+                _ -> :error
+              end
           end
         end
 
@@ -212,6 +221,20 @@ defmodule Yex.Pure.Sticky do
     left_len(s, itm(it, :left), acc)
   end
 
+  # the struct holding `id` as an undo manager saved it (Yex.Pure.Undo), or nil
+  defp kept(s, {c, k}) do
+    s
+    |> Yex.Pure.Undo.managers()
+    |> Map.values()
+    |> Enum.flat_map(fn um -> um.undo ++ um.redo end)
+    |> Enum.find_value(fn item ->
+      Enum.find_value(item.saved.items, fn
+        {{^c, sk}, it} -> if sk <= k and k < sk + itm(it, :len), do: it
+        _ -> nil
+      end)
+    end)
+  end
+
   # {item, offset within the item} following redone links, or nil for gc'd structs
   defp follow_redone(s, {_c, k} = id) do
     case Store.find_start(s, id) do
@@ -225,8 +248,8 @@ defmodule Yex.Pure.Sticky do
           itm(it, :content) == {:gc} ->
             nil
 
-          itm(it, :redone) != nil ->
-            follow_redone(s, (fn {rc, rk} -> {rc, rk + (k - sk)} end).(itm(it, :redone)))
+          Store.redone(s, it) != nil ->
+            follow_redone(s, (fn {rc, rk} -> {rc, rk + (k - sk)} end).(Store.redone(s, it)))
 
           true ->
             {it, k - sk}

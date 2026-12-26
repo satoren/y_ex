@@ -798,7 +798,9 @@ defmodule Yex.Pure.Store do
         deleted: true
       )
 
-    {add_struct(s, gc), itm(it, :id)}
+    # like yrs's integrate_gc: the transaction counts it as deleted (its update says so)
+    {c, k} = itm(it, :id)
+    {s |> add_struct(gc) |> add_to_ds(c, k, itm(it, :len)), itm(it, :id)}
   end
 
   # A list struct that goes exactly where its left and right neighbours say (no
@@ -1101,16 +1103,59 @@ defmodule Yex.Pure.Store do
     update_item(s, {c, k}, &itm(&1, deleted: true))
   end
 
-  defp integrate_content(s, itm(content: {:format, _, _}, parent: p)) do
+  # like yrs's `has_formatting`: a type that ever held a format is cleaned up after remote
+  # changes (Text.cleanup_formatting/1)
+  defp integrate_content(s, itm(content: {:format, _, _}, parent: p, id: id)) do
+    s =
+      case s.branches do
+        %{^p => %{fmt: true}} -> s
+        %{^p => b} -> put_branch(s, p, Map.put(b, :fmt, true))
+        _ -> s
+      end
+
     case s.txn do
       nil -> s
-      t -> %{s | txn: %{t | format_cleanup: MapSet.put(t.format_cleanup, p)}}
+      t -> %{s | txn: %{t | format_cleanup: [id | t.format_cleanup]}}
     end
   end
 
   defp integrate_content(s, _), do: s
 
   def update_item(s, id, fun), do: put_item(s, fun.(item(s, id)))
+
+  @doc """
+  The struct a redo made of `it`, or nil. yrs keeps that link on the struct, which its
+  undo manager keeps from the garbage collection; here the collection may take the
+  struct, so the links are also kept aside (extra :redone, client => [{clock, len, id}]).
+  """
+  def redone(s, it) do
+    case itm(it, :redone) do
+      nil -> linked_redone(s, itm(it, :id))
+      r -> r
+    end
+  end
+
+  defp linked_redone(%{extra: %{redone: links}}, {c, k}) do
+    case links do
+      %{^c => l} ->
+        Enum.find_value(l, fn {ek, elen, {rc, rk}} ->
+          if ek <= k and k < ek + elen, do: {rc, rk + k - ek}
+        end)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp linked_redone(_s, _id), do: nil
+
+  def put_redone(s, it, rid) do
+    {c, k} = itm(it, :id)
+    s = put_item(s, itm(it, redone: rid))
+    links = Map.get(s.extra, :redone, %{})
+    links = Map.update(links, c, [{k, itm(it, :len), rid}], &[{k, itm(it, :len), rid} | &1])
+    %{s | extra: Map.put(s.extra, :redone, links)}
+  end
 
   # ---------------------------------------------------------------- delete
 
@@ -1203,20 +1248,8 @@ defmodule Yex.Pure.Store do
       do: s
 
   def add_changed(%{txn: t} = s, parent, sub) do
-    b = branch(s, parent)
-
     # Only record if the parent was not created in this transaction
-    created_here =
-      case b && b.item do
-        nil ->
-          false
-
-        {c, k} = pid ->
-          k >= Map.get(t.before_state, c, 0) or
-            (find_start(s, pid) && itm(item(s, find_start(s, pid)), :deleted))
-      end
-
-    if created_here do
+    if created_here?(s, t, parent) do
       s
     else
       %{
@@ -1226,6 +1259,18 @@ defmodule Yex.Pure.Store do
             | changed: Map.update(t.changed, parent, MapSet.new([sub]), &MapSet.put(&1, sub))
           }
       }
+    end
+  end
+
+  @doc "Whether the type `bid` was created (or its item deleted) in transaction `t`."
+  def created_here?(s, t, bid) do
+    case branch(s, bid) do
+      %{item: {c, k} = pid} ->
+        (k >= Map.get(t.before_state, c, 0) or
+           (find_start(s, pid) && itm(item(s, find_start(s, pid)), :deleted))) || false
+
+      _ ->
+        false
     end
   end
 

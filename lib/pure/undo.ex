@@ -111,7 +111,10 @@ defmodule Yex.Pure.Undo do
 
         s =
           Store.iterate_range(s, client, clock, len, fn s, it ->
-            unless gc?(it), do: Process.put(ref, [itm(it, :id) | Process.get(ref)])
+            # (a collected struct counts when a redo made something of it, as yrs keeps it)
+            if not gc?(it) or Store.redone(s, it) != nil,
+              do: Process.put(ref, [itm(it, :id) | Process.get(ref)])
+
             s
           end)
 
@@ -354,7 +357,7 @@ defmodule Yex.Pure.Undo do
         it = Store.item(s, id)
 
         res =
-          if itm(it, :redone) != nil do
+          if Store.redone(s, it) != nil do
             case follow_redone(s, itm(it, :id)) do
               nil -> nil
               {s, rid} -> {s, Store.item(s, rid)}
@@ -388,6 +391,7 @@ defmodule Yex.Pure.Undo do
             in_scope?(s, um, it) and not Store.ds_contains?(item.insertions, id)
           end)
           |> Enum.uniq()
+          |> redo_order(s)
 
         redo_set = MapSet.new(to_redo)
 
@@ -407,6 +411,12 @@ defmodule Yex.Pure.Undo do
     end
   end
 
+  # yrs takes the items of one step in the order of a HashSet of pointers, which changes
+  # from run to run: the order decides the clocks of what comes back. Tests comparing with
+  # yrs put a function here to follow the order a recorded run took.
+  defp redo_order(ids, %{extra: %{redo_order: f}} = s), do: f.(s, ids)
+  defp redo_order(ids, _s), do: ids
+
   defp follow_redone(s, {c, k} = id) do
     case Store.find_start(s, id) do
       nil ->
@@ -415,7 +425,7 @@ defmodule Yex.Pure.Undo do
       {_, sk} = start ->
         it = Store.item(s, start)
 
-        case itm(it, :redone) do
+        case Store.redone(s, it) do
           nil ->
             {s, rid} = Store.clean_start(s, {c, k})
             {s, rid}
@@ -445,8 +455,8 @@ defmodule Yex.Pure.Undo do
   defp redo_item(s, id, redo_set, items_to_delete, s1, s2) do
     it = Store.item(s, id)
 
-    if itm(it, :redone) != nil do
-      case clean_start_opt(s, itm(it, :redone)) do
+    if Store.redone(s, it) != nil do
+      case clean_start_opt(s, Store.redone(s, it)) do
         nil -> {s, nil}
         {s, rid} -> {s, rid}
       end
@@ -463,7 +473,7 @@ defmodule Yex.Pure.Undo do
 
           redone_ok =
             cond do
-              itm(p, :redone) != nil ->
+              Store.redone(s, p) != nil ->
                 {s, :ok}
 
               not MapSet.member?(redo_set, parent_block) ->
@@ -511,7 +521,7 @@ defmodule Yex.Pure.Undo do
   end
 
   defp follow_parent(s, pid) do
-    case itm(Store.item(s, pid), :redone) do
+    case Store.redone(s, Store.item(s, pid)) do
       nil ->
         {s, pid}
 
@@ -570,7 +580,7 @@ defmodule Yex.Pure.Undo do
       rid ->
         lr = Store.item(s, rid)
 
-        if itm(lr, :redone) != nil or Store.ds_contains?(items_to_delete, rid) or
+        if Store.redone(s, lr) != nil or Store.ds_contains?(items_to_delete, rid) or
              stack_deleted?(s1, rid) or
              stack_deleted?(s2, rid) do
           {s, nl} = chase_redone_keep(s, rid)
@@ -583,7 +593,7 @@ defmodule Yex.Pure.Undo do
 
   # like chase_redone, but stops at the last found item when an id is missing
   defp chase_redone_keep(s, id) do
-    case itm(Store.item(s, id), :redone) do
+    case Store.redone(s, Store.item(s, id)) do
       nil ->
         {s, id}
 
@@ -619,7 +629,7 @@ defmodule Yex.Pure.Undo do
     if parent_item_of(s, id) != pb do
       it = Store.item(s, id)
 
-      case itm(it, :redone) do
+      case Store.redone(s, it) do
         nil ->
           {s, nil}
 
@@ -651,7 +661,7 @@ defmodule Yex.Pure.Undo do
         itm(it, :len)
       )
 
-    s = Store.put_item(s, itm(Store.item(s, itm(it, :id)), redone: next_id))
+    s = Store.put_redone(s, Store.item(s, itm(it, :id)), next_id)
     {s, nid} = Store.integrate(s, new)
     {s, nid}
   end

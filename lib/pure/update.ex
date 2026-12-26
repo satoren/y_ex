@@ -861,7 +861,8 @@ defmodule Yex.Pure.Update do
 
   defp integrate_struct(s, %{kind: :gc, id: {c, k}, len: len}, offset) do
     it = Store.new_item({c, k + offset}, nil, nil, nil, nil, nil, nil, {:gc}, len - offset)
-    Store.add_struct(s, itm(it, deleted: true))
+    # like yrs, the range counts as deleted by this transaction (its update carries it)
+    s |> Store.add_struct(itm(it, deleted: true)) |> Store.add_to_ds(c, k + offset, len - offset)
   end
 
   defp integrate_struct(s, st, offset) do

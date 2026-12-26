@@ -111,7 +111,11 @@ defmodule Yex.ChangesTest do
              Yex.Pure.Changes.deleted_since_full(old.store, new.store),
            info
 
-    # the update brings a copy of old to new
+    check_diff(old, new, info)
+  end
+
+  # the update brings a copy of old to new
+  defp check_diff(old, new, info) do
     case LocalDoc.diff(old, new) do
       nil ->
         assert LocalDoc.encode_state_vector(old) ==
@@ -159,7 +163,12 @@ defmodule Yex.ChangesTest do
               sv = LocalDoc.encode_state_vector(old)
               {:ok, u} = LocalDoc.encode_state_as_update(other, sv)
               {:ok, d} = LocalDoc.apply_update(old, u)
-              d
+
+              # like yrs, the formats that a remote change made redundant are removed after
+              # the observers ran: the events are those of the state before that
+              quiet = put_in(old.store.extra[:no_format_cleanup], true)
+              {:ok, seen} = LocalDoc.apply_update(quiet, u)
+              {d, seen}
             else
               edit(old, for(_ <- 1..:rand.uniform(4), do: random_op()))
             end
@@ -167,6 +176,19 @@ defmodule Yex.ChangesTest do
           case new do
             nil ->
               docs
+
+            {new, seen} ->
+              {new, events} = take(new)
+
+              check(
+                old,
+                %{seen | store: %{seen.store | extra: old.store.extra}},
+                events,
+                "seed #{seed} step #{step}"
+              )
+
+              check_diff(old, new, "seed #{seed} step #{step}")
+              List.replace_at(docs, k, new)
 
             new ->
               {new, events} = take(new)

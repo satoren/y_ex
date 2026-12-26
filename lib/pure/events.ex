@@ -628,9 +628,9 @@ defmodule Yex.Pure.Events do
             cond do
               adds?(t, it) ->
                 if not deletes?(t, it) do
-                  cur = Map.get(st.cur, key)
-
-                  if cur != value do
+                  # like yrs: an added null format always counts (its current value is
+                  # looked up as "absent", which is not "null")
+                  if value == nil or Map.get(st.cur, key) != value do
                     st = if st.action == :retain, do: add_op(s, st), else: st
 
                     if value == Map.get(st.old, key),
