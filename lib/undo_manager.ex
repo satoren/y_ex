@@ -167,7 +167,7 @@ defmodule Yex.UndoManager do
   defstruct [:reference, :doc]
 
   @type t :: %__MODULE__{
-          reference: reference(),
+          reference: term(),
           doc: Yex.Doc.t()
         }
 

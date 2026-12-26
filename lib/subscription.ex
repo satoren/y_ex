@@ -30,7 +30,7 @@ defmodule Yex.Subscription do
   require Yex.Doc
 
   @type t :: %__MODULE__{
-          reference: reference(),
+          reference: term(),
           doc: Yex.Doc.t()
         }
 

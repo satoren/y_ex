@@ -18,7 +18,7 @@ defmodule Yex.XmlFragment do
 
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: reference()
+          reference: term()
         }
 
   @u32_max 2 ** 32 - 1

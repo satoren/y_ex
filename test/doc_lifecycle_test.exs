@@ -275,34 +275,33 @@ defmodule Yex.DocLifecycleTest do
       assert loaded.reference == live.reference
     end
 
-    # yrs 0.28 Doc::destroy reports the replacement copy as removed (yjs reports the
-    # destroyed doc) and then destroys the copy at commit, leaving a second copy in the
-    # item. These assertions pin that; they flip when yrs is fixed.
-    test "pins yrs 0.28 bookkeeping after destroying a subdoc" do
+    # Like yjs: destroying a subdoc reports the destroyed doc as removed and the
+    # replacement copy as added, and the copy left in the item stays usable.
+    test "destroying a subdoc leaves a usable replacement in its item" do
       {parent, folder, sub} = parent_with_subdoc()
       {:ok, _} = Doc.monitor_subdocs(parent)
 
       :ok = Doc.destroy(sub)
-      assert_receive {:subdocs, %{added: [added]}, _, _}
+      assert_receive {:subdocs, %{added: [added], removed: [removed]}, _, _}
+      assert removed.reference == sub.reference
 
       live = Map.fetch!(folder, "a")
-      assert added.reference != live.reference
-      # The doc handed out in `added` is destroyed already: loading it does nothing.
+      assert added.reference == live.reference
+      # The doc handed out in `added` is the live copy: loading it is reported.
       :ok = Doc.load(added)
-      refute_receive {:subdocs, _, _, _}, 10
+      assert_receive {:subdocs, %{loaded: [loaded]}, _, _}
+      assert loaded.reference == live.reference
 
-      # The parent still lists the destroyed doc, not the live copy, and listing it
-      # replaces the cached resource for the guid.
+      # The parent lists the live copy, and listing it keeps the cached resource.
       assert [listed] = Doc.subdocs(parent)
       assert Doc.guid(listed) == "sub"
-      assert listed.reference != live.reference
-      assert Map.fetch!(folder, "a").reference != live.reference
+      assert listed.reference == live.reference
+      assert Map.fetch!(folder, "a").reference == live.reference
 
-      # Destroying the parent does not reach the live copy.
-      live = Map.fetch!(folder, "a")
+      # Destroying the parent destroys the live copy too.
       {:ok, _} = Doc.monitor_destroy(live)
       :ok = Doc.destroy(parent)
-      refute_received {:destroy, ^live}
+      assert_receive {:destroy, ^live}
     end
 
     test "destroying a doc removed from its parent sends nothing" do
@@ -519,7 +518,7 @@ defmodule Yex.DocLifecycleTest do
       assert [_] = Doc.subdocs(parent)
     end
 
-    test "listing a destroyed subdoc evicts the cached replacement" do
+    test "listing after destroying a subdoc keeps the cached replacement" do
       {parent, folder, sub} = parent_with_subdoc()
       :ok = Doc.destroy(sub)
       live = Map.fetch!(folder, "a")
@@ -527,7 +526,8 @@ defmodule Yex.DocLifecycleTest do
 
       assert [listed] = Doc.subdocs(parent)
       assert Doc.guid(listed) == "sub"
-      assert Map.fetch!(folder, "a").reference != live.reference
+      assert listed.reference == live.reference
+      assert Map.fetch!(folder, "a").reference == live.reference
     end
 
     test "works through a worker process" do

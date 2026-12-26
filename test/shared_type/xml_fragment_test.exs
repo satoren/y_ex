@@ -664,11 +664,16 @@ defmodule YexXmlFragmentTest do
       assert 3 == XmlFragment.length(Doc.get_xml_fragment(doc2, "xml"))
     end
 
-    # yrs 0.28 decodes the XmlHook type ref without the hook name that yjs writes
-    # after it, so the whole update is rejected. If this starts failing, yrs fixed it.
-    test "an update holding a yjs XmlHook is rejected by yrs" do
-      assert {:error, {:encoding_exception, _}} =
-               Yex.apply_update_v1(Doc.new(), @hook_child_update)
+    test "a yjs XmlHook survives an update round trip" do
+      doc = Doc.new()
+      :ok = Yex.apply_update_v1(doc, @hook_child_update)
+      assert 3 == XmlFragment.length(Doc.get_xml_fragment(doc, "xml"))
+      assert {:ok, @hook_child_update} == Yex.encode_state_as_update_v1(doc)
+
+      {:ok, v2} = Yex.encode_state_as_update_v2(doc)
+      doc2 = Doc.new()
+      :ok = Yex.apply_update_v2(doc2, v2)
+      assert {:ok, @hook_child_update} == Yex.encode_state_as_update_v1(doc2)
     end
   end
 end

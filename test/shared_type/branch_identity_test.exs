@@ -333,9 +333,9 @@ defmodule Yex.BranchIdentityTest do
 
     test "a nested type Yex has no struct for is unsupported" do
       # v1 update by client 1 at clock 0: root map "m" sets key "h" to a Y.XmlHook
-      # (type ref 5), encoded as yrs writes it.
+      # (type ref 5) with the hook name "k".
       doc = Doc.new()
-      :ok = Yex.apply_update(doc, <<1, 1, 1, 0, 0x27, 1, 1, "m", 1, "h", 5, 0>>)
+      :ok = Yex.apply_update(doc, <<1, 1, 1, 0, 0x27, 1, 1, "m", 1, "h", 5, 1, "k", 0>>)
       assert {:ok, %{__struct__: Yex.UndefinedRef}} = Map.fetch(Doc.get_map(doc, "m"), "h")
 
       assert SharedType.resolve(doc, {:nested, 1, 0}) == {:error, :unsupported}
@@ -357,7 +357,7 @@ defmodule Yex.BranchIdentityTest do
       assert SharedType.resolve(doc_b, id) == {:error, :not_found}
     end
 
-    test "a type integrated past a gap, then deleted and collected, is not found until the gap fills" do
+    test "a type created and deleted past a gap is not found until the gap fills" do
       doc_a = doc_with_client(1)
       text = Doc.get_text(doc_a, "t")
       map = Doc.get_map(doc_a, "m")
@@ -375,8 +375,8 @@ defmodule Yex.BranchIdentityTest do
       {:ok, merged} = Yex.merge_updates([first, last])
       doc_b = Doc.new()
       :ok = Yex.apply_update(doc_b, merged)
-      # Nothing is pending: clock 2 and its deletion were integrated past the gap.
-      assert Yex.get_pending_update(doc_b) == {:ok, nil}
+      # clock 2 and its deletion wait for clock 1
+      assert {:ok, <<_::binary>>} = Yex.get_pending_update(doc_b)
       assert SharedType.resolve(doc_b, id) == {:error, :not_found}
 
       sync(doc_a, doc_b)
