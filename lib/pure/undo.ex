@@ -393,7 +393,11 @@ defmodule Yex.Pure.Undo do
   Undoes `item` (`%{insertions: ds, deletions: ds}`) for the types under `scope` (a
   MapSet of branch ids) inside the open transaction: `{performed?, s}`. Yex.Pure.Revert.
   """
-  def process_item(s, scope, item), do: try_process(s, %{scope: scope}, item, [], [])
+  def process_item(s, scope, item, s1 \\ [], s2 \\ []),
+    do: try_process(s, %{scope: scope}, item, s1, s2)
+
+  @doc "The types the open transaction changed, with their ancestors."
+  def changed_types(s), do: changed_parent_types(s, s.txn)
 
   defp try_process(s, um, item, s1, s2) do
     {s, ins_ids} = collect_split(s, item.insertions)

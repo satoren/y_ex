@@ -425,11 +425,13 @@ defmodule Yex.Pure.Text do
   defp advance_end(s, id, attrs) do
     it = Store.item(s, id)
 
+    # deleted units are passed over, as Yjs's cleanupFormattingGap does: whether their
+    # content is still there (kept for an undo manager) must not matter
     case itm(it, :content) do
-      {:string, _} ->
+      {:string, _} when not itm(it, :deleted) ->
         {id, attrs}
 
-      {:embed, _} ->
+      {:embed, _} when not itm(it, :deleted) ->
         {id, attrs}
 
       {:format, k, v} when not itm(it, :deleted) ->

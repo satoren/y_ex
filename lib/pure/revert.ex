@@ -1,15 +1,19 @@
 defmodule Yex.Pure.Revert do
   @moduledoc false
-  # Undoes what changed from `old` to `new` in `current`, a later state of the document
-  # that may hold other changes too: the structs added since `old` are deleted again and
-  # those deleted since are recreated, as an undo manager's stack item would be
-  # (Yex.Pure.Undo). Undo keeps deleted content from the garbage collection while an
-  # item may still be undone; here `old` still has it, so it is put back first.
+  # A change between two states of a document as an undo manager's stack item
+  # (Yex.Pure.Undo): the clock ranges it added and deleted, plus the structs it deleted
+  # as they were before (`saved`), since the garbage collection takes their content from
+  # the document at commit while an undo manager marks them to keep. Undoing it in a later
+  # state puts that back first, then runs the undo manager's stack item processing.
   import Yex.Pure.Item
   alias Yex.Pure.{Changes, Content, Store, Txn, Undo}
 
-  def revert(current, old, new, origin) do
-    ds = Changes.deleted_since(old, new)
+  @doc """
+  The change from `old` to `new`: `%{insertions: ds, deletions: ds, saved: saved}`, nil
+  when nothing changed. With `scope` (branch ids), also nil when no type under it changed.
+  """
+  def capture(old, new, scope \\ nil) do
+    deletions = Changes.deleted_since(old, new)
 
     insertions =
       for {c, k} <- new.sv,
@@ -18,37 +22,223 @@ defmodule Yex.Pure.Revert do
           into: %{},
           do: {c, [{from, k - from}]}
 
-    if ds == %{} and insertions == %{} do
-      {false, current}
-    else
-      s = restore(current, old, ds)
-      scope = for {{:root, _} = bid, _} <- s.branches, into: MapSet.new(), do: bid
-
-      s = Txn.begin(s, origin, make_ref())
-      {performed, s} = Undo.process_item(s, scope, %{insertions: insertions, deletions: ds})
-      s = Txn.commit(s)
-
-      # what was put back and stayed deleted goes again
-      s = if s.skip_gc, do: s, else: Store.gc_ds(s, ds)
-      {performed, s}
+    cond do
+      deletions == %{} and insertions == %{} -> nil
+      scope != nil and not in_scope?(old, new, scope) -> nil
+      true -> %{insertions: insertions, deletions: deletions, saved: save(old, deletions)}
     end
   end
 
-  # the structs deleted since `old`, cut where `old`'s are and with the content and links
-  # they had there
-  defp restore(s, old, ds) do
-    cuts =
-      for {c, ranges} <- ds,
-          {k, l} <- ranges,
-          cut <-
-            [{c, k}, {c, k + l}] ++
-              for({_, ok} <- Store.client_structs_between(old, c, k, k + l), do: {c, ok}),
-          do: cut
+  defp in_scope?(old, new, scope) do
+    case Changes.view(old, new) do
+      nil -> false
+      s -> Enum.any?(Undo.changed_types(s), &MapSet.member?(scope, &1))
+    end
+  end
 
-    s = Enum.reduce(cuts, s, fn {c, k}, s -> cut(s, c, k) end)
+  # the structs of `old` in the deleted ranges, cut to them, and the branches of types
+  # among them
+  defp save(old, ds) do
+    for {c, ranges} <- ds,
+        {k, l} <- ranges,
+        {_, ok} = oid <- Store.client_structs_between(old, c, k, k + l),
+        reduce: %{items: %{}, branches: %{}} do
+      acc ->
+        it = Store.item(old, oid)
+        olen = itm(it, :len)
+        from = max(k, ok)
+        to = min(k + l, ok + olen)
 
-    for {c, ranges} <- ds, {k, l} <- ranges, reduce: s do
-      s -> restore_range(s, old, c, k, k + l)
+        content =
+          case itm(it, :content) do
+            c when from == ok and to == ok + olen -> c
+            c -> c |> Content.split(from - ok) |> elem(1) |> Content.split(to - from) |> elem(0)
+          end
+
+        it = itm(it, id: {c, from}, len: to - from, content: content)
+        acc = %{acc | items: Map.put(acc.items, {c, from}, it)}
+
+        case {content, Map.get(old.branches, {:item, {c, from}})} do
+          {{:type, _, _}, b} when b != nil ->
+            %{acc | branches: Map.put(acc.branches, {:item, {c, from}}, b)}
+
+          _ ->
+            acc
+        end
+    end
+  end
+
+  @doc "Merges two captured changes, the later second."
+  def merge(a, b) do
+    %{
+      insertions: merge_ds(a.insertions, b.insertions),
+      deletions: merge_ds(a.deletions, b.deletions),
+      saved: %{
+        items: Map.merge(a.saved.items, b.saved.items),
+        branches: Map.merge(a.saved.branches, b.saved.branches)
+      }
+    }
+  end
+
+  defp merge_ds(a, b), do: Map.merge(a, b, fn _, x, y -> x ++ y end) |> Store.normalize_ds()
+
+  @doc """
+  Undoes `item` in `s` for the types under `scope` (all roots when nil) in a transaction
+  with `origin`; `s1` and `s2` are the other items of its stack and of the opposite one.
+  Returns `{performed?, s}`.
+  """
+  def undo_item(s, item, origin, scope \\ nil, s1 \\ [], s2 \\ []) do
+    s = restore(s, item.saved, item.deletions)
+    scope = scope || for {{:root, _} = bid, _} <- s.branches, into: MapSet.new(), do: bid
+    s = Txn.begin(s, origin, make_ref())
+
+    {performed, s} =
+      Undo.process_item(s, scope, Map.take(item, [:insertions, :deletions]), s1, s2)
+
+    s = Txn.commit(s)
+
+    # what was put back and stayed deleted goes again
+    s = if s.skip_gc, do: s, else: Store.gc_ds(s, item.deletions)
+    {performed, s}
+  end
+
+  def revert(current, old, new, origin) do
+    case capture(old, new) do
+      nil -> {false, current}
+      item -> undo_item(current, item, origin)
+    end
+  end
+
+  # The document may have merged or split the deleted structs since they were saved: a
+  # struct gets the content of the saved pieces it covers. Where two of those pieces cannot
+  # merge (a string and a format, once both deleted, merge as plain deletions), it is cut
+  # in two, as the structs of a document that kept the content would be.
+  defp restore(s, saved, ds) do
+    s =
+      Enum.reduce(for({c, r} <- ds, {k, l} <- r, cut <- [{c, k}, {c, k + l}], do: cut), s, fn {c,
+                                                                                               k},
+                                                                                              s ->
+        cut(s, c, k)
+      end)
+
+    by_client = Enum.group_by(Map.values(saved.items), fn o -> elem(itm(o, :id), 0) end)
+
+    s =
+      for {c, ranges} <- ds, {k, l} <- ranges, reduce: s do
+        s -> restore_range(s, Enum.sort_by(Map.get(by_client, c, []), &itm(&1, :id)), c, k, k + l)
+      end
+
+    # a deleted type lost its branch to the garbage collection too
+    %{s | branches: Map.merge(saved.branches, s.branches)}
+  end
+
+  defp restore_range(s, _saved, _c, k, stop) when k >= stop, do: s
+
+  defp restore_range(s, saved, c, k, stop) do
+    case Store.find_start(s, {c, k}) do
+      {_, ^k} = id ->
+        it = Store.item(s, id)
+        len = itm(it, :len)
+
+        if itm(it, :content) in [{:deleted}, {:gc}] do
+          case pieces(saved, k, k + len) do
+            [] ->
+              restore_range(s, saved, c, k + len, stop)
+
+            [{pk, _, _} | _] = ps ->
+              # restore up to the first piece that cannot join the one before
+              {group, rest} = take_mergeable(ps, itm(it, :content) == {:gc})
+
+              {gstart, gstop} =
+                {elem(hd(group), 0),
+                 elem(List.last(group), 0) + Content.len(elem(List.last(group), 1))}
+
+              s = if pk > k, do: cut(s, c, pk), else: s
+              s = if gstop < k + len, do: cut(s, c, gstop), else: s
+              s = put_saved(s, Store.item(s, {c, gstart}), group)
+              next = if rest == [], do: k + len, else: gstop
+              restore_range(s, saved, c, max(next, gstart + 1), stop)
+          end
+        else
+          restore_range(s, saved, c, k + len, stop)
+        end
+
+      _ ->
+        s
+    end
+  end
+
+  # the saved content over [from, to): {start, content, saved item} slices in clock order
+  defp pieces(saved, from, to) do
+    for o <- saved,
+        {_, ok} = itm(o, :id),
+        olen = itm(o, :len),
+        ok < to and ok + olen > from do
+      a = max(from, ok)
+      b = min(to, ok + olen)
+      content = itm(o, :content)
+      content = if a > ok, do: content |> Content.split(a - ok) |> elem(1), else: content
+      content = if b < ok + olen, do: content |> Content.split(b - a) |> elem(0), else: content
+      {a, content, o}
+    end
+  end
+
+  defp take_mergeable([first | rest], gc?), do: take_mergeable(rest, [first], gc?)
+
+  defp take_mergeable([{_, c, o} = p | rest], [{_, pc, po} | _] = acc, gc?) do
+    if joins?(po, pc, o, c, gc?),
+      do: take_mergeable(rest, [p | acc], gc?),
+      else: {Enum.reverse(acc), [p | rest]}
+  end
+
+  defp take_mergeable([], acc, _gc?), do: {Enum.reverse(acc), []}
+
+  # A deleted struct still in its list merged under the same conditions as with its
+  # content, but for the content. Inside a deleted type the garbage collection dropped the
+  # links and merges anything: there the saved links decide.
+  defp joins?(o, oc, o, c, _gc?), do: Content.mergeable?(oc, c)
+  defp joins?(_l, lc, _r, rc, false), do: Content.mergeable?(lc, rc)
+
+  defp joins?(l, lc, r, rc, true) do
+    itm(r, :origin) == Store.last_id(l) and itm(l, :right) == itm(r, :id) and
+      itm(l, :right_origin) == itm(r, :right_origin) and itm(l, :parent) == itm(r, :parent) and
+      itm(l, :parent_sub) == itm(r, :parent_sub) and Content.mergeable?(lc, rc)
+  end
+
+  defp put_saved(s, itm(id: {c, k}, len: len) = it, group) do
+    content =
+      group |> Enum.map(&elem(&1, 1)) |> Enum.reduce(fn c, acc -> Content.merge(acc, c) end)
+
+    if Content.len(content) != len do
+      s
+    else
+      it = itm(it, content: content, ulen: Content.ulen(content))
+
+      # a struct inside a deleted type lost its place to the garbage collection too
+      it =
+        if itm(it, :parent) == nil do
+          {fk, _, first} = hd(group)
+          {lk, lc, last} = List.last(group)
+          {_, fok} = itm(first, :id)
+          {_, lok} = itm(last, :id)
+
+          itm(it,
+            parent: itm(first, :parent),
+            parent_sub: itm(first, :parent_sub),
+            left: if(fk == fok, do: itm(first, :left), else: Store.find_start(s, {c, k - 1})),
+            right:
+              if(lk + Content.len(lc) == lok + itm(last, :len),
+                do: itm(last, :right),
+                else: Store.find_start(s, {c, k + len})
+              ),
+            origin: if(fk == fok, do: itm(first, :origin), else: {c, k - 1}),
+            right_origin: itm(last, :right_origin)
+          )
+        else
+          it
+        end
+
+      Store.put_item(s, it)
     end
   end
 
@@ -57,61 +247,6 @@ defmodule Yex.Pure.Revert do
       {_, ^k} -> s
       nil -> s
       {_, sk} = id -> s |> Store.split_item(Store.item(s, id), k - sk) |> elem(0)
-    end
-  end
-
-  defp restore_range(s, _old, _c, k, stop) when k >= stop, do: s
-
-  defp restore_range(s, old, c, k, stop) do
-    case Store.find_start(s, {c, k}) do
-      {_, ^k} = id ->
-        it = Store.item(s, id)
-        s = if itm(it, :content) in [{:deleted}, {:gc}], do: put_old(s, old, it), else: s
-        restore_range(s, old, c, k + itm(it, :len), stop)
-
-      _ ->
-        s
-    end
-  end
-
-  defp put_old(s, old, itm(id: {c, k}, len: len) = it) do
-    with {_, ok} = oid <- Store.find_start(old, {c, k}),
-         itm(content: oc, len: olen) = o when oc not in [{:deleted}, {:gc}] <-
-           Store.item(old, oid) do
-      {_, rest} = if k > ok, do: Content.split(oc, k - ok), else: {nil, oc}
-      {content, _} = if len < olen - (k - ok), do: Content.split(rest, len), else: {rest, nil}
-      it = itm(it, content: content, ulen: Content.ulen(content))
-
-      # a struct inside a deleted type lost its place to the garbage collection too
-      it =
-        if itm(it, :parent) == nil and k == ok and len == olen,
-          do:
-            itm(it,
-              parent: itm(o, :parent),
-              parent_sub: itm(o, :parent_sub),
-              left: itm(o, :left),
-              right: itm(o, :right),
-              origin: itm(o, :origin),
-              right_origin: itm(o, :right_origin)
-            ),
-          else: it
-
-      s = Store.put_item(s, it)
-
-      case content do
-        {:type, _, _} ->
-          bid = {:item, {c, k}}
-
-          case old.branches do
-            %{^bid => b} -> %{s | branches: Map.put(s.branches, bid, b)}
-            _ -> s
-          end
-
-        _ ->
-          s
-      end
-    else
-      _ -> s
     end
   end
 end

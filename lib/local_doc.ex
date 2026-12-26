@@ -169,13 +169,11 @@ defmodule Yex.LocalDoc do
   `fun` takes the document and returns the new one.
 
   A transaction is not needed to undo a failed edit (the document before it is still
-  there) or to get one update or set of events for several edits (`diff/2` and
-  `changes/3` cover any number of them). It is for:
-
-    * undo: `origin` is what `Yex.UndoManager.Options` `tracked_origins` matches, and
-      the edits of one transaction are undone together;
-    * many edits in a row: the cleanup after edits (garbage collection, merging
-      structs) runs once at the end instead of after each one.
+  there), to get one update or set of events for several edits (`diff/2` and
+  `changes/3` cover any number of them), or to undo them together (`record/3` of
+  `Yex.LocalDoc.UndoHistory` takes the states before and after). It is for many edits
+  in a row: the cleanup after edits (garbage collection, merging structs) runs once at
+  the end instead of after each one.
 
       iex> alias Yex.LocalDoc
       iex> text = LocalDoc.text("text")
@@ -466,7 +464,7 @@ defmodule Yex.LocalDoc do
   @doc """
   Undoes in `current` what changed from `old` to `new`, keeping whatever else changed
   since: the content added in between is deleted and the content deleted comes back, as
-  `undo/2` does for a stack item. `current` is `new` or a later state of it, `old` an
+  `Yex.LocalDoc.UndoHistory.undo/3` does for an item. `current` is `new` or a later state of it, `old` an
   earlier state of `new`. Returns `{doc, true}`, or `{current, false}` when there was
   nothing left to undo.
 
@@ -494,34 +492,22 @@ defmodule Yex.LocalDoc do
   end
 
   # ------------------------------------------------------------------ undo
+  #
+  # The undo manager kept in the document, for Yex.UndoManager (through Yex.Nif). A
+  # LocalDoc's own undo is Yex.LocalDoc.UndoHistory, a value outside the document.
 
-  @doc """
-  Starts tracking changes to `scope` for undo, see `Yex.UndoManager`. The stacks live in
-  the document; the returned struct only names the manager. Undoing inside a transaction
-  raises `Yex.TransactionAcqError`.
-
-      iex> alias Yex.LocalDoc
-      iex> text = LocalDoc.text("text")
-      iex> {doc, um} = LocalDoc.undo_manager(LocalDoc.new(), text)
-      iex> doc = LocalDoc.Text.insert(doc, text, 0, "hi")
-      iex> {doc, true} = LocalDoc.undo(doc, um)
-      iex> LocalDoc.Text.to_string(doc, text)
-      ""
-      iex> {doc, true} = LocalDoc.redo(doc, um)
-      iex> LocalDoc.Text.to_string(doc, text)
-      "hi"
-  """
+  @doc false
   @spec undo_manager(t(), shared_type(), Yex.UndoManager.Options.t()) ::
           {t(), Yex.UndoManager.t()}
   def undo_manager(%__MODULE__{} = doc, scope, opts \\ %Yex.UndoManager.Options{})
       when is_shared_type(scope),
       do: Ops.undo_manager(doc, scope, opts)
 
-  @doc "Undoes the last stack item. `{doc, false}` when there was nothing to undo."
+  @doc false
   @spec undo(t(), Yex.UndoManager.t()) :: {t(), boolean()}
   def undo(doc, um), do: pop(doc, um, true)
 
-  @doc "Redoes the last undone stack item. `{doc, false}` when there was nothing to redo."
+  @doc false
   @spec redo(t(), Yex.UndoManager.t()) :: {t(), boolean()}
   def redo(doc, um), do: pop(doc, um, false)
 
@@ -531,7 +517,7 @@ defmodule Yex.LocalDoc do
     {%{doc | store: s}, changed}
   end
 
-  @doc "How many items can be undone and redone."
+  @doc false
   @spec undo_stack_sizes(t(), Yex.UndoManager.t()) ::
           %{undo: non_neg_integer(), redo: non_neg_integer()}
   def undo_stack_sizes(%__MODULE__{store: s}, um) do
@@ -539,32 +525,33 @@ defmodule Yex.LocalDoc do
     %{undo: length(um.undo), redo: length(um.redo)}
   end
 
-  @doc "Makes the next change start a new stack item."
+  @doc false
   @spec undo_stop_capturing(t(), Yex.UndoManager.t()) :: t()
   def undo_stop_capturing(doc, um), do: undo_state(doc, &Undo.stop_capturing(&1, um.reference))
 
-  @doc "Empties both stacks."
+  @doc false
   @spec undo_clear(t(), Yex.UndoManager.t()) :: t()
   def undo_clear(doc, um) do
     check_no_transaction!(doc)
     undo_state(doc, &Undo.clear(&1, um.reference))
   end
 
-  @doc "Tracks one more shared type."
+  @doc false
   @spec undo_expand_scope(t(), Yex.UndoManager.t(), shared_type()) :: t()
   def undo_expand_scope(%__MODULE__{} = doc, um, scope) when is_shared_type(scope),
     do: Ops.undo_expand_scope(doc, um, scope)
 
-  @doc "Tracks transactions with this origin."
+  @doc false
   @spec undo_include_origin(t(), Yex.UndoManager.t(), term()) :: t()
   def undo_include_origin(doc, um, origin),
     do: undo_state(doc, &Undo.include_origin(&1, um.reference, origin))
 
+  @doc false
   @spec undo_exclude_origin(t(), Yex.UndoManager.t(), term()) :: t()
   def undo_exclude_origin(doc, um, origin),
     do: undo_state(doc, &Undo.exclude_origin(&1, um.reference, origin))
 
-  @doc "The term stored with a stack item (its id comes with the stack events)."
+  @doc false
   @spec undo_get_meta(t(), Yex.UndoManager.t(), term()) :: {:ok, term()} | {:error, :not_found}
   def undo_get_meta(%__MODULE__{store: s}, um, item_id) do
     case Undo.find_item(s, um.reference, item_id) do
@@ -573,6 +560,7 @@ defmodule Yex.LocalDoc do
     end
   end
 
+  @doc false
   @spec undo_put_meta(t(), Yex.UndoManager.t(), term(), term()) ::
           {:ok, t()} | {:error, :not_found}
   def undo_put_meta(%__MODULE__{store: s} = doc, um, item_id, meta) do

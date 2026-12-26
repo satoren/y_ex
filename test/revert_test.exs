@@ -82,7 +82,7 @@ defmodule Yex.RevertTest do
   end
 
   defp edits(doc, origin, n) do
-    Enum.reduce(1..n, doc, fn _, doc ->
+    Enum.reduce(1..n//1, doc, fn _, doc ->
       edit(doc, for(_ <- 1..:rand.uniform(3), do: random_op()), origin) || doc
     end)
   end
