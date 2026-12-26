@@ -72,16 +72,17 @@ defmodule Yex.Pure.Txn do
 
     s = if quiet, do: s, else: Yex.Pure.Undo.after_transaction(s)
 
-    # update messages
+    # gc + merge
+    s = if s.skip_gc or ds == %{}, do: s, else: Store.gc_ds(s, ds)
+    s = merge_all(s, t, ds, after_state)
+
+    # update messages, after gc and merge like yrs: what this transaction removed again
+    # goes out as deleted content
     update =
       if changed? and
            (want_update or is_map_key(kinds, :update_v1) or is_map_key(kinds, :update_v2)) do
         Update.encode_txn_update(s, t.before_state, ds, t.touched)
       end
-
-    # gc + merge
-    s = if s.skip_gc or ds == %{}, do: s, else: Store.gc_ds(s, ds)
-    s = merge_all(s, t, ds, after_state)
 
     s = %{s | txn: nil}
 

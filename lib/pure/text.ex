@@ -362,7 +362,9 @@ defmodule Yex.Pure.Text do
       raise ArgumentError, "Index out of bounds"
     end
 
-    if start != nil do
+    # like yrs, formats around the gap are cleaned up only when formatting was active
+    # where the range starts (Yjs always cleans up)
+    if start != nil and start_attrs != %{} do
       # a probe marker: any delete in the branch drops the markers
       s = Store.put_marks(s, bid, [{-1, nil, nil}])
       s = clean_format_gap(s, start, pos.right, start_attrs, pos.attrs)

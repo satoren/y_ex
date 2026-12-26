@@ -134,7 +134,7 @@ defmodule Yex.LocalDoc.Text.Index do
 
             off =
               if str != nil and index.store.offset_kind != :utf16,
-                do: Content.utf16_offset_for_bytes(str, rel),
+                do: Content.utf16_offset_for_bytes(str, Yex.Pure.Sticky.char_start(str, rel)),
                 else: rel
 
             {{:relative, {c, clock + off}}, assoc}

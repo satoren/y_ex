@@ -40,7 +40,9 @@ defmodule Yex.Pure.Sticky do
               off =
                 case itm(it, :content) do
                   {:string, u} when s.offset_kind != :utf16 ->
-                    Content.utf16_offset_for_bytes(u, rel)
+                    # :before stepped one byte back, which may land inside a multi-byte
+                    # character: snap to its start, like yrs
+                    Content.utf16_offset_for_bytes(u, char_start(u, rel))
 
                   _ ->
                     rel
@@ -51,6 +53,16 @@ defmodule Yex.Pure.Sticky do
       end
     end
   end
+
+  @doc "The start of the UTF-8 character holding byte `rel` of `u`."
+  def char_start(u, rel) when rel > 0 and rel < byte_size(u) do
+    case :binary.at(u, rel) do
+      b when Bitwise.band(b, 0xC0) == 0x80 -> char_start(u, rel - 1)
+      _ -> rel
+    end
+  end
+
+  def char_start(_u, rel), do: rel
 
   @doc "Id of the countable unit at `index` (yrs quote boundary), or nil when out of range."
   def id_at(s, bid, index) do

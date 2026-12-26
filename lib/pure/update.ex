@@ -275,7 +275,8 @@ defmodule Yex.Pure.Update do
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
       |> Enum.reject(fn {_, r} -> r == [] end)
-      |> Enum.sort_by(fn {c, _} -> -c end)
+      # ascending clients, like yrs (a BTreeMap); Yjs writes them descending
+      |> Enum.sort_by(fn {c, _} -> c end)
 
     [
       Lib0.var_uint(length(entries)),

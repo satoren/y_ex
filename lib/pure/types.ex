@@ -229,18 +229,37 @@ defmodule Yex.Pure.Types do
     end
   end
 
-  @doc "Finds (left, right) ids for inserting at `index` in a list, splitting if needed."
+  @doc """
+  Finds (left, right) ids for inserting at `index` in a list, splitting if needed.
+
+  In an array the position goes past the deleted and uncounted structs that follow it,
+  so a new struct comes after them, as yrs does for arrays (BlockIter.try_forward). Yjs,
+  and yrs for XML children (Branch.insert_at), put it before them. Both are valid; this
+  way the updates are the same as the ones yrs writes.
+  """
   def list_position(s, bid, index) do
     b = Store.branch(s, bid)
+    skip? = b.kind == :array
 
     if index == 0 do
-      {s, nil, b.start}
+      {left, right} = if skip?, do: skip_dead(s, nil, b.start), else: {nil, b.start}
+      {s, left, right}
     else
       {id, rem} = list_start(s, bid, b, index)
-      {s, left, right} = walk_pos(s, id, rem)
+      {s, left, right} = walk_pos(s, id, rem, skip?)
       s = if right != nil, do: Store.add_marker(s, bid, {index, right, nil}), else: s
       {s, left, right}
     end
+  end
+
+  defp skip_dead(_s, left, nil), do: {left, nil}
+
+  defp skip_dead(s, left, right) do
+    it = Store.item(s, right)
+
+    if itm(it, :deleted) or not Store.countable?(it),
+      do: skip_dead(s, right, itm(it, :right)),
+      else: {left, right}
   end
 
   # Where a walk to list `index` (> 0) starts: the closest search marker (see
@@ -272,9 +291,9 @@ defmodule Yex.Pure.Types do
     end
   end
 
-  defp walk_pos(_s, nil, _index), do: raise(ArgumentError, "Index out of bounds")
+  defp walk_pos(_s, nil, _index, _skip?), do: raise(ArgumentError, "Index out of bounds")
 
-  defp walk_pos(s, id, index) do
+  defp walk_pos(s, id, index, skip?) do
     it = Store.item(s, id)
 
     if not itm(it, :deleted) and Store.countable?(it) do
@@ -283,14 +302,18 @@ defmodule Yex.Pure.Types do
           {s, _l, r} = Store.split_item(s, it, index)
           {s, id, r}
 
+        index == itm(it, :len) and skip? ->
+          {left, right} = skip_dead(s, id, itm(Store.item(s, id), :right))
+          {s, left, right}
+
         index == itm(it, :len) ->
           {s, id, itm(Store.item(s, id), :right)}
 
         true ->
-          walk_pos(s, itm(it, :right), index - itm(it, :len))
+          walk_pos(s, itm(it, :right), index - itm(it, :len), skip?)
       end
     else
-      walk_pos(s, itm(it, :right), index)
+      walk_pos(s, itm(it, :right), index, skip?)
     end
   end
 

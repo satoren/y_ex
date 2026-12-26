@@ -144,7 +144,8 @@ defmodule Yex.UndoHistoryTest do
     # others go on editing meanwhile
     current = LocalDoc.Array.insert(deleted, @a, 0, "other")
     {:ok, back, h} = UndoHistory.undo(h, current)
-    assert LocalDoc.to_json(back, @a) == ["other", %{"k" => "v", "n" => ["x", "y"]}]
+    # like yrs, "other" went in after the deleted map
+    assert LocalDoc.to_json(back, @a) == [%{"k" => "v", "n" => ["x", "y"]}, "other"]
 
     {:ok, again, _} = UndoHistory.redo(h, back)
     assert LocalDoc.to_json(again, @a) == ["other"]

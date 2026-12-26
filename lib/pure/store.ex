@@ -1313,7 +1313,8 @@ defmodule Yex.Pure.Store do
         _ -> Enum.group_by(pend, &elem(&1, 0), fn {_, k, l} -> {k, l} end)
       end
 
-    clients = Map.keys(ds) |> Enum.concat(Map.keys(pend_by)) |> Enum.uniq() |> Enum.sort(:desc)
+    # ascending clients, like yrs (a BTreeMap); Yjs writes them descending
+    clients = Map.keys(ds) |> Enum.concat(Map.keys(pend_by)) |> Enum.uniq() |> Enum.sort()
 
     for c <- clients,
         {n, acc} = reduce_client_ds(Map.get(ds, c, []), Map.get(pend_by, c), c, client_acc, put),
