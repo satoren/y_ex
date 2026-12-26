@@ -13,9 +13,17 @@
 Code.require_file(Path.join(root, "test/support/yrs_scenario.ex"))
 
 configs = [
-  {"two_bytes", %{client_ids: [1, 2], offset_kind: :bytes, skip_gc: false, undo: [:all, :tracked]}},
-  {"three_utf16", %{client_ids: [10, 20, 30], offset_kind: :utf16, skip_gc: false, undo: [:tracked, nil, :all]}},
-  {"big_ids", %{client_ids: [4_294_967_290, 77, 123_456_789], offset_kind: :bytes, skip_gc: false, undo: [nil, :all, nil]}},
+  {"two_bytes",
+   %{client_ids: [1, 2], offset_kind: :bytes, skip_gc: false, undo: [:all, :tracked]}},
+  {"three_utf16",
+   %{client_ids: [10, 20, 30], offset_kind: :utf16, skip_gc: false, undo: [:tracked, nil, :all]}},
+  {"big_ids",
+   %{
+     client_ids: [4_294_967_290, 77, 123_456_789],
+     offset_kind: :bytes,
+     skip_gc: false,
+     undo: [nil, :all, nil]
+   }},
   {"skip_gc", %{client_ids: [5, 6], offset_kind: :utf16, skip_gc: true, undo: [:all, :all]}},
   {"no_undo", %{client_ids: [3, 1, 2], offset_kind: :bytes, skip_gc: false, undo: []}}
 ]
