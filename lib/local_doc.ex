@@ -51,8 +51,7 @@ defmodule Yex.LocalDoc do
   Nothing is sent anywhere, and nothing is recorded: a document is a value, so the one
   before an edit is still there to compare with. `changes/3` and `changes_deep/3` give
   the events of what changed between two states (those of `Yex.SharedType.observe/2` and
-  `observe_deep/2`), and `diff/2` the update. To get the update of one edit as it
-  commits, `transaction_with_update/3`.
+  `observe_deep/2`), and `diff/2` the update.
 
   ## Sub documents
 
@@ -105,8 +104,6 @@ defmodule Yex.LocalDoc do
   defguard is_shared_type(term) when is_struct(term) and term.__struct__ in @shared_types
 
   @type version :: :v1 | :v2
-
-  @typedoc "`{tag, event, origin}`: the tag given on subscribing, and the transaction's origin."
 
   @max_client_id 9_007_199_254_740_991
 
@@ -170,26 +167,32 @@ defmodule Yex.LocalDoc do
   @doc """
   Runs `fun` with the document inside one transaction and commits once at the end.
   `fun` takes the document and returns the new one.
+
+  A transaction is not needed to undo a failed edit (the document before it is still
+  there) or to get one update or set of events for several edits (`diff/2` and
+  `changes/3` cover any number of them). It is for:
+
+    * undo: `origin` is what `Yex.UndoManager.Options` `tracked_origins` matches, and
+      the edits of one transaction are undone together;
+    * many edits in a row: the cleanup after edits (garbage collection, merging
+      structs) runs once at the end instead of after each one.
+
+      iex> alias Yex.LocalDoc
+      iex> text = LocalDoc.text("text")
+      iex> doc = LocalDoc.transaction(LocalDoc.new(), :me, fn d ->
+      ...>   d |> LocalDoc.Text.insert(text, 0, "hello") |> LocalDoc.Text.insert(text, 5, "!")
+      ...> end)
+      iex> LocalDoc.Text.to_string(doc, text)
+      "hello!"
   """
   @spec transaction(t(), term(), (t() -> t())) :: t()
   def transaction(%__MODULE__{store: %{txn: nil}} = doc, origin \\ nil, fun),
     do: doc |> run(origin, fun) |> commit_transaction()
 
-  @doc """
-  Like `transaction/3`, also returning the update holding just what the transaction
-  changed: `{doc, update}`. The update is nil when nothing changed. This is what a
-  sync server broadcasts after an edit, without encoding a diff against the state
-  before it. Updates applied inside `fun` are part of the result.
-
-      iex> alias Yex.LocalDoc
-      iex> text = LocalDoc.text("text")
-      iex> edit = &LocalDoc.Text.insert(&1, text, 0, "hi")
-      iex> {doc, update} = LocalDoc.transaction_with_update(LocalDoc.new(), edit)
-      iex> {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(), update)
-      iex> LocalDoc.Text.to_string(peer, text)
-      "hi"
-      iex> {_doc, nil} = LocalDoc.transaction_with_update(doc, & &1)
-  """
+  @doc false
+  # `transaction/3` also returning the update of just what it changed (nil when nothing
+  # did), without encoding a diff against the state before: what Yex.LocalDocServer
+  # broadcasts after each message. Updates applied inside `fun` are part of it.
   @spec transaction_with_update(t(), term(), (t() -> t())) :: {t(), binary() | nil}
   def transaction_with_update(%__MODULE__{store: %{txn: nil}} = doc, origin \\ nil, fun) do
     %{store: s} = run(doc, origin, fun)
