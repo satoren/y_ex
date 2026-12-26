@@ -9,7 +9,7 @@ defmodule Yex.Awareness do
   ]
 
   @type t :: %__MODULE__{
-          reference: reference()
+          reference: pid()
         }
 
   @doc """

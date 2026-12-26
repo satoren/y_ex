@@ -41,6 +41,8 @@ defmodule Yex.Pure.Store do
             # search markers: bid => [{index, item_id, attrs}], see marker/3
             marks: %{}
 
+  @type t :: %__MODULE__{}
+
   # ---------------------------------------------------------------- branches
 
   def new_branch(kind, tag \\ nil, item \\ nil),

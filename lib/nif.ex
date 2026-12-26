@@ -926,7 +926,7 @@ defmodule Yex.Nif do
   defp snapshot_decode(bytes, v2) do
     Decode.guard(fn ->
       snap = Snap.decode(bytes, v2)
-      {:ok, %Yex.Snapshot{doc: nil, reference: Snap.encode(snap)}}
+      {:ok, Yex.Snapshot.new(nil, Snap.encode(snap))}
     end)
   end
 
@@ -934,11 +934,10 @@ defmodule Yex.Nif do
   def snapshot_encode_v2(ref), do: {:ok, Snap.encode(Snap.from_ref(ref), true)}
 
   def transaction_encode_state_from_snapshot_v1(doc, txn, ref),
-    do: read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, %Yex.Snapshot{reference: ref}))
+    do: read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, Yex.Snapshot.new(nil, ref)))
 
   def transaction_encode_state_from_snapshot_v2(doc, txn, ref),
-    do:
-      read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, %Yex.Snapshot{reference: ref}, :v2))
+    do: read(doc, txn, &LocalDoc.encode_state_from_snapshot(&1, Yex.Snapshot.new(nil, ref), :v2))
 
   # ------------------------------------------------------------------ undo manager
 
@@ -1069,6 +1068,6 @@ defmodule Yex.Pure.NotImplementedError do
   def message(%{function: f}),
     do: "Yex.Nif.#{f} is not implemented in the pure Elixir backend yet"
 
-  @spec raise!(String.t()) :: term()
+  @spec raise!(String.t()) :: no_return()
   def raise!(f), do: raise(__MODULE__, function: f)
 end

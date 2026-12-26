@@ -171,12 +171,22 @@ defmodule Yex.Snapshot do
   # Shared body of Yex.Text.to_delta/3 and Yex.XmlText.to_delta/3.
   def to_delta(%{doc: doc} = shared, nif, snapshot, prev_snapshot) do
     Doc.run_in_worker_process doc do
-      nif.(shared, cur_txn(shared), reference(snapshot), reference(prev_snapshot))
+      nif.(
+        shared,
+        cur_txn(shared),
+        snapshot && reference(snapshot),
+        prev_snapshot && reference(prev_snapshot)
+      )
     end
   end
 
-  defp reference(nil), do: nil
-  defp reference(%__MODULE__{reference: reference}), do: reference
+  @doc false
+  @spec new(Doc.t() | nil, binary()) :: t()
+  def new(doc, reference), do: %__MODULE__{doc: doc, reference: reference}
+
+  @doc false
+  @spec reference(t()) :: binary()
+  def reference(%__MODULE__{reference: reference}), do: reference
 
   defp bound_doc(%__MODULE__{doc: %Yex.Doc{} = doc}), do: doc
 

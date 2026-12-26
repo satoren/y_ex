@@ -21,8 +21,8 @@ defmodule Yex.LocalDoc.Array.Index do
   @enforce_keys [:store, :handle, :starts, :parts, :length]
   defstruct [:store, :handle, :starts, :parts, :length]
 
-  @typedoc "Opaque."
-  @opaque t :: %__MODULE__{}
+  @typedoc "Its fields are private."
+  @type t :: %__MODULE__{}
 
   @doc false
   # `items` are the array's visible structs in order

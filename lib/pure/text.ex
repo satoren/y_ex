@@ -874,7 +874,7 @@ defmodule Yex.Pure.Text do
   defp visible?(it), do: not itm(it, :deleted) and Store.countable?(it)
 
   defp cleanup_gap_contextless(s, id) do
-    gap_back(s, gap_last(s, Store.item(s, id)), MapSet.new())
+    gap_back(s, gap_last(s, Store.item(s, id)), [])
   end
 
   defp gap_last(s, it) do
@@ -897,9 +897,9 @@ defmodule Yex.Pure.Text do
       {s, keys} =
         case it do
           itm(deleted: false, content: {:format, k, _}, id: id) ->
-            if MapSet.member?(keys, k),
+            if k in keys,
               do: {Store.delete(s, id), keys},
-              else: {s, MapSet.put(keys, k)}
+              else: {s, [k | keys]}
 
           _ ->
             {s, keys}

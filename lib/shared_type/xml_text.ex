@@ -16,7 +16,7 @@ defmodule Yex.XmlText do
 
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: reference()
+          reference: term()
         }
 
   @type delta :: Yex.Text.delta()

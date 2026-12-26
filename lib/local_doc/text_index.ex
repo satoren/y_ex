@@ -22,8 +22,8 @@ defmodule Yex.LocalDoc.Text.Index do
   @enforce_keys [:store, :handle, :branch, :starts, :parts, :length, :last]
   defstruct [:store, :handle, :branch, :starts, :parts, :length, :last]
 
-  @typedoc "Opaque."
-  @opaque t :: %__MODULE__{}
+  @typedoc "Its fields are private."
+  @type t :: %__MODULE__{}
 
   @doc false
   def new(s, handle, bid) do

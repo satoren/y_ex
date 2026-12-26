@@ -24,7 +24,7 @@ defmodule Yex.Text do
           | [%{:retain => integer(), optional(:attributes) => map()}]
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: reference()
+          reference: term()
         }
 
   @doc """

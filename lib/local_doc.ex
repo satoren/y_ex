@@ -361,13 +361,13 @@ defmodule Yex.LocalDoc do
   @doc "The current state. Reading the document through it later needs `skip_gc: true`."
   @spec snapshot(t()) :: Yex.Snapshot.t()
   def snapshot(%__MODULE__{store: s, handle: h}),
-    do: %Yex.Snapshot{doc: h, reference: s |> Snapshot.take() |> Snapshot.encode()}
+    do: Yex.Snapshot.new(h, s |> Snapshot.take() |> Snapshot.encode())
 
   @doc "Encodes the document as it was at `snapshot`."
   @spec encode_state_from_snapshot(t(), Yex.Snapshot.t(), version()) ::
           {:ok, binary()} | {:error, term()}
-  def encode_state_from_snapshot(%__MODULE__{store: s}, %Yex.Snapshot{} = at, version \\ :v1) do
-    snapshot = Snapshot.from_ref(at.reference)
+  def encode_state_from_snapshot(%__MODULE__{store: s}, at, version \\ :v1) do
+    snapshot = at |> Yex.Snapshot.reference() |> Snapshot.from_ref()
 
     cond do
       not s.skip_gc ->
