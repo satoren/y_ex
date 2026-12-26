@@ -4,7 +4,7 @@ defmodule Yex.LocalDocServer.State do
 
   @type t :: %__MODULE__{
           doc: Yex.LocalDoc.t(),
-          awareness: map() | nil,
+          awareness: Yex.LocalAwareness.t() | nil,
           assigns: map(),
           module: module()
         }
@@ -27,7 +27,7 @@ defmodule Yex.LocalDocServer do
 
   A message is handled without calling another process: a client's update is applied to
   the value, and the update the transaction made goes straight to `handle_update_v1/3`.
-  The awareness is a value in the state too. That makes a keystroke's update message about
+  The awareness is a value in the state too, a `Yex.LocalAwareness`. That makes a keystroke's update message about
   twice as fast as with `Yex.DocServer`, and an awareness message about five times.
 
   It speaks the same y-protocols messages as `Yex.DocServer` and `process_message_v1/3`
@@ -77,9 +77,9 @@ defmodule Yex.LocalDocServer do
   list for `Yex.LocalDoc.new/1`, and `:assigns`.
   """
 
-  alias Yex.{LocalDoc, Sync}
+  alias Yex.{LocalAwareness, LocalDoc, Sync}
   alias Yex.LocalDocServer.State
-  alias Yex.Pure.{Awareness, Decode, Lib0}
+  alias Yex.Pure.{Decode, Lib0}
 
   require Logger
 
@@ -223,7 +223,7 @@ defmodule Yex.LocalDocServer do
   @doc "The awareness states by client id, as `Yex.Awareness.get_states/1`."
   @spec awareness_states(State.t()) :: %{integer() => term()}
   def awareness_states(%State{awareness: nil}), do: %{}
-  def awareness_states(%State{awareness: aw}), do: Awareness.states(aw)
+  def awareness_states(%State{awareness: aw}), do: LocalAwareness.get_states(aw)
 
   @doc """
   Removes the awareness states of `clients`, e.g. of a connection that closed, and runs
@@ -234,28 +234,14 @@ defmodule Yex.LocalDocServer do
   def remove_awareness_states(%State{awareness: nil} = state, _clients, _origin), do: state
 
   def remove_awareness_states(%State{awareness: aw} = state, clients, origin) do
-    {aw, removed} =
-      Enum.reduce(clients, {aw, []}, fn id, {aw, removed} ->
-        case aw.states do
-          %{^id => {clock, ts, data}} when data != nil ->
-            {%{aw | states: Map.put(aw.states, id, {clock + 1, ts, nil})}, [id | removed]}
+    {aw, changes} = LocalAwareness.remove_states(aw, clients)
+    awareness_changed(%{state | awareness: aw}, changes, origin)
+  end
 
-          _ ->
-            {aw, removed}
-        end
-      end)
-
-    case Enum.reverse(removed) do
-      [] ->
-        %{state | awareness: aw}
-
-      removed ->
-        summary = %{added: [], updated: [], removed: removed}
-
-        %{state | awareness: aw}
-        |> run_callback(:handle_awareness_change, summary, origin)
-        |> run_callback(:handle_awareness_update, summary, origin)
-    end
+  defp awareness_changed(state, %{change: change, update: update}, origin) do
+    state
+    |> run_callback(:handle_awareness_change, change, origin)
+    |> run_callback(:handle_awareness_update, update, origin)
   end
 
   @doc """
@@ -267,7 +253,7 @@ defmodule Yex.LocalDocServer do
   def awareness_message(%State{awareness: nil}, _clients), do: nil
 
   def awareness_message(%State{awareness: aw}, clients),
-    do: Sync.message_encode!({:awareness, Awareness.encode_update(aw, clients)})
+    do: Sync.message_encode!({:awareness, LocalAwareness.encode_update(aw, clients)})
 
   # ------------------------------------------------------------------ GenServer
 
@@ -282,7 +268,7 @@ defmodule Yex.LocalDocServer do
     awareness =
       if function_exported?(module, :handle_awareness_update, 3) or
            function_exported?(module, :handle_awareness_change, 3),
-         do: Awareness.new_state(LocalDoc.client_id(doc))
+         do: LocalAwareness.new(LocalDoc.client_id(doc))
 
     state = %State{
       doc: doc,
@@ -315,7 +301,7 @@ defmodule Yex.LocalDocServer do
       with {:ok, sv} <- Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end),
            {:ok, diff} <- LocalDoc.encode_state_as_update(state.doc, sv) do
         local_sv = LocalDoc.encode_state_vector(state.doc)
-        aw = if state.awareness, do: Awareness.encode_update(state.awareness, nil)
+        aw = if state.awareness, do: LocalAwareness.encode_update(state.awareness)
         Yex.Nif.sync_step1_replies_encode_v1(diff, local_sv, aw)
       end
 
@@ -346,14 +332,9 @@ defmodule Yex.LocalDocServer do
     do: {:noreply, state}
 
   def handle_cast({__MODULE__, :aw, update, origin}, %{awareness: aw} = state) do
-    case Decode.guard(fn -> {:ok, Awareness.decode_update(update)} end) do
-      {:ok, entries} ->
-        {aw, change, summary} = Awareness.apply_entries(aw, entries)
-
-        %{state | awareness: aw}
-        |> run_callback(:handle_awareness_change, change, origin)
-        |> run_callback(:handle_awareness_update, summary, origin)
-        |> noreply()
+    case LocalAwareness.apply_update(aw, update) do
+      {:ok, aw, changes} ->
+        %{state | awareness: aw} |> awareness_changed(changes, origin) |> noreply()
 
       {:error, reason} ->
         state |> log_failure(reason, origin) |> noreply()
