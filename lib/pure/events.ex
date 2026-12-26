@@ -157,12 +157,9 @@ defmodule Yex.Pure.Events do
   # is one retain, after it nothing. So only that range is walked, plus the way to the
   # nearest search marker, which tells the index (and the formats) the range starts with.
 
-  # %{type => MapSet of its list structs added or deleted by the transaction}, or nil when
-  # that cannot be told from the state vectors (structs integrated past a hole).
-  # (Tests turn it off to compare with a walk over everything.)
+  # %{type => MapSet of its list structs added or deleted by the transaction}
+  # (nil: tests turn it off to compare with a walk over everything)
   defp touched(%{extra: %{full_events: true}}, _t), do: nil
-  defp touched(%{skips: skips}, _t) when map_size(skips) > 0, do: nil
-  defp touched(_s, %{before_state: b, before_sv: sv}) when b != sv, do: nil
 
   defp touched(s, t) do
     added =
@@ -643,9 +640,7 @@ defmodule Yex.Pure.Events do
   end
 
   defp format_change(s, key, value, :add, st) do
-    # like yrs: an added null format always counts (its current value is looked up as
-    # "absent", which is not "null")
-    if value == nil or Map.get(st.cur, key) != value do
+    if Map.get(st.cur, key) != value do
       st = end_action(s, st, :retain)
 
       if value == Map.get(st.old, key),

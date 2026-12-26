@@ -1,6 +1,6 @@
 defmodule Yex.Pure.Text do
   @moduledoc false
-  # Port of yrs `types/text.rs` (rich text over the item list).
+  # Rich text over the item list. Behaves like Yjs `types/YText.js`.
   alias Yex.Pure.{Store, Content, Types}
   import Yex.Pure.Item
   @compile {:inline, split_at: 3, insert_plain: 4, format_visible: 6, drop_format: 6}
@@ -191,8 +191,9 @@ defmodule Yex.Pure.Text do
     else
       {s, pos} = find_position(s, bid, index)
 
+      # without `attrs` the text gets the formats in effect: none has to be inserted
       if attrs == nil,
-        do: insert_plain(s, bid, skip_deleted(s, pos), u),
+        do: insert_plain(s, bid, minimize_attr_changes(s, pos, pos.attrs), u),
         else: s |> insert_marked(bid, pos, {:string, u}, attrs) |> elem(0)
     end
   end
@@ -220,16 +221,8 @@ defmodule Yex.Pure.Text do
         other -> other
       end
 
-    case attrs do
-      nil ->
-        marks = Store.marks(s, bid)
-        before = length(s, bid)
-        {s, _} = Types.create_item(s, bid, pos.left, pos.right, input)
-        shift_marks(s, bid, marks, pos.index, length(s, bid) - before, nil)
-
-      attrs ->
-        s |> insert_marked(bid, pos, input, attrs) |> elem(0)
-    end
+    # (without `attrs` an embed has no formats, unlike text)
+    s |> insert_marked(bid, pos, input, attrs || %{}) |> elem(0)
   end
 
   # insert_at/5, keeping the markers: past the insert the formats are what they were
@@ -239,12 +232,6 @@ defmodule Yex.Pure.Text do
     {s, new_pos, _id} = insert_at(s, bid, pos, input, attrs)
     s = shift_marks(s, bid, marks, pos.index, length(s, bid) - before, nil)
     {mark_start(s, bid, pos), new_pos}
-  end
-
-  defp skip_deleted(_s, %{right: nil} = pos), do: pos
-
-  defp skip_deleted(s, pos) do
-    if itm(Store.item(s, pos.right), :deleted), do: skip_deleted(s, forward(s, pos)), else: pos
   end
 
   defp insert_at(s, bid, pos, input, attrs) do
@@ -269,7 +256,8 @@ defmodule Yex.Pure.Text do
       match?({:format, _, _}, itm(it, :content)) ->
         {:format, k, v} = itm(it, :content)
 
-        if Map.has_key?(attrs, k) and Map.get(attrs, k) == v,
+        # (no attribute is the same as a null one)
+        if Map.get(attrs, k) == v,
           do: minimize_attr_changes(s, forward(s, pos), attrs),
           else: pos
 
@@ -355,23 +343,12 @@ defmodule Yex.Pure.Text do
       raise ArgumentError, "Index out of bounds"
     end
 
-    # Like yrs, formats around the gap are cleaned up only when the position knows its
-    # attributes: when formatting was active where a plain delete starts, and always in
-    # apply_delta (`fmt?`). Yjs always cleans up.
-    if start != nil and (start_attrs != %{} or Map.get(pos, :fmt?, false)) do
+    # formats that the deletion made redundant go too, in a text that has any
+    if start != nil and match?(%{fmt: true}, Store.branch(s, bid)) do
       # a probe marker: any delete in the branch drops the markers
       s = Store.put_marks(s, bid, [{-1, nil, nil}])
-      {end_id, end_attrs} = advance_end(s, pos.right, pos.attrs)
-      s = clean_between(s, start, end_id, start_attrs, end_attrs)
-      # the attributes at the position are the ones past the formats that follow it
-      # (the position keeps its place: its attributes are no longer those there, so no
-      # marker is taken from it, see mark_start/3)
-      pos =
-        if end_attrs == pos.attrs,
-          do: pos,
-          else: Map.put(%{pos | attrs: end_attrs}, :moved_attrs, true)
-
-      {s, pos, Store.marks_list(s, bid) != []}
+      {s, attrs} = fmt_gap(s, start, pos.right, start_attrs, pos.attrs)
+      {s, %{pos | attrs: attrs}, Store.marks_list(s, bid) != []}
     else
       {s, pos, true}
     end
@@ -427,50 +404,12 @@ defmodule Yex.Pure.Text do
   defp take_len(s, bid, {dl, di}),
     do: Store.update_branch(s, bid, fn b -> %{b | len: b.len - dl, ilen: b.ilen - di} end)
 
-  defp advance_end(_s, nil, attrs), do: {nil, attrs}
-
-  defp advance_end(s, id, attrs) do
-    it = Store.item(s, id)
-
-    # like yrs's clean_format_gap: text and embeds end the gap even when deleted, as long
-    # as the garbage collection left their content (Yjs passes over deleted ones)
-    case itm(it, :content) do
-      {:string, _} ->
-        {id, attrs}
-
-      {:embed, _} ->
-        {id, attrs}
-
-      {:format, k, v} when not itm(it, :deleted) ->
-        advance_end(s, itm(it, :right), update_attrs(attrs, k, v))
-
-      _ ->
-        advance_end(s, itm(it, :right), attrs)
-    end
-  end
-
-  defp clean_between(s, start, end_id, _sa, _ea) when start == end_id, do: s
-  defp clean_between(s, nil, _end_id, _sa, _ea), do: s
-
-  defp clean_between(s, start, end_id, sa, ea) do
-    it = Store.item(s, start)
-
-    s =
-      case it do
-        itm(deleted: false, content: {:format, k, v}) ->
-          if Map.get(ea, k) != v or Map.get(sa, k) == v, do: Store.delete(s, start), else: s
-
-        _ ->
-          s
-      end
-
-    clean_between(s, itm(it, :right), end_id, sa, ea)
-  end
-
   def format(s, bid, index, len, attrs) do
     {s, pos} = find_position(s, bid, index)
-    {s, _} = insert_format(s, bid, pos, len, attrs)
-    s
+
+    if len == 0 or pos.right == nil,
+      do: s,
+      else: s |> insert_format(bid, pos, len, attrs) |> elem(0)
   end
 
   # Formats change only from here to the next visible unit after the range: the markers
@@ -483,8 +422,6 @@ defmodule Yex.Pure.Text do
   end
 
   # where an edit started: the next one is often near
-  defp mark_start(s, _bid, %{moved_attrs: true}), do: s
-
   defp mark_start(s, bid, pos), do: Store.mark_after(s, bid, pos.left, pos.index, pos.attrs, true)
 
   defp do_insert_format(s, bid, pos, len, attrs) do
@@ -507,6 +444,10 @@ defmodule Yex.Pure.Text do
 
       _ when deleted? ->
         format_loop(s, forward(s, pos), len, attrs, neg)
+
+      # past the range a format to another value ends the search
+      {:format, k, v} when len <= 0 and is_map_key(attrs, k) and :erlang.map_get(k, attrs) != v ->
+        {s, pos, neg}
 
       {:format, k, v} ->
         {s, neg} = drop_format(s, it, k, v, attrs, neg)
@@ -570,7 +511,7 @@ defmodule Yex.Pure.Text do
 
   def apply_ops(s, bid, ops) do
     b = Store.branch(s, bid)
-    pos = %{left: nil, right: b.start, index: 0, attrs: %{}, fmt?: true}
+    pos = %{left: nil, right: b.start, index: 0, attrs: %{}}
 
     {s, _} =
       Enum.reduce(ops, {s, pos}, fn
@@ -586,8 +527,7 @@ defmodule Yex.Pure.Text do
         {:retain, n, attrs}, {s, pos} when attrs == %{} and n > 0 ->
           # passes over the text only: search markers know the way
           if pos.index + n <= length(s, bid) do
-            {s, pos} = find_position(s, bid, pos.index + n)
-            {s, Map.put(pos, :fmt?, true)}
+            find_position(s, bid, pos.index + n)
           else
             insert_format(s, bid, pos, n, attrs)
           end
@@ -802,32 +742,30 @@ defmodule Yex.Pure.Text do
   # ------------------------------------------------------------------ remote formatting cleanup
 
   #
-  # yrs's Transaction::cleanup_fmt: a type where a format was inserted is cleaned whole;
-  # around a deleted struct of another type that holds formats, repeated keys of the gap
-  # it leaves are removed ("contextless").
-  def cleanup_formatting(%Store{txn: t} = s) do
+  # What Yjs does after a remote change (cleanupYTextAfterTransaction): a text where a
+  # format was inserted or deleted is cleaned whole; around another struct deleted from a
+  # text with formats, repeated keys of the gap it leaves are removed ("contextless").
+  # `s.txn` is the transaction to clean up in, `t` the one with the change.
+  def cleanup_formatting(%Store{} = s, t) do
     whole =
-      Enum.reduce(Map.get(t, :format_cleanup, []), MapSet.new(), fn id, acc ->
+      Enum.reduce(t.format_cleanup, MapSet.new(), fn id, acc ->
         case s.items do
           %{^id => itm(deleted: false, parent: p)} -> MapSet.put(acc, p)
           _ -> acc
         end
       end)
 
-    {whole, gaps} =
-      t.ds
-      |> Enum.sort()
-      |> Enum.reduce({whole, []}, fn {c, ranges}, acc ->
-        Enum.reduce(ranges, acc, fn {k, l}, acc -> ds_walk(s, c, k, k + l, acc) end)
-      end)
+    {s, whole} =
+      for c <- Enum.reverse(t.ds_order), {k, l} <- Map.fetch!(t.ds, c), reduce: {s, whole} do
+        acc -> cleanup_deleted(acc, c, k, k + l)
+      end
 
-    s = gaps |> Enum.reverse() |> Enum.reduce(s, &cleanup_gap_contextless(&2, &1))
     Enum.reduce(whole, s, &cleanup_text_fmt(&2, &1))
   end
 
-  defp ds_walk(_s, _c, k, stop, acc) when k >= stop, do: acc
+  defp cleanup_deleted(acc, _c, k, stop) when k >= stop, do: acc
 
-  defp ds_walk(s, c, k, stop, {whole, gaps} = acc) do
+  defp cleanup_deleted({s, whole} = acc, c, k, stop) do
     case Store.find_start(s, {c, k}) do
       nil ->
         acc
@@ -841,11 +779,11 @@ defmodule Yex.Pure.Text do
             itm(it, :content) == {:gc} -> acc
             MapSet.member?(whole, p) -> acc
             not match?(%{^p => %{fmt: true}}, s.branches) -> acc
-            match?({:format, _, _}, itm(it, :content)) -> {MapSet.put(whole, p), gaps}
-            true -> {whole, [id | gaps]}
+            match?({:format, _, _}, itm(it, :content)) -> {s, MapSet.put(whole, p)}
+            true -> {cleanup_gap_contextless(s, id), whole}
           end
 
-        ds_walk(s, c, sk + itm(it, :len), stop, acc)
+        cleanup_deleted(acc, c, sk + itm(it, :len), stop)
     end
   end
 
@@ -960,7 +898,7 @@ defmodule Yex.Pure.Text do
   defp undo_attr(attrs, k, v, old) do
     cond do
       Map.get(attrs, k) != v or old == v -> attrs
-      v == nil -> Map.delete(attrs, k)
+      old == nil -> Map.delete(attrs, k)
       true -> Map.put(attrs, k, old)
     end
   end

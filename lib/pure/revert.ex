@@ -58,6 +58,7 @@ defmodule Yex.Pure.Revert do
           end
 
         it = itm(it, id: {c, from}, len: to - from, content: content)
+        it = if match?({:item, _}, itm(it, :parent)), do: keep_links(old, ds, it), else: it
         acc = %{acc | items: Map.put(acc.items, {c, from}, it)}
 
         case {content, Map.get(old.branches, {:item, {c, from}})} do
@@ -70,10 +71,28 @@ defmodule Yex.Pure.Revert do
     end
   end
 
-  # a delete set range usually starts at a struct: walk from it without the index
+  # A struct inside a type that goes with it: the garbage collection takes the structs
+  # deleted there before out of the list, so link past them, for the redone struct to find
+  # its neighbours (Yex.Pure.Undo).
+  defp keep_links(s, ds, itm(left: left, right: right) = it) do
+    itm(it, left: past_deleted(s, ds, left, :left), right: past_deleted(s, ds, right, :right))
+  end
+
+  defp past_deleted(_s, _ds, nil, _dir), do: nil
+
+  defp past_deleted(s, ds, id, dir) do
+    it = Store.get_item(s, id)
+
+    if it != nil and itm(it, :deleted) and itm(it, :content) != {:gc} and
+         not Store.ds_contains?(ds, id),
+       do: past_deleted(s, ds, side(it, dir), dir),
+       else: id
+  end
+
+  # a delete set range usually starts at a struct (not inside one): walk from it without the index
   defp structs_between(s, c, k, stop) do
     case walk(s.items, c, k, stop, []) do
-      :hole -> Store.client_structs_between(s, c, k, stop)
+      :inside -> Store.client_structs_between(s, c, k, stop)
       ids -> ids
     end
   end
@@ -83,7 +102,7 @@ defmodule Yex.Pure.Revert do
   defp walk(items, c, k, stop, acc) do
     case items do
       %{{^c, ^k} => it} -> walk(items, c, k + itm(it, :len), stop, [{c, k} | acc])
-      _ -> :hole
+      _ -> :inside
     end
   end
 

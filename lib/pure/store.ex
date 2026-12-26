@@ -36,8 +36,6 @@ defmodule Yex.Pure.Store do
             extra: %{},
             # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
             dsx: {%{}, []},
-            # client => sorted [{clock, len}] holes left by structs integrated past a gap
-            skips: %{},
             # how many characters were split in two, see marks/2
             breaks: 0,
             # search markers: bid => [{index, item_id, attrs}], see marker/3
@@ -255,33 +253,8 @@ defmodule Yex.Pure.Store do
 
   def get_state(s, client), do: Map.get(s.sv, client, 0)
 
-  # ---------------------------------------------------------------- skips (gaps)
-
-  @doc "State vector as peers see it: a client with a hole counts only up to the first hole."
-  def public_sv(%{skips: skips, sv: sv}) when skips == %{}, do: sv
-
-  def public_sv(%{skips: skips, sv: sv}) do
-    Enum.reduce(skips, sv, fn {c, [{k, _} | _]}, sv -> Map.put(sv, c, k) end)
-  end
-
-  @doc "True when `{client, clock}` is not integrated (past the state or inside a hole)."
-  def missing?(s, {c, k}) do
-    k >= get_state(s, c) or
-      case s.skips do
-        %{^c => ranges} -> Enum.any?(ranges, fn {a, l} -> k >= a and k < a + l end)
-        _ -> false
-      end
-  end
-
-  def add_skip(s, _c, _k, 0), do: s
-
-  def add_skip(s, c, k, l) do
-    ranges = merge_ranges([{k, l} | Map.get(s.skips, c, [])])
-    %{touch(s, c) | skips: Map.put(s.skips, c, ranges)}
-  end
-
   @doc """
-  Notes that the client's state (or holes) changed in the open transaction, so that a
+  Notes that the client's state changed in the open transaction, so that a
   commit looks at those clients alone (Txn.merge_all).
   """
   def touch(%{txn: %{touched: t} = txn} = s, c) when not is_map_key(t, c),
@@ -294,105 +267,28 @@ defmodule Yex.Pure.Store do
 
   defp touched_txn(txn, _c), do: txn
 
-  @doc "Removes `[k, k + l)` from the client's holes."
-  def fill_skip(s, c, k, l) do
-    s = touch(s, c)
-
-    case s.skips do
-      %{^c => ranges} ->
-        rest = Enum.flat_map(ranges, &cut_hole(&1, k, k + l))
-        skips = if rest == [], do: Map.delete(s.skips, c), else: Map.put(s.skips, c, rest)
-        %{s | skips: skips}
-
-      _ ->
-        s
-    end
-  end
-
-  @doc "First hole of `client` overlapping `[k, k + l)`, as `{start, end}`, or nil."
-  def skip_overlap(s, c, k, l) do
-    with %{^c => ranges} <- s.skips,
-         {a, al} <- Enum.find(ranges, fn {a, al} -> a < k + l and a + al > k end) do
-      {max(a, k), min(a + al, k + l)}
-    else
-      _ -> nil
-    end
-  end
-
-  # what is left of a hole once `from`..`to` is filled
-  defp cut_hole({a, al}, from, to) when a + al <= from or a >= to, do: [{a, al}]
-
-  defp cut_hole({a, al}, from, to) do
-    left = if a < from, do: [{a, from - a}], else: []
-    if a + al > to, do: left ++ [{to, a + al - to}], else: left
-  end
-
   @doc """
-  The client's structs from `clock` on, with holes: `{:item, item, offset}` or `{:skip, clock, len}`.
+  The client's structs from `clock` on, as `{item, offset}` (`offset` > 0 only in the first).
   The items come along so that encoding looks each one up only once.
   """
   def client_entries_from(s, c, clock) do
-    stop = Map.get(s.sv, c, 0)
+    stop = get_state(s, c)
 
-    # structs usually tile the clocks: step from one to the next, fetching each once
-    with true <- clock < stop,
-         {_, k} = id <- find_start(s, {c, clock}),
-         itm(len: len) = it = :erlang.map_get(id, s.items),
-         rest when is_list(rest) <- items_up_to(s.items, c, k + len, stop, []) do
-      [{:item, it, clock - k} | rest]
+    if clock < stop do
+      {_, k} = id = find_start(s, {c, clock})
+      itm(len: len) = it = :erlang.map_get(id, s.items)
+      [{it, clock - k} | items_up_to(s.items, c, k + len, stop, [])]
     else
-      _ -> client_entries_indexed(s, c, clock)
+      []
     end
   end
 
+  # structs tile the client's clocks: step from one to the next, fetching each once
   defp items_up_to(_items, _c, k, stop, acc) when k >= stop, do: :lists.reverse(acc)
 
   defp items_up_to(items, c, k, stop, acc) do
-    case items do
-      %{{^c, ^k} => itm(len: len) = it} ->
-        items_up_to(items, c, k + len, stop, [{:item, it, 0} | acc])
-
-      _ ->
-        :hole
-    end
-  end
-
-  defp client_entries_indexed(s, c, clock) do
-    ids =
-      case client_structs_from(s, c, clock) do
-        # `clock` may sit in a hole
-        [] -> indexed_from(s.index, c, clock + 1, nil)
-        ids -> ids
-      end
-
-    entries(ids, s.items, clock)
-  end
-
-  # the ids of the client's structs that start in lo..upper (nil: no upper end)
-  defp indexed_from(index, c, lo, upper) do
-    case index do
-      %{^c => idx} ->
-        ClockIndex.fold_desc(idx, upper, [], fn
-          k, acc when k >= lo -> {:cont, [{c, k} | acc]}
-          _, acc -> {:halt, acc}
-        end)
-
-      _ ->
-        []
-    end
-  end
-
-  defp entries([], _items, _pos), do: []
-
-  defp entries([{_, k} = id | ids], items, pos) do
-    itm(len: len) = it = :erlang.map_get(id, items)
-    stop = k + len
-
-    cond do
-      stop <= pos -> entries(ids, items, pos)
-      k > pos -> [{:skip, pos, k - pos}, {:item, it, 0} | entries(ids, items, stop)]
-      true -> [{:item, it, pos - k} | entries(ids, items, stop)]
-    end
+    itm(len: len) = it = :erlang.map_get({c, k}, items)
+    items_up_to(items, c, k + len, stop, [{it, 0} | acc])
   end
 
   def item(s, id), do: Map.fetch!(s.items, id)
@@ -497,12 +393,7 @@ defmodule Yex.Pure.Store do
   def client_structs_between(s, client, from, to) do
     case find_start(s, {client, from}) do
       {_, lo} ->
-        # structs usually tile the clocks: step from one to the next, and ask the index
-        # only past a hole
-        case structs_up_to(s.items, client, lo, to, Map.get(s.sv, client, 0), []) do
-          :hole -> indexed_from(s.index, client, lo, to && to - 1)
-          ids -> ids
-        end
+        structs_up_to(s.items, client, lo, to, get_state(s, client), [])
 
       nil ->
         []
@@ -514,21 +405,8 @@ defmodule Yex.Pure.Store do
     do: :lists.reverse(acc)
 
   defp structs_up_to(items, c, k, to, stop, acc) do
-    case items do
-      %{{^c, ^k} => itm(len: len)} -> structs_up_to(items, c, k + len, to, stop, [{c, k} | acc])
-      _ -> :hole
-    end
-  end
-
-  @doc "Clock of the client's first struct, or nil."
-  # most clients still have their struct at clock 0 (merges and gc keep it)
-  def first_clock(%{items: items}, client) when is_map_key(items, {client, 0}), do: 0
-
-  def first_clock(s, client) do
-    case s.index do
-      %{^client => idx} -> ClockIndex.min(idx)
-      _ -> nil
-    end
+    itm(len: len) = :erlang.map_get({c, k}, items)
+    structs_up_to(items, c, k + len, to, stop, [{c, k} | acc])
   end
 
   # ---------------------------------------------------------------- split
@@ -777,9 +655,7 @@ defmodule Yex.Pure.Store do
         deleted: true
       )
 
-    # like yrs's integrate_gc: the transaction counts it as deleted (its update says so)
-    {c, k} = itm(it, :id)
-    {s |> add_struct(gc) |> add_to_ds(c, k, itm(it, :len)), itm(it, :id)}
+    {add_struct(s, gc), itm(it, :id)}
   end
 
   # A list struct that goes exactly where its left and right neighbours say (no
@@ -1176,8 +1052,11 @@ defmodule Yex.Pure.Store do
 
   def add_to_ds(%{txn: nil} = s, _c, _k, _l), do: s
 
-  def add_to_ds(%{txn: t} = s, c, k, len) do
-    %{s | txn: %{t | ds: Map.update(t.ds, c, [{k, len}], &[{k, len} | &1])}}
+  def add_to_ds(%{txn: %{ds: ds} = t} = s, c, k, len) do
+    case ds do
+      %{^c => ranges} -> %{s | txn: %{t | ds: %{ds | c => [{k, len} | ranges]}}}
+      _ -> %{s | txn: %{t | ds: Map.put(ds, c, [{k, len}]), ds_order: [c | t.ds_order]}}
+    end
   end
 
   def add_changed(%{txn: nil} = s, _p, _sub), do: s
@@ -1298,8 +1177,8 @@ defmodule Yex.Pure.Store do
         _ -> Enum.group_by(pend, &elem(&1, 0), fn {_, k, l} -> {k, l} end)
       end
 
-    # ascending clients, like yrs (a BTreeMap); Yjs writes them descending
-    clients = Map.keys(ds) |> Enum.concat(Map.keys(pend_by)) |> Enum.uniq() |> Enum.sort()
+    # the highest client first, as in every update
+    clients = Map.keys(ds) |> Enum.concat(Map.keys(pend_by)) |> Enum.uniq() |> Enum.sort(:desc)
 
     for c <- clients,
         {n, acc} = reduce_client_ds(Map.get(ds, c, []), Map.get(pend_by, c), c, client_acc, put),

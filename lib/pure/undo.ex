@@ -5,8 +5,9 @@ defmodule Yex.Pure.Undo do
   #
   # A manager: %{struct, scope (MapSet of branch ids), tracked (MapSet of origins),
   # capture_timeout, undo, redo (stacks, top first), undoing, redoing, last_change, seq}.
-  # A stack item: %{id, deletions, insertions, meta} where deletions/insertions are
-  # delete-set shaped maps %{client => [{clock, len}]}.
+  # A stack item: %{id, deletions, insertions, order, saved, meta} where deletions/insertions
+  # are delete-set shaped maps %{client => [{clock, len}]}, `order` the clients of the
+  # deletions in the order they are brought back in, and `saved` see Yex.Pure.Revert.
 
   import Yex.Pure.Item
   alias Yex.Pure.{Store, Txn}
@@ -102,9 +103,9 @@ defmodule Yex.Pure.Undo do
 
   defp gc?(it), do: itm(it, :content) == {:gc}
 
-  # The ids of the structs over an id set, split at its borders.
-  defp collect_split(s, ids) do
-    for {client, ranges} <- ids, {clock, len} <- ranges, reduce: {s, []} do
+  # The ids of the structs over an id set, split at its borders, in the order `clients`.
+  defp collect_split(s, ids, clients) do
+    for client <- clients, {clock, len} <- Map.fetch!(ids, client), reduce: {s, []} do
       {s, acc} ->
         ref = make_ref()
         Process.put(ref, [])
@@ -185,6 +186,7 @@ defmodule Yex.Pure.Undo do
     # what this deleted, as it was: the garbage collection takes the content at commit
     change = %{
       deletions: t.ds,
+      order: Enum.reverse(t.ds_order),
       insertions: insertions(s, t),
       saved: Yex.Pure.Revert.save(s, t.ds, &in_scope?(s, um, &1))
     }
@@ -231,6 +233,7 @@ defmodule Yex.Pure.Undo do
     %{
       item
       | deletions: merge_ids(item.deletions, change.deletions),
+        order: item.order ++ (change.order -- item.order),
         insertions: merge_ids(item.insertions, change.insertions),
         saved: %{
           items: Map.merge(item.saved.items, change.saved.items),
@@ -338,14 +341,15 @@ defmodule Yex.Pure.Undo do
   def changed_types(s), do: changed_parent_types(s, s.txn)
 
   defp try_process(s, um, item, s1, s2) do
-    {s, ins_ids} = collect_split(s, item.insertions)
+    {s, ins_ids} = collect_split(s, item.insertions, Map.keys(item.insertions))
 
     case to_delete(s, um, ins_ids, []) do
       {s, nil} ->
         {false, s}
 
       {s, to_delete_rev} ->
-        {s, del_ids} = collect_split(s, item.deletions)
+        order = Map.get_lazy(item, :order, fn -> Map.keys(item.deletions) end)
+        {s, del_ids} = collect_split(s, item.deletions, order)
 
         to_redo =
           del_ids
@@ -578,7 +582,7 @@ defmodule Yex.Pure.Undo do
   end
 
   defp redo_list_item(s, it, parent_block, parent_bid) do
-    {s, left} = trace_side(s, itm(it, :left), parent_block, :left)
+    {s, left} = trace_side(s, neighbour(s, it, :left), parent_block, :left)
     {s, right} = trace_side(s, itm(it, :id), parent_block, :right)
     create_redone(s, it, left, right, parent_bid)
   end
@@ -591,7 +595,18 @@ defmodule Yex.Pure.Undo do
     if trace != nil and parent_item_of(s, trace) == pb do
       {s, trace}
     else
-      trace_side(s, side(Store.item(s, cur), dir), pb, dir)
+      trace_side(s, neighbour(s, Store.item(s, cur), dir), pb, dir)
+    end
+  end
+
+  # The struct next to `it`. The garbage collection may have merged it into the one before
+  # it, and what was collected with its type has no neighbours any more.
+  defp neighbour(_s, itm(content: {:gc}), _dir), do: nil
+
+  defp neighbour(s, it, dir) do
+    case side(it, dir) do
+      nil -> nil
+      id -> Store.find_start(s, id)
     end
   end
 

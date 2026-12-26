@@ -151,8 +151,8 @@ defmodule Yex.UndoHistoryTest do
     # others go on editing meanwhile
     current = LocalDoc.Array.insert(deleted, @a, 0, "other")
     {:ok, back, h} = UndoHistory.undo(h, current)
-    # like yrs, "other" went in after the deleted map
-    assert LocalDoc.to_json(back, @a) == [%{"k" => "v", "n" => ["x", "y"]}, "other"]
+    # like Yjs, "other" went in before the deleted map
+    assert LocalDoc.to_json(back, @a) == ["other", %{"k" => "v", "n" => ["x", "y"]}]
 
     {:ok, again, _} = UndoHistory.redo(h, back)
     assert LocalDoc.to_json(again, @a) == ["other"]
@@ -201,6 +201,8 @@ defmodule Yex.UndoHistoryTest do
         [d1, d2] =
           for c <- [1, 2] do
             d = LocalDoc.new(client_id: c, offset_kind: unquote(kind))
+            # a history does not know in what order the clients' structs were deleted
+            d = put_in(d.store.extra[:redo_order], fn _s, ids -> Enum.sort(ids) end)
             if unquote(gc), do: d, else: %{d | store: %{d.store | skip_gc: true}}
           end
 

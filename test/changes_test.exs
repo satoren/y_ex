@@ -171,8 +171,8 @@ defmodule Yex.ChangesTest do
               {:ok, u} = LocalDoc.encode_state_as_update(other, sv)
               {:ok, d} = LocalDoc.apply_update(old, u)
 
-              # like yrs, the formats that a remote change made redundant are removed after
-              # the observers ran: the events are those of the state before that
+              # the formats that a remote change made redundant are removed after the
+              # observers ran, in a transaction of its own: leave that one out here
               quiet = put_in(old.store.extra[:no_format_cleanup], true)
               {:ok, seen} = LocalDoc.apply_update(quiet, u)
               {d, seen}
@@ -185,7 +185,8 @@ defmodule Yex.ChangesTest do
               docs
 
             {new, seen} ->
-              {new, events} = take(new)
+              {seen, events} = take(seen)
+              {new, _} = take(new)
 
               check(
                 old,

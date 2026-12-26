@@ -4,7 +4,7 @@ defmodule Yex.Pure.Update do
   import Bitwise
   import Yex.Pure.Item
   alias Yex.Pure.{Lib0, Content, Store}
-  @compile {:inline, read_id: 1, gc_item?: 1, dep_missing?: 3, read_parent: 2}
+  @compile {:inline, read_id: 1, gc_item?: 1, dep_missing?: 2, read_parent: 2}
   @compile {:inline, left_of: 2, right_of: 2, put_own_id: 4, info: 4, flag: 2}
 
   # ------------------------------------------------------------------ decoding
@@ -91,13 +91,11 @@ defmodule Yex.Pure.Update do
 
   @doc """
   Applies a v1 update straight from its bytes, integrating each struct as it is read:
-  the usual sync message (one client, nothing pending, no holes, every struct ready to
-  go in) needs no decoded update. Returns `{:ok, store}`, or `:fallback` when the update
+  the usual sync message (one client, nothing pending, every struct ready to go in) needs no decoded update. Returns `{:ok, store}`, or `:fallback` when the update
   needs the general path (`decode/1` then `apply/3`), which must then start again from
   the store given here. Errors throw as in `decode/1`.
   """
-  def apply_direct(%Store{pending: nil, pending_ds: nil, skips: skips} = s, <<1, r::binary>>)
-      when skips == %{} do
+  def apply_direct(%Store{pending: nil, pending_ds: nil} = s, <<1, r::binary>>) do
     {num, r} = Lib0.read_var_uint(r)
     {client, r} = Lib0.read_var_uint(r)
     {clock, r} = Lib0.read_var_uint(r)
@@ -273,8 +271,8 @@ defmodule Yex.Pure.Update do
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
       |> Enum.reject(fn {_, r} -> r == [] end)
-      # ascending clients, like yrs (a BTreeMap); Yjs writes them descending
-      |> Enum.sort_by(fn {c, _} -> c end)
+      # the highest client first, as Yjs writes them
+      |> Enum.sort(:desc)
 
     [
       Lib0.var_uint(length(entries)),
@@ -289,9 +287,19 @@ defmodule Yex.Pure.Update do
   defp ranges_io([{k, l} | rest], acc),
     do: ranges_io(rest, [Lib0.var_uint(l), Lib0.var_uint(k) | acc])
 
-  @doc "Encodes all structs newer than `remote_sv` plus the full delete set."
-  def encode_state_as_update(%Store{} = s, remote_sv) do
+  @doc """
+  Encodes all structs newer than `remote_sv` plus the full delete set. What still waits
+  for missing structs goes along, as in Yjs, so that a saved or relayed state loses nothing.
+  """
+  def encode_state_as_update(%Store{pending: nil, pending_ds: nil} = s, remote_sv) do
     put_store_ds(encode_structs(s, remote_sv), s)
+  end
+
+  def encode_state_as_update(%Store{} = s, remote_sv) do
+    known = encode_state_as_update(%{s | pending: nil, pending_ds: nil}, remote_sv)
+    {structs, ds, _} = decode(known)
+    waiting = structs_after(s.pending || %{}, remote_sv)
+    merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
   end
 
   @doc "Appends the store's delete set (v1) to `acc`, in one pass over it."
@@ -310,57 +318,25 @@ defmodule Yex.Pure.Update do
 
   defp encode_specs(s, specs) do
     Enum.reduce(specs, put_uint(<<>>, length(specs)), fn {c, clock}, acc ->
-      case walk_client(s, c, clock) do
-        {n, bin} ->
-          <<acc |> put_uint(n) |> put_uint(c) |> put_uint(clock)::binary, bin::binary>>
-
-        :hole ->
-          entries = Store.client_entries_from(s, c, clock)
-          acc = acc |> put_uint(length(entries)) |> put_uint(c) |> put_uint(clock)
-          put_entries(entries, acc)
-      end
-    end)
-  end
-
-  @doc false
-  # encode_structs/2 without the walk, for tests
-  def encode_structs_general(s, remote_sv) do
-    specs = client_specs(s, remote_sv)
-
-    Enum.reduce(specs, put_uint(<<>>, length(specs)), fn {c, clock}, acc ->
-      entries = Store.client_entries_from(s, c, clock)
-      acc = acc |> put_uint(length(entries)) |> put_uint(c) |> put_uint(clock)
-      put_entries(entries, acc)
+      {n, bin} = walk_client(s, c, clock)
+      <<acc |> put_uint(n) |> put_uint(c) |> put_uint(clock)::binary, bin::binary>>
     end)
   end
 
   # The client's structs from `clock` on, written as they are found by stepping from one
-  # to the next by clock (they tile the clocks unless there is a hole: then :hole, and
-  # the caller takes the general path). `{count, bytes}`.
+  # to the next by clock (they tile the clocks). `{count, bytes}`.
   defp walk_client(%{items: items} = s, c, clock) do
-    stop = Map.get(s.sv, c, 0)
-
-    case Store.find_start(s, {c, clock}) do
-      {_, k} = id when clock < stop ->
-        itm(len: len) = it = :erlang.map_get(id, items)
-        first = put_item(<<>>, it, clock - k)
-        walk_items(items, c, put_uint(<<>>, c), k + len, stop, first, 1)
-
-      _ ->
-        :hole
-    end
+    {_, k} = id = Store.find_start(s, {c, clock})
+    itm(len: len) = it = :erlang.map_get(id, items)
+    first = put_item(<<>>, it, clock - k)
+    walk_items(items, c, put_uint(<<>>, c), k + len, Store.get_state(s, c), first, 1)
   end
 
   defp walk_items(_items, _c, _cb, k, stop, acc, n) when k >= stop, do: {n, acc}
 
   defp walk_items(items, c, cb, k, stop, acc, n) do
-    case items do
-      %{{^c, ^k} => itm(len: len) = it} ->
-        walk_items(items, c, cb, k + len, stop, put_own_item(acc, it, c, cb), n + 1)
-
-      _ ->
-        :hole
-    end
+    itm(len: len) = it = :erlang.map_get({c, k}, items)
+    walk_items(items, c, cb, k + len, stop, put_own_item(acc, it, c, cb), n + 1)
   end
 
   defp put_own_id(acc, nil, _c, _cb), do: acc
@@ -381,12 +357,6 @@ defmodule Yex.Pure.Update do
   end
 
   defp put_own_item(acc, it, _c, _cb), do: put_item(acc, it, 0)
-
-  defp put_entries([], acc), do: acc
-  defp put_entries([{:item, it, off} | t], acc), do: put_entries(t, put_item(acc, it, off))
-
-  defp put_entries([{:skip, _k, len} | t], acc),
-    do: put_entries(t, put_uint(<<acc::binary, 10>>, len))
 
   defp put_item(acc, itm(content: {:gc}, len: len), off),
     do: put_uint(<<acc::binary, 0>>, len - off)
@@ -456,24 +426,13 @@ defmodule Yex.Pure.Update do
 
   @doc "The clients a peer at `remote_sv` needs, in output order: `[{client, from_clock}]`."
   def client_specs(s, remote_sv) do
-    # clients are compared by the state peers see (holes count as the end), as yrs does
-    s
-    |> Store.public_sv()
+    s.sv
     |> Enum.filter(fn {c, k} -> newer?(remote_sv, c, k) end)
-    |> Enum.sort_by(fn {c, _} -> -c end)
-    |> Enum.map(fn {c, _} -> {c, max(Map.get(remote_sv, c, 0), first_clock(s, c))} end)
+    |> Enum.sort(:desc)
+    |> Enum.map(fn {c, _} -> {c, Map.get(remote_sv, c, 0)} end)
   end
 
-  defp first_clock(s, c), do: Store.first_clock(s, c) || 0
-
-  @doc false
-  # yrs: a client the remote does not know is sent whole, even when it starts behind a hole
-  def newer?(remote_sv, c, k) do
-    case remote_sv do
-      %{^c => rk} -> k > rk
-      _ -> true
-    end
-  end
+  defp newer?(sv, c, k), do: k > Map.get(sv, c, 0)
 
   @doc "Encodes one stored item with offset."
   def write_item(_s, itm(content: {:gc}, len: len), offset),
@@ -534,22 +493,14 @@ defmodule Yex.Pure.Update do
   # document holds many clients, and a keystroke touches one
   def encode_txn_update(s, before_state, ds, touched) do
     changed =
-      for {c, _} <- touched, k = public_clock(s, c), newer?(before_state, c, k), do: c
+      for {c, _} <- touched, newer?(before_state, c, Store.get_state(s, c)), do: c
 
     specs =
       changed
       |> Enum.sort(:desc)
-      |> Enum.map(fn c -> {c, max(Map.get(before_state, c, 0), first_clock(s, c))} end)
+      |> Enum.map(fn c -> {c, Map.get(before_state, c, 0)} end)
 
     IO.iodata_to_binary([encode_specs(s, specs), encode_ds(ds)])
-  end
-
-  # the client's entry of Store.public_sv/1
-  defp public_clock(%{skips: skips, sv: sv}, c) do
-    case skips do
-      %{^c => [{k, _} | _]} -> k
-      _ -> Map.get(sv, c)
-    end
   end
 
   # Encodes decoded (not integrated) structs, e.g. pending ones.
@@ -599,16 +550,15 @@ defmodule Yex.Pure.Update do
   Integrates decoded structs and a delete set into the state (which must have an open
   transaction). Structs and deletions that cannot be applied yet are kept as pending.
   """
-  # The common case of a sync message: nothing waits, no holes, and every struct can go
-  # in as it comes. One pass, client by client; whatever cannot (a missing dependency,
+  # The common case of a sync message: nothing waits, and every struct can go
+  # in as it comes. One pass, client by client, the highest first; whatever cannot (a missing dependency,
   # a gap, structs out of order) is left with the rest of its client's list to the
   # general loop below, which then sees the same state its own first pass would.
-  def apply(%Store{pending: nil, pending_ds: nil, skips: skips} = s, structs_by_client, ds)
-      when skips == %{} do
+  def apply(%Store{pending: nil, pending_ds: nil} = s, structs_by_client, ds) do
     {s, rest} =
       structs_by_client
       |> Map.keys()
-      |> Enum.sort()
+      |> Enum.sort(:desc)
       |> Enum.reduce({s, []}, fn c, {s, rest} ->
         case direct_loop(s, Map.fetch!(structs_by_client, c), -1) do
           {s, []} -> {s, rest}
@@ -706,7 +656,7 @@ defmodule Yex.Pure.Update do
 
   defp integrate_loop(s, queues) do
     {s, queues, progress} =
-      Enum.reduce(Map.keys(queues) |> Enum.sort(), {s, queues, false}, fn c, {s, qs, prog} ->
+      Enum.reduce(Map.keys(queues) |> Enum.sort(:desc), {s, queues, false}, fn c, {s, qs, prog} ->
         {s, q, p} = process_queue(s, Map.fetch!(qs, c), false)
         {s, Map.put(qs, c, q), prog or p}
       end)
@@ -721,31 +671,15 @@ defmodule Yex.Pure.Update do
     state = Store.get_state(s, client)
 
     cond do
-      # part of the struct falls into a hole left by an earlier out-of-order struct
-      (gap = Store.skip_overlap(s, client, clock, min(st.len, state - clock))) != nil ->
-        case missing(s, st) do
-          nil ->
-            {a, b} = gap
-            s = integrate_struct(s, trim_struct(st, b), a - clock)
-            s = Store.fill_skip(s, client, a, b - a)
-            process_queue(s, q, true)
-
-          _ ->
-            {s, q, p}
-        end
-
       clock + st.len <= state ->
         process_queue(s, rest, p)
 
+      # the structs of this client before it are still missing
+      clock > state ->
+        {s, q, p}
+
       true ->
         case missing(s, st) do
-          nil when clock > state ->
-            # Previous structs of this client are missing but nothing depends on them, so
-            # integrate it now and remember the hole (as yrs does).
-            s = Store.add_skip(s, client, state, clock - state)
-            s = integrate_struct(s, st, 0)
-            process_queue(s, rest, true)
-
           nil ->
             s = integrate_struct(s, st, state - clock)
             process_queue(s, rest, true)
@@ -756,56 +690,30 @@ defmodule Yex.Pure.Update do
     end
   end
 
-  # keeps the struct's units before clock `stop`
-  defp trim_struct(%{id: {_, k}, len: len} = st, stop) when k + len <= stop, do: st
-  defp trim_struct(%{kind: :gc, id: {_, k}} = st, stop), do: %{st | len: stop - k}
-
-  defp trim_struct(%{id: {_, k}} = st, stop) do
-    {lc, _} = Content.split(st.content, stop - k)
-    %{st | content: lc, len: stop - k}
-  end
-
   defp missing(_s, %{kind: :gc}), do: nil
 
-  defp missing(%{skips: skips} = s, st) when skips != %{} do
-    dep = fn
-      nil -> nil
-      {c, _} = id -> if Store.missing?(s, id), do: c
-    end
-
-    dep.(st.origin) || dep.(st.right_origin) ||
-      case st.parent do
-        {:id, pid} -> dep.(pid)
-        _ -> nil
-      end
-  end
-
-  defp missing(s, %{id: {client, _}, origin: o, right_origin: ro, parent: p}) do
-    sv = s.sv
-
-    dep_missing?(sv, client, o) || dep_missing?(sv, client, ro) ||
+  defp missing(%{sv: sv}, %{origin: o, right_origin: ro, parent: p}) do
+    dep_missing?(sv, o) || dep_missing?(sv, ro) ||
       case p do
-        {:id, pid} -> dep_missing?(sv, client, pid)
+        {:id, pid} -> dep_missing?(sv, pid)
         _ -> nil
       end
   end
 
-  # own-client dependencies matter too: a struct may be integrated ahead of its predecessors
-  defp dep_missing?(sv, _client, {c, k}) do
+  defp dep_missing?(sv, {c, k}) do
     case sv do
       %{^c => state} when k < state -> nil
       _ -> c
     end
   end
 
-  defp dep_missing?(_sv, _client, _), do: nil
+  defp dep_missing?(_sv, _), do: nil
 
   defp integrate_struct(s, %{kind: :gc, id: {c, k}, len: len}, offset) do
     id = {c, k + offset}
     len = len - offset
     it = itm(id: id, len: len, content: {:gc}, deleted: true)
-    # like yrs, the range counts as deleted by this transaction (its update carries it)
-    s |> Store.add_struct(it) |> Store.add_to_ds(c, k + offset, len)
+    Store.add_struct(s, it)
   end
 
   defp integrate_struct(s, st, offset) do
@@ -836,7 +744,7 @@ defmodule Yex.Pure.Update do
         ulen: Store.string_bytes(st.content)
       )
 
-    # the struct is new here (it starts past the state or in a hole) and its neighbours
+    # the struct is new here (it starts past the state) and its neighbours
     # are at hand
     {s, _} =
       if offset == 0,
@@ -882,23 +790,16 @@ defmodule Yex.Pure.Update do
     known = Store.ds_from_store(s)
     s = %{s | dsx: {known, []}}
 
-    Enum.reduce(ds, {s, %{}}, fn {client, ranges}, {s, un} ->
+    # (the highest client first, the order updates have them in)
+    ds
+    |> Enum.sort(:desc)
+    |> Enum.reduce({s, %{}}, fn {client, ranges}, {s, un} ->
       state = Store.get_state(s, client)
       mine = Map.get(known, client, [])
 
       # the common case in sync: the sender knows exactly our deletions
       ranges =
         if ranges == mine, do: [], else: subtract_ranges(Store.merge_ranges(ranges), mine)
-
-      # deletions inside holes wait until the holes are filled
-      holes = Map.get(s.skips, client, [])
-
-      un =
-        Enum.reduce(intersect_ranges(ranges, holes), un, fn {k, l}, un ->
-          add_range(un, client, k, l)
-        end)
-
-      ranges = subtract_ranges(ranges, holes)
 
       Enum.reduce(ranges, {s, un}, &delete_range(&2, client, &1, state))
     end)
@@ -918,14 +819,6 @@ defmodule Yex.Pure.Update do
     if itm(it, :deleted) or itm(it, :content) == {:gc} or itm(it, :parent) == nil,
       do: s,
       else: Store.delete(s, itm(it, :id))
-  end
-
-  defp intersect_ranges(_rs, []), do: []
-
-  defp intersect_ranges(rs, holes) do
-    for {k, l} <- rs, {a, al} <- holes, max(k, a) < min(k + l, a + al) do
-      {max(k, a), min(k + l, a + al) - max(k, a)}
-    end
   end
 
   # both lists sorted and non-overlapping; returns the parts of `rs` not covered by `known`
@@ -948,15 +841,22 @@ defmodule Yex.Pure.Update do
 
   @doc "Merges several updates into one (by integrating them into a scratch store)."
   def merge_updates(updates) do
-    decoded = Enum.map(updates, &decode/1)
+    updates
+    |> Enum.map(fn update ->
+      {structs, ds, _} = decode(update)
+      {structs, ds}
+    end)
+    |> merge_decoded()
+  end
 
+  defp merge_decoded(decoded) do
     structs =
-      Enum.reduce(decoded, %{}, fn {cl, _, _}, acc ->
+      Enum.reduce(decoded, %{}, fn {cl, _}, acc ->
         Map.merge(acc, cl, fn _, a, b -> a ++ b end)
       end)
 
     ds =
-      Enum.reduce(decoded, %{}, fn {_, d, _}, acc ->
+      Enum.reduce(decoded, %{}, fn {_, d}, acc ->
         Map.merge(acc, d, fn _, a, b -> a ++ b end)
       end)
 
@@ -1016,27 +916,22 @@ defmodule Yex.Pure.Update do
 
   def diff_update(update, sv) do
     {structs, ds, _} = decode(update)
+    encode_decoded(structs_after(structs, sv), ds)
+  end
 
-    structs =
-      structs
-      |> Enum.map(fn {c, l} ->
-        from = Map.get(sv, c, 0)
+  # the parts of decoded structs that `sv` does not have yet
+  defp structs_after(structs_by_client, sv) do
+    Map.new(structs_by_client, fn {c, l} ->
+      from = Map.get(sv, c, 0)
+      {c, l |> Enum.reject(&(&1.kind == :skip)) |> Enum.flat_map(&struct_after(&1, from))}
+    end)
+  end
 
-        l =
-          l
-          |> Enum.reject(&(&1.kind == :skip))
-          |> Enum.flat_map(fn %{id: {_, k}, len: len} = st ->
-            cond do
-              k + len <= from -> []
-              k >= from -> [st]
-              true -> [slice_decoded(st, from - k, c, k)]
-            end
-          end)
-
-        {c, l}
-      end)
-      |> Map.new()
-
-    encode_decoded(structs, ds)
+  defp struct_after(%{id: {c, k}, len: len} = st, from) do
+    cond do
+      k + len <= from -> []
+      k >= from -> [st]
+      true -> [slice_decoded(st, from - k, c, k)]
+    end
   end
 end

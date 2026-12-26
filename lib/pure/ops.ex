@@ -122,8 +122,7 @@ defmodule Yex.Pure.Ops do
 
     case {Store.branch(s, bid), bid} do
       {nil, {:item, {c, k}}} ->
-        # a clock inside a hole counts as unknown, as in yrs' state vector
-        if Map.get(Store.public_sv(s), c, 0) > k,
+        if Map.get(s.sv, c, 0) > k,
           do: {:error, :deleted},
           else: {:error, :not_found}
 

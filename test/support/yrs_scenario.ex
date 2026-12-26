@@ -1,7 +1,8 @@
 defmodule Yex.YrsScenario do
   @moduledoc false
-  # Random scenarios that run through the public Yex API, recorded on the Rust (yrs) build
-  # and replayed on this implementation (see test/yrs_compat_test.exs).
+  # Random scenarios that run through the public Yex API. Yex.YjsScenario repeats them on
+  # Yjs; the fixtures of test/yrs_compat_test.exs are updates that the Rust (yrs) build of
+  # y_ex made in them.
   #
   # Only the public API is used, so this file also compiles against the yrs build of y_ex.
   # A scenario is a list of operations made of plain data (no references). Running an
@@ -9,8 +10,8 @@ defmodule Yex.YrsScenario do
   # and update messages it caused, and every few steps the whole state of every document
   # (contents, encoded updates v1/v2, state vector, pending updates).
   #
-  # `generate/2` picks each operation from the current documents, runs it and records it;
-  # `replay/2` runs recorded operations. Both go through `exec/2`.
+  # `generate/2` picks each operation from the current documents, runs it with `exec/2` and
+  # records it with its observation.
 
   alias Yex.{Doc, Text, Array, XmlFragment, XmlElement, XmlText, StickyIndex, UndoManager}
 
@@ -50,26 +51,8 @@ defmodule Yex.YrsScenario do
       docs: docs,
       queue: [],
       stickies: [],
-      updates: Map.new(docs, fn {i, _} -> {i, []} end),
-      step: 0,
-      plan: nil
+      updates: Map.new(docs, fn {i, _} -> {i, []} end)
     }
-  end
-
-  # `plan` (this implementation only): step => the contents that undo step created, in
-  # the order yrs created them (see compare/3)
-  def replay(config, ops, plan \\ %{}) do
-    st = Map.put(setup(config), :plan, plan)
-
-    {_, obs} =
-      ops
-      |> Enum.with_index()
-      |> Enum.reduce({st, []}, fn {op, i}, {st, acc} ->
-        {st, o} = exec(%{st | step: i}, op)
-        {st, [o | acc]}
-      end)
-
-    Enum.reverse(obs)
   end
 
   def generate(config, seed) do
@@ -133,14 +116,12 @@ defmodule Yex.YrsScenario do
     um = st.docs[i].um
 
     r =
-      with_redo_order(st, st.docs[i].doc, fn ->
-        case what do
-          :undo -> UndoManager.undo(um)
-          :redo -> UndoManager.redo(um)
-          :stop -> UndoManager.stop_capturing(um)
-          :clear -> UndoManager.clear(um)
-        end
-      end)
+      case what do
+        :undo -> UndoManager.undo(um)
+        :redo -> UndoManager.redo(um)
+        :stop -> UndoManager.stop_capturing(um)
+        :clear -> UndoManager.clear(um)
+      end
 
     {st, effects} = drain(st)
     sizes = {UndoManager.undo_stack_size(um), UndoManager.redo_stack_size(um)}
@@ -317,27 +298,6 @@ defmodule Yex.YrsScenario do
 
   ## Observations
 
-  @doc """
-  An observation without what yrs leaves to hash map order: which changed type's observers
-  run first, the order of the events one deep observer gets, and the order of XML
-  attributes in a string.
-  """
-  def normalize({:check, docs, checks}) do
-    # yrs writes XML attributes in hash map order: `roots` has them as a map
-    {:check, Map.new(docs, fn {i, snap} -> {i, Map.delete(snap, :xml)} end), checks}
-  end
-
-  def normalize(obs) when is_tuple(obs) do
-    obs |> Tuple.to_list() |> Enum.map(&normalize/1) |> List.to_tuple()
-  end
-
-  def normalize(%{events: events, updates: updates}) do
-    events = events |> Enum.map(fn {i, n, o, evs} -> {i, n, o, Enum.sort(evs)} end) |> Enum.sort()
-    %{events: events, updates: updates}
-  end
-
-  def normalize(other), do: other
-
   defp drain(st) do
     {events, updates} = collect([], [])
 
@@ -414,23 +374,6 @@ defmodule Yex.YrsScenario do
   def plain(v) when is_tuple(v), do: v |> Tuple.to_list() |> plain() |> List.to_tuple()
   def plain(v), do: v
 
-  # (this implementation only) takes the items of a planned undo step in the recorded
-  # order, see compare/3 and Yex.Pure.Undo.redo_order/2
-  defp with_redo_order(%{plan: plan, step: step}, doc, fun)
-       when is_map_key(plan, step) and is_pid(doc.reference) do
-    contents = Map.fetch!(plan, step)
-    set_extra(doc, &Map.put(&1, :redo_order, fn s, ids -> follow_contents(s, ids, contents) end))
-    r = fun.()
-    set_extra(doc, &Map.delete(&1, :redo_order))
-    r
-  end
-
-  defp with_redo_order(_st, _doc, fun), do: fun.()
-
-  defp set_extra(doc, f) do
-    apply(Yex.Pure.DocProc, :raw, [doc.reference, fn s -> {:ok, %{s | extra: f.(s.extra)}} end])
-  end
-
   def snapshot(doc) do
     %{
       roots: Map.new(@roots, fn {name, kind} -> {name, plain(root(doc, name, kind))} end),
@@ -470,7 +413,7 @@ defmodule Yex.YrsScenario do
     end)
   end
 
-  ## Picking operations (yrs build only)
+  ## Picking operations
   #
   # yrs keeps maps of values, text attributes and new map types in hash maps, so with more
   # than one key the order they are written in changes from run to run. Values here have
@@ -752,300 +695,4 @@ defmodule Yex.YrsScenario do
     {i, rand} = :rand.uniform_s(length(list), rand)
     {Enum.at(list, i - 1), rand}
   end
-
-  # (this implementation only) Replays `ops` and compares each observation with the
-  # recorded one. Returns :ok or {:mismatch, step, op, yrs, pure} (normalized as compared).
-  #
-  # yrs redoes the items of one undo step in the order of a HashSet of pointers, which
-  # changes from run to run (yrs itself gives different updates for the same steps): the
-  # order decides the clocks of what comes back and where it goes. The replay takes the
-  # items in the order the recorded update created them (see redo_plan/2).
-  def compare(config, ops, expected) do
-    got = replay(config, ops, redo_plan(config, ops, expected))
-    first_mismatch(config, ops, expected, got)
-  end
-
-  # step => the contents an undo step created, in clock order
-  defp redo_plan(config, ops, expected) do
-    for {{{:undo, d, what}, {:undo, _, _, %{updates: ups}}}, i} <-
-          Enum.with_index(Enum.zip(ops, expected)),
-        what in [:undo, :redo],
-        {^d, {u, _}} <- ups,
-        is_binary(u),
-        into: %{} do
-      {clients, _, _} = Yex.Pure.Update.decode(u)
-      own = Map.get(clients, Enum.at(config.client_ids, d), [])
-
-      {i,
-       for(
-         st <- Enum.sort_by(own, & &1.id),
-         st.kind == :item,
-         do: {st.id, num(st.content), st.parent_sub, st.parent, Map.get(st, :origin)}
-       )}
-    end
-  end
-
-  # (the item that came back as its parent, when that was one of them)
-  defp in_parent?(item, {:id, pid}, got) when is_map_key(got, pid),
-    do: elem(item, 2) == {:item, got[pid]}
-
-  defp in_parent?(_item, _parent, _got), do: true
-
-  # the ids to redo, in the order that creates `contents`; the rest after
-  # (an update writes the key of a map entry only when it has no left origin; among items
-  # alike, the one whose children come back in it is taken)
-  defp follow_contents(s, ids, contents) do
-    items = Map.new(ids, &{&1, content_of(s, &1)})
-    {picked, _} = pick(contents, [], ids, items, %{})
-    picked = Enum.reverse(picked)
-    picked ++ (ids -- picked)
-  end
-
-  defp pick([], picked, left, _items, _got), do: {picked, left}
-  defp pick(_needs, picked, [], _items, _got), do: {picked, []}
-
-  defp pick([{nid, content, key, _, _} = need | rest], picked, left, items, got) do
-    case alike(need, rest, left, items, got) do
-      nil ->
-        # a struct of the update may hold several items that came back one after another
-        case Enum.find(left, &prefix?(elem(items[&1], 0), content)) do
-          nil ->
-            pick(rest, picked, left, items, got)
-
-          id ->
-            more = {nid, rest(content, elem(items[id], 0)), key, nil, nil}
-            pick([more | rest], [id | picked], left -- [id], items, got)
-        end
-
-      id ->
-        pick(rest, [id | picked], left -- [id], items, Map.put(got, nid, id))
-    end
-  end
-
-  # the item that `need` most likely is
-  defp alike({nid, content, key, parent, origin}, rest, left, items, got) do
-    same =
-      Enum.filter(left, &(elem(items[&1], 0) == content and in_parent?(items[&1], parent, got)))
-
-    keyed = if key == nil, do: same, else: Enum.filter(same, &(elem(items[&1], 1) == key))
-    # (a redone list item goes after its old left neighbour)
-    keyed = Enum.filter(keyed, &covers?(elem(items[&1], 3), origin)) ++ keyed
-
-    keyed = Enum.uniq(keyed)
-
-    children = for {_, child, _, {:id, ^nid}, _} <- rest, do: child
-
-    parents_ok =
-      Enum.filter(keyed ++ (same -- keyed), fn c ->
-        inside = for id <- left, elem(items[id], 2) == {:item, c}, do: elem(items[id], 0)
-        Enum.all?(children, fn cn -> Enum.any?(inside, &same_start?(&1, cn)) end)
-      end)
-
-    List.first(parents_ok) || List.first(keyed) || List.first(same)
-  end
-
-  defp same_start?(a, b), do: a == b or prefix?(a, b)
-
-  # (an update may write a big integer as a float)
-  defp num({:any, l}), do: {:any, num(l)}
-  defp num({:embed, v}), do: {:embed, num(v)}
-  defp num(l) when is_list(l), do: Enum.map(l, &num/1)
-  defp num(m) when is_map(m) and not is_struct(m), do: Map.new(m, fn {k, v} -> {k, num(v)} end)
-  defp num(n) when is_integer(n), do: n * 1.0
-  defp num(x), do: x
-
-  # (structs may be cut in other places there: the old left neighbour holds the origin)
-  defp covers?({c, k, len}, {c, o}), do: k <= o and o < k + len
-  defp covers?(_left, _origin), do: false
-
-  defp prefix?({:string, a}, {:string, b}), do: a != b and String.starts_with?(b, a)
-  defp prefix?({:any, a}, {:any, b}), do: a != b and List.starts_with?(b, a)
-  defp prefix?(_, _), do: false
-
-  defp rest({:string, b}, {:string, a}),
-    do: {:string, binary_part(b, byte_size(a), byte_size(b) - byte_size(a))}
-
-  defp rest({:any, b}, {:any, a}), do: {:any, Enum.drop(b, length(a))}
-
-  defp content_of(s, id) do
-    it = apply(Yex.Pure.Store, :item, [s, id])
-
-    content =
-      case elem(it, 9) do
-        {:any_chunks, chunks, _} -> {:any, chunks |> Enum.reverse() |> Enum.concat()}
-        c -> c
-      end
-      |> num()
-
-    # where it would come back after: its left neighbour, or for a map entry the entry
-    # its key has now
-    left =
-      case elem(it, 8) do
-        nil ->
-          elem(it, 3)
-
-        key ->
-          case apply(Yex.Pure.Store, :branch, [s, elem(it, 7)]) do
-            %{map: %{^key => cur}} -> cur
-            _ -> nil
-          end
-      end
-
-    left =
-      case left do
-        nil -> nil
-        {c, k} = l -> {c, k, elem(apply(Yex.Pure.Store, :item, [s, l]), 2)}
-      end
-
-    {content, elem(it, 8), elem(it, 7), left}
-  end
-
-  defp first_mismatch(config, ops, expected, got) do
-    undo? = Enum.any?(config.undo, &(&1 != nil))
-
-    [ops, expected, got]
-    |> Enum.zip()
-    |> Enum.with_index()
-    |> Enum.find_value(:ok, fn {{op, want, have}, i} ->
-      want = want |> normalize() |> canon_updates(op, undo?)
-      have = have |> normalize() |> canon_updates(op, undo?)
-
-      if want == have or kept_type?(config, op, want, have),
-        do: nil,
-        else: {:mismatch, i, op, want, have}
-    end)
-  end
-
-  # yrs's undo manager keeps in the document everything it ever tracked (until cleared),
-  # so a sticky index inside a deleted type still resolves to its start there. Yex.
-  # UndoManager keeps only what its stacks can still bring back, outside the document.
-  defp kept_type?(
-         config,
-         {:sticky_get, k},
-         {:sticky_get, {:ok, %{index: 0}}},
-         {:sticky_get, :error}
-       ) do
-    _ = k
-    Enum.any?(config.undo, &(&1 != nil))
-  end
-
-  defp kept_type?(_config, _op, _want, _have), do: false
-
-  # (this implementation only) How updates are compared.
-  #
-  # Where structs are cut: yrs does not merge back a struct that a position lookup or a
-  # remote struct's origin split (so its own updates depend on the order they were
-  # applied in); this implementation merges back every split, as Yjs does. Updates are
-  # compared with mergeable neighbours joined.
-  #
-  # With an undo manager: yrs keeps what the manager tracks from the garbage collection,
-  # with its content; Yex.UndoManager keeps that content in its own stack and lets the
-  # document collect it. So the updates differ in what their own delete set covers:
-  # those parts are compared as dead clock ranges.
-  def canon_updates({:send, held, up}, {:send, _, _, ver}, undo?),
-    do: {:send, held, canon(up, ver, undo?)}
-
-  def canon_updates({:check, docs, checks}, _op, undo?) do
-    docs =
-      Map.new(docs, fn {i, snap} ->
-        {i,
-         %{
-           snap
-           | v1: canon(snap.v1, :v1, undo?),
-             v2: canon(snap.v2, :v2, undo?),
-             pending: canon(snap.pending, :v1, undo?)
-         }}
-      end)
-
-    checks =
-      Map.new(checks, fn
-        {i, nil} ->
-          {i, nil}
-
-        {i, c} ->
-          {i,
-           %{
-             c
-             | merged: canon(c.merged, :v1, undo?),
-               v2: canon(c.v2, :v2, undo?),
-               back: canon(c.back, :v1, undo?),
-               diff: canon(c.diff, :v1, undo?),
-               meta: if(undo?, do: nil, else: c.meta)
-           }}
-      end)
-
-    {:check, docs, checks}
-  end
-
-  def canon_updates(obs, _op, undo?) when is_tuple(obs) do
-    obs
-    |> Tuple.to_list()
-    |> Enum.map(fn
-      %{events: _, updates: ups} = e ->
-        %{e | updates: Enum.map(ups, fn {i, {u, o}} -> {i, {canon(u, :v1, undo?), o}} end)}
-
-      x ->
-        x
-    end)
-    |> List.to_tuple()
-  end
-
-  def canon_updates(obs, _op, _undo?), do: obs
-
-  defp dead?(%{kind: :gc}, _deleted), do: true
-  defp dead?(%{kind: :skip}, _deleted), do: false
-
-  defp dead?(%{id: {_, k}, len: l}, deleted),
-    do: Enum.any?(deleted, fn {dk, dl} -> dk <= k and k + l <= dk + dl end)
-
-  defp canon(bin, ver, undo?) when is_binary(bin) do
-    {clients, ds, _} =
-      case ver do
-        :v1 -> Yex.Pure.Update.decode(bin)
-        :v2 -> Yex.Pure.UpdateV2.decode(bin)
-      end
-
-    clients =
-      Map.new(clients, fn {c, structs} ->
-        dead? = &(undo? and dead?(&1, Map.get(ds, c, [])))
-
-        parts =
-          structs
-          |> Enum.sort_by(& &1.id)
-          |> Enum.map(&if(dead?.(&1), do: %{kind: :gc, id: &1.id, len: &1.len}, else: &1))
-          |> Enum.reduce([], fn
-            r, [l | acc] -> join(l, r, c, acc)
-            r, [] -> [r]
-          end)
-          |> Enum.reverse()
-
-        {c, parts}
-      end)
-
-    {clients, ds}
-  catch
-    _ -> bin
-  end
-
-  defp canon(other, _ver, _undo?), do: other
-
-  defp join(%{kind: :gc, id: {_, lk}, len: ll} = l, %{kind: :gc, id: {_, rk}, len: rl}, _c, acc)
-       when lk + ll == rk,
-       do: [%{l | len: ll + rl} | acc]
-
-  defp join(%{kind: :item, id: {_, lk}, len: ll} = l, %{kind: :item, id: {_, rk}} = r, c, acc)
-       when lk + ll == rk do
-    if r.origin == {c, lk + ll - 1} and r.right_origin == l.right_origin do
-      case {l.content, r.content} do
-        {{:string, a}, {:string, b}} -> [%{l | len: ll + r.len, content: {:string, a <> b}} | acc]
-        {{:any, a}, {:any, b}} -> [%{l | len: ll + r.len, content: {:any, a ++ b}} | acc]
-        {{:deleted}, {:deleted}} -> [%{l | len: ll + r.len} | acc]
-        _ -> [r, l | acc]
-      end
-    else
-      [r, l | acc]
-    end
-  end
-
-  defp join(l, r, _c, acc), do: [r, l | acc]
 end

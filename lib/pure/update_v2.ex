@@ -191,7 +191,7 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   @doc "Encodes the structs newer than `remote_sv` plus the delete set, straight from the store."
-  def encode_state_as_update(%Store{} = s, remote_sv) do
+  def encode_state_as_update(%Store{pending: nil, pending_ds: nil} = s, remote_sv) do
     specs = Update.client_specs(s, remote_sv)
 
     clients =
@@ -204,6 +204,10 @@ defmodule Yex.Pure.UpdateV2 do
 
     encode_decoded(clients, {:encoded, store_ds(s)}, true)
   end
+
+  # with something waiting for missing structs (see Update.encode_state_as_update/2)
+  def encode_state_as_update(%Store{} = s, remote_sv),
+    do: s |> Update.encode_state_as_update(remote_sv) |> from_v1()
 
   # The store's delete set in one pass over it (see Store.reduce_ds/3).
   defp store_ds(s) do
@@ -274,15 +278,13 @@ defmodule Yex.Pure.UpdateV2 do
     e |> write_ds(ds) |> finish()
   end
 
-  defp first_clock({:item, itm(id: {_, k}), off}), do: k + off
-  defp first_clock({:skip, k, _len}), do: k
+  defp first_clock({itm(id: {_, k}), off}), do: k + off
   defp first_clock(itm(id: {_, k})), do: k
   defp first_clock(%{id: {_, k}}), do: k
 
   # store entries and items are written as they are, without building a struct map
-  defp write_struct(e, {:item, it, 0}), do: write_struct(e, it)
-  defp write_struct(e, {:item, it, off}), do: write_struct(e, item_struct(it, off))
-  defp write_struct(e, {:skip, _k, len}), do: e |> push(:info, 10) |> rest(Lib0.var_uint(len))
+  defp write_struct(e, {it, 0}), do: write_struct(e, it)
+  defp write_struct(e, {it, off}), do: write_struct(e, item_struct(it, off))
 
   defp write_struct(e, itm(content: {:gc}, len: len)), do: e |> push(:info, 0) |> push(:len, len)
 
@@ -374,8 +376,8 @@ defmodule Yex.Pure.UpdateV2 do
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
       |> Enum.reject(fn {_, r} -> r == [] end)
-      # ascending clients, like yrs (a BTreeMap)
-      |> Enum.sort_by(fn {c, _} -> c end)
+      # the highest client first, as Yjs writes them
+      |> Enum.sort(:desc)
 
     rest(e, [
       Lib0.var_uint(length(entries)),

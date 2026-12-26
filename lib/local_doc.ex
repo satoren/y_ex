@@ -272,10 +272,10 @@ defmodule Yex.LocalDoc do
   @spec encode_state_vector(t(), version()) :: binary()
   def encode_state_vector(doc, version \\ :v1)
 
-  def encode_state_vector(%__MODULE__{store: s}, :v1), do: Update.encode_sv(Store.public_sv(s))
+  def encode_state_vector(%__MODULE__{store: s}, :v1), do: Update.encode_sv(s.sv)
 
   def encode_state_vector(%__MODULE__{store: s}, :v2),
-    do: UpdateV2.encode_sv_framed(Store.public_sv(s))
+    do: UpdateV2.encode_sv_framed(s.sv)
 
   @doc "Encodes everything the holder of `state_vector` lacks (all of it when nil)."
   @spec encode_state_as_update(t(), binary() | nil, version()) ::

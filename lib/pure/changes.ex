@@ -70,17 +70,17 @@ defmodule Yex.Pure.Changes do
 
   @doc "The update from `old` to `new` (v1), nil when nothing changed."
   def update(old, new) do
-    before = Store.public_sv(old)
+    before = old.sv
     ds = deleted_since(old, new)
 
-    if ds == %{} and Store.public_sv(new) == before and new.sv == old.sv,
+    if ds == %{} and new.sv == before,
       do: nil,
       else: Update.encode_txn_update(new, before, ds)
   end
 
   @doc "`new`'s store as it was at the commit of a transaction from `old`, nil without changes."
   def view(old, new) do
-    before = Store.public_sv(old)
+    before = old.sv
     ds = deleted_since(old, new)
     added = for {c, k} <- new.sv, k > Map.get(before, c, 0), do: {c, Map.get(before, c, 0)}
 
@@ -100,7 +100,6 @@ defmodule Yex.Pure.Changes do
       t = %{
         origin: nil,
         before_state: before,
-        before_sv: old.sv,
         ds: ds,
         changed: changed(s, before, ds),
         marks0: old.marks,

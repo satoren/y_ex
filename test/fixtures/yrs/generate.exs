@@ -7,8 +7,8 @@
 #     mix run <this repo>/test/fixtures/yrs/generate.exs <this repo>
 #
 # It writes test/fixtures/yrs/*.bin in this repository (SEEDS runs of STEPS steps per
-# configuration; FIRST sets the first seed). test/yrs_compat_test.exs replays
-# them here and compares every observation.
+# configuration; FIRST sets the first seed). test/yrs_compat_test.exs loads
+# the updates recorded in them here.
 [root | _] = System.argv()
 Code.require_file(Path.join(root, "test/support/yrs_scenario.ex"))
 

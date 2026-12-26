@@ -10,13 +10,14 @@ defmodule Yex.Pure.Txn do
       | txn: %{
           ref: ref,
           origin: origin,
-          before_state: Store.public_sv(s),
-          before_sv: s.sv,
+          before_state: s.sv,
           # search markers as they were: events find their way with them (Events)
           marks0: s.marks,
           ds: %{},
+          # the clients in `ds`, the last to get there first
+          ds_order: [],
           changed: %{},
-          # clients whose state or holes changed, see Store.touch/2
+          # clients whose state changed, see Store.touch/2
           touched: %{},
           merge: [],
           # formats integrated (ids), see Text.cleanup_formatting/1
@@ -38,12 +39,13 @@ defmodule Yex.Pure.Txn do
 
   defp commit(%Store{txn: t} = s, want_update) do
     ds = normalized(t.ds)
-    s = %{s | txn: %{t | ds: ds}}
-    after_state = Store.public_sv(s)
+    t = %{t | ds: ds}
+    s = %{s | txn: t}
+    after_state = s.sv
 
     # only the touched clients can differ: comparing those beats comparing the whole maps
     # of a document with many clients
-    changed? = ds != %{} or any_changed?(t, s.sv, after_state)
+    changed? = ds != %{} or any_changed?(t, after_state)
 
     # observer events (computed before gc)
     quiet = map_size(s.subs) == 0 and not is_map_key(s.extra, :undo)
@@ -51,12 +53,12 @@ defmodule Yex.Pure.Txn do
     kinds = sub_kinds(s.subs)
 
     s = if wanted?(kinds, :observe, :observe_deep), do: Events.emit(s), else: s
-    {s, %{ds: ds} = t} = cleanup_formats(s, %{t | ds: ds}, quiet, after_state)
     s = if quiet, do: s, else: Yex.Pure.Undo.after_transaction(s)
+    {s, cleanup} = cleanup_formats(s, t, quiet, after_state)
 
     s = s |> collect(ds) |> merge_all(t, ds, after_state)
 
-    # update messages, after gc and merge like yrs: what this transaction removed again
+    # update messages, after gc and merge: what this transaction removed again
     # goes out as deleted content
     update =
       if changed? and (want_update or wanted?(kinds, :update_v1, :update_v2)),
@@ -69,7 +71,16 @@ defmodule Yex.Pure.Txn do
     s = Yex.Pure.Subdocs.after_commit(s, t)
     s = Store.compact_ds(s)
 
-    {s, update}
+    if cleanup == nil, do: {s, update}, else: commit_cleanup(s, cleanup, t, want_update)
+  end
+
+  # commits the formatting cleanup; the update wanted is that of both transactions
+  defp commit_cleanup(s, cleanup, t, want_update) do
+    {s, _} = commit(%{s | txn: cleanup}, false)
+    ds = Map.merge(t.ds, cleanup.ds, fn _, a, b -> a ++ b end)
+
+    {s,
+     if(want_update, do: Update.encode_txn_update(s, t.before_state, normalized(ds), t.touched))}
   end
 
   defp collect(s, ds) when ds == %{} or s.skip_gc, do: s
@@ -80,21 +91,21 @@ defmodule Yex.Pure.Txn do
   defp normalized(ds) when ds == %{}, do: ds
   defp normalized(ds), do: Store.normalize_ds(ds)
 
-  # like yrs: after the observers, formats that a remote change made redundant are
-  # deleted in this same transaction (the update and the undo manager see them).
+  # Like Yjs: after the observers, formats that a remote change made redundant are deleted,
+  # in a transaction of its own (local, without an origin) that is committed next. Returns
+  # that transaction, nil when there was nothing to do.
   # extra :no_format_cleanup turns it off (tests: the state the observers saw)
   defp cleanup_formats(s, %{local: false} = t, quiet, after_state)
        when not is_map_key(s.extra, :no_format_cleanup) do
     if fmt_changed?(s, t, quiet, after_state) do
-      s = Yex.Pure.Text.cleanup_formatting(s)
-      ds = normalized(s.txn.ds)
-      {%{s | txn: %{s.txn | ds: ds}}, %{t | ds: ds, merge: s.txn.merge}}
+      s = s |> begin(nil, make_ref()) |> Yex.Pure.Text.cleanup_formatting(t)
+      {%{s | txn: t}, if(s.txn.ds != %{}, do: s.txn)}
     else
-      {s, t}
+      {s, nil}
     end
   end
 
-  defp cleanup_formats(s, t, _quiet, _after_state), do: {s, t}
+  defp cleanup_formats(s, _t, _quiet, _after_state), do: {s, nil}
 
   defp notify_committed(s, kinds, t, after_state, update) do
     cleanup = fn ->
@@ -242,10 +253,9 @@ defmodule Yex.Pure.Txn do
     end
   end
 
-  defp any_changed?(t, sv, after_state) do
+  defp any_changed?(t, after_state) do
     Enum.any?(Map.keys(t.touched), fn c ->
-      Map.get(sv, c) != Map.get(t.before_sv, c) or
-        Map.get(after_state, c) != Map.get(t.before_state, c)
+      Map.get(after_state, c) != Map.get(t.before_state, c)
     end)
   end
 

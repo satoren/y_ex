@@ -2,12 +2,12 @@ defmodule Yex.EncodeWalkTest do
   use ExUnit.Case, async: true
   alias Yex.LocalDoc
   alias Yex.LocalDoc.{Array, Map, Text}
-  alias Yex.Pure.Update
+  alias Yex.Pure.{Update, UpdateV2}
 
-  # encode_structs/2 walks each client's structs by clock and writes the common ones
-  # itself; it must give the bytes of the general path for any document and any
+  # The v1 encoder walks each client's structs by clock and writes the common ones itself;
+  # the v2 encoder goes another way. Both must hold the same, for any document and any
   # remote state vector.
-  test "same bytes as the general path" do
+  test "v1 and v2 updates hold the same" do
     t = LocalDoc.text("t")
     a = LocalDoc.array("a")
     m = LocalDoc.map("m")
@@ -57,12 +57,12 @@ defmodule Yex.EncodeWalkTest do
 
   defp check(docs) do
     for d <- docs, peer <- docs do
-      sv = LocalDoc.encode_state_vector(peer)
-      {remote, _} = Update.decode_sv(sv)
+      {remote, _} = Update.decode_sv(LocalDoc.encode_state_vector(peer))
 
       for remote <- [%{}, remote, Elixir.Map.new(remote, fn {c, k} -> {c, div(k, 2)} end)] do
-        assert Update.encode_structs(d.store, remote) ==
-                 Update.encode_structs_general(d.store, remote)
+        v1 = d.store |> Update.encode_state_as_update(remote) |> Update.decode()
+        v2 = d.store |> UpdateV2.encode_state_as_update(remote) |> UpdateV2.decode()
+        assert v1 == v2
       end
     end
   end
