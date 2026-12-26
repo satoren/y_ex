@@ -38,13 +38,15 @@ defmodule Yex.Pure.Revert do
 
   # the structs of `old` in the deleted ranges, cut to them, and the branches of types
   # among them
-  defp save(old, ds) do
+  def save(old, ds, keep? \\ fn _ -> true end) do
     for {c, ranges} <- ds,
         {k, l} <- ranges,
-        {_, ok} = oid <- Store.client_structs_between(old, c, k, k + l),
+        {_, ok} = oid <- structs_between(old, c, k, k + l),
+        it = Store.item(old, oid),
+        itm(it, :content) not in [{:deleted}, {:gc}],
+        keep?.(it),
         reduce: %{items: %{}, branches: %{}} do
       acc ->
-        it = Store.item(old, oid)
         olen = itm(it, :len)
         from = max(k, ok)
         to = min(k + l, ok + olen)
@@ -65,6 +67,23 @@ defmodule Yex.Pure.Revert do
           _ ->
             acc
         end
+    end
+  end
+
+  # a delete set range usually starts at a struct: walk from it without the index
+  defp structs_between(s, c, k, stop) do
+    case walk(s.items, c, k, stop, []) do
+      :hole -> Store.client_structs_between(s, c, k, stop)
+      ids -> ids
+    end
+  end
+
+  defp walk(_items, _c, k, stop, acc) when k >= stop, do: :lists.reverse(acc)
+
+  defp walk(items, c, k, stop, acc) do
+    case items do
+      %{{^c, ^k} => it} -> walk(items, c, k + itm(it, :len), stop, [{c, k} | acc])
+      _ -> :hole
     end
   end
 
@@ -113,7 +132,7 @@ defmodule Yex.Pure.Revert do
   # struct gets the content of the saved pieces it covers. Where two of those pieces cannot
   # merge (a string and a format, once both deleted, merge as plain deletions), it is cut
   # in two, as the structs of a document that kept the content would be.
-  defp restore(s, saved, ds) do
+  def restore(s, saved, ds) do
     s =
       Enum.reduce(for({c, r} <- ds, {k, l} <- r, cut <- [{c, k}, {c, k + l}], do: cut), s, fn {c,
                                                                                                k},
@@ -121,15 +140,27 @@ defmodule Yex.Pure.Revert do
         cut(s, c, k)
       end)
 
-    by_client = Enum.group_by(Map.values(saved.items), fn o -> elem(itm(o, :id), 0) end)
+    by_client =
+      saved.items
+      |> Map.values()
+      |> Enum.group_by(fn o -> elem(itm(o, :id), 0) end)
+      |> Map.new(fn {c, l} -> {c, Enum.sort_by(l, &itm(&1, :id))} end)
 
     s =
       for {c, ranges} <- ds, {k, l} <- ranges, reduce: s do
-        s -> restore_range(s, Enum.sort_by(Map.get(by_client, c, []), &itm(&1, :id)), c, k, k + l)
+        s ->
+          # the saved structs over this range only
+          over = for o <- Map.get(by_client, c, []), overlaps?(o, k, k + l), do: o
+          if over == [], do: s, else: restore_range(s, over, c, k, k + l)
       end
 
     # a deleted type lost its branch to the garbage collection too
     %{s | branches: Map.merge(saved.branches, s.branches)}
+  end
+
+  defp overlaps?(o, from, to) do
+    {_, ok} = itm(o, :id)
+    ok < to and ok + itm(o, :len) > from
   end
 
   defp restore_range(s, _saved, _c, k, stop) when k >= stop, do: s
