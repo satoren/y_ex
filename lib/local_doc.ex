@@ -11,6 +11,8 @@ defmodule Yex.LocalDoc do
   It is written in Elixir and calls no native code, unlike `Yex.Doc`, which is the Rust
   implementation (yrs). The two exchange updates, and their shared types are not
   interchangeable: a `Yex.LocalDoc.Text` is of no use to `Yex.Text`, nor the other way.
+  The next major version of y_ex removes `Yex.Doc` and keeps this one, see
+  [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
 
   ## Shared types
 

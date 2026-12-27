@@ -8,6 +8,12 @@ defmodule Yex.Text do
   - Apply formatting attributes (bold, italic, etc.)
   - Support for Quill Delta format for change tracking
   - Collaborative editing with conflict resolution
+
+  > #### Goes away in the next major version {: .info}
+  >
+  > This module belongs to the implementation on yrs, which the next major version of y_ex
+  > removes in favour of `Yex.LocalDoc`. See
+  > [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
   """
   defstruct [
     :doc,

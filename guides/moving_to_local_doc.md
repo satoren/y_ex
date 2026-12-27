@@ -1,0 +1,147 @@
+# Moving from Yex.Doc to Yex.LocalDoc
+
+y_ex has two implementations of Yjs documents:
+
+- `Yex.Doc` with its shared types, `Yex.Awareness`, `Yex.UndoManager`, `Yex.DocServer` and
+  `Yex.Sync.SharedDoc` run on [yrs](https://github.com/y-crdt/y-crdt), a native library.
+- `Yex.LocalDoc`, `Yex.LocalAwareness` and `Yex.LocalDocServer` are written in Elixir.
+
+**The next major version removes the first and keeps the second.** Until then both are
+there, `Yex.Doc` works as before, and nothing warns about using it.
+
+Stored updates, clients and other servers need no change: both read and write the same Yjs
+updates (v1 and v2). So a project can move one place at a time, with the two exchanging
+updates in between.
+
+## What is different
+
+A `Yex.Doc` is a handle to a document that changes. A `Yex.LocalDoc` is a value, like a map:
+a function that writes returns the new document, and the old one stays as it was.
+
+    iex> alias Yex.LocalDoc
+    iex> text = LocalDoc.text("text")
+    iex> doc = LocalDoc.new()
+    iex> doc = LocalDoc.Text.insert(doc, text, 0, "Hello")
+    iex> LocalDoc.Text.to_string(doc, text)
+    "Hello"
+
+- The document is the first argument of every function. A shared type such as `text` only
+  names a place in it, so it can be a module attribute.
+- The document belongs to the process that holds it. To share one between processes, keep
+  it in a process of your own, such as a `Yex.LocalDocServer`.
+- Nothing is sent when it changes. Compare the document before and after instead.
+- `insert`, `set` and the like return the document, not `:ok`.
+- Where yrs and Yjs differ, `Yex.LocalDoc` does what Yjs does. For example, an update that
+  arrives before one it builds on waits for it, and formatting past the end of a text adds
+  newlines instead of raising.
+
+## Documents and updates
+
+| `Yex.Doc` | `Yex.LocalDoc` |
+|---|---|
+| `Yex.Doc.new()`, `Yex.Doc.with_options(options)` | `LocalDoc.new(client_id: 1, ...)` |
+| `Yex.Doc.get_text(doc, "t")`, `get_array`, `get_map`, `get_xml_fragment` | `LocalDoc.text("t")`, `array`, `map`, `xml_fragment` |
+| `Yex.apply_update(doc, update)`, `apply_update_v2` | `{:ok, doc} = LocalDoc.apply_update(doc, update, :v1)`, `:v2` |
+| `Yex.encode_state_as_update(doc, sv)`, `..._v2` | `LocalDoc.encode_state_as_update(doc, sv, :v1)`, `:v2` |
+| `{:ok, sv} = Yex.encode_state_vector(doc)` | `sv = LocalDoc.encode_state_vector(doc)` |
+| `Yex.Doc.transaction(doc, origin, fun)` | mostly not needed; `LocalDoc.transaction(doc, origin, fun)` for long runs of edits |
+| `Yex.get_pending_update(doc)`, `Yex.Doc.prune_pending(doc)` | `LocalDoc.pending_update(doc)`, `LocalDoc.prune_pending(doc)` |
+| `Yex.SharedType.branch_id(type)`, `resolve(doc, id)` | `type.id`, `LocalDoc.resolve(doc, id)` |
+| `Yex.snapshot(doc)` | `LocalDoc.snapshot(doc)` |
+| `Yex.StickyIndex.new(text, i, :after)`, `get_offset(sticky)` | `LocalDoc.sticky_index(doc, text, i, :after)`, `LocalDoc.sticky_index_offset(doc, sticky)` |
+
+Load what is stored, and go on from there:
+
+    iex> alias Yex.LocalDoc
+    iex> old = Yex.Doc.new()
+    iex> Yex.Text.insert(Yex.Doc.get_text(old, "text"), 0, "stored")
+    iex> {:ok, update} = Yex.encode_state_as_update(old)
+    iex> {:ok, doc} = LocalDoc.apply_update(LocalDoc.new(), update)
+    iex> LocalDoc.Text.to_string(doc, LocalDoc.text("text"))
+    "stored"
+
+## Shared types
+
+`Yex.Text.insert(text, 0, "a")` becomes `LocalDoc.Text.insert(doc, text, 0, "a")`, and so on
+for `Array`, `Map`, `XmlFragment`, `XmlElement` and `XmlText`. New nested types are given as
+the same prelims (`Yex.TextPrelim`, `Yex.MapPrelim`, ...). These have another name or form:
+
+| `Yex` | `Yex.LocalDoc` |
+|---|---|
+| `Yex.Array.delete_range(a, i, n)`, `delete(a, i)` | `LocalDoc.Array.delete(doc, a, i, n)` |
+| `Yex.Array.unshift(a, value)` | `LocalDoc.Array.insert(doc, a, 0, value)` |
+| `Yex.Array.slice(a, i, n)`, `member?(a, value)` | `Enum.slice/3`, `Enum.member?/2` on `LocalDoc.Array.to_list(doc, a)` |
+| `Yex.Text.quote(t, i, n)`, `Yex.Array.quote(a, i, n)` | `LocalDoc.Text.quote_range(doc, t, i, n)`, `LocalDoc.Array.quote_range(doc, a, i, n)` |
+| `Yex.Map.to_json(m)`, `Yex.Array.to_json(a)` | `LocalDoc.to_json(doc, m)` |
+| `Yex.XmlElement.get_attribute(e, k)`, `insert_attribute(e, k, v)` | `LocalDoc.XmlElement.attribute(doc, e, k)`, `set_attribute(doc, e, k, v)` |
+| `Yex.XmlElement.get_tag(e)` | `LocalDoc.XmlElement.tag(doc, e)` |
+| `Yex.XmlFragment.tree_walker(f)`, `query_selector_all(f, "p")` | `LocalDoc.XmlFragment.descendants(doc, f)`, `elements(doc, f, "p")` |
+
+## Observing changes
+
+Instead of `observe`, `observe_deep` and `Yex.Doc.monitor_update`, compare two states. The
+events are the same structs, without an origin:
+
+    iex> alias Yex.LocalDoc
+    iex> text = LocalDoc.text("text")
+    iex> old = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "Hello")
+    iex> new = LocalDoc.Text.insert(old, text, 5, "!")
+    iex> LocalDoc.changes(old, new, text).delta
+    [%{retain: 5}, %{insert: "!"}]
+    iex> {:ok, peer} = LocalDoc.apply_update(old, LocalDoc.diff(old, new))
+    iex> LocalDoc.Text.to_string(peer, text)
+    "Hello!"
+
+## Undo
+
+`Yex.UndoManager` watches a document. `Yex.LocalDoc.UndoHistory` is given the edits to undo
+later, so there are no tracked origins: record only your own.
+
+    iex> alias Yex.LocalDoc
+    iex> alias Yex.LocalDoc.UndoHistory
+    iex> text = LocalDoc.text("text")
+    iex> old = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "Hello")
+    iex> new = LocalDoc.Text.insert(old, text, 5, "!")
+    iex> history = UndoHistory.record(UndoHistory.new(scope: [text]), old, new)
+    iex> {:ok, doc, _history} = UndoHistory.undo(history, new)
+    iex> LocalDoc.Text.to_string(doc, text)
+    "Hello"
+
+## Awareness
+
+The functions of `Yex.LocalAwareness` have the names of those of `Yex.Awareness`, and return
+the new awareness. `apply_update/2` and `remove_states/2` also return what changed, in place
+of `monitor_change` and `monitor_update`.
+
+## Servers
+
+`use Yex.LocalDocServer` in place of `use Yex.DocServer`. It answers the same messages, so
+clients notice nothing. The callbacks change:
+
+| `Yex.DocServer` | `Yex.LocalDocServer` |
+|---|---|
+| `handle_update_v1(doc, update, origin, state)` | `handle_update_v1(update, origin, state)`, the document is `state.doc` |
+| `handle_awareness_update(awareness, changes, origin, state)` | `handle_awareness_update(changes, origin, state)`, the awareness is `state.awareness` |
+| `handle_awareness_change(awareness, changes, origin, state)` | `handle_awareness_change(changes, origin, state)` |
+| editing `state.doc` in a callback | `update_doc(state, fun, origin)`, which returns the new state |
+| observing a shared type in `init/2` | `handle_doc_change(old, origin, state)` with `LocalDoc.changes(old, state.doc, type)` |
+
+`accept_update/4` is new: it can refuse a client's update before it is applied.
+
+## What Yex.LocalDoc does not do yet
+
+These have no replacement in Elixir. If you need one of them, stay on `Yex.Doc` for now:
+
+- `Yex.Sync.SharedDoc`: a ready-made server with persistence, observing processes, automatic
+  exit and throttled awareness. `Yex.LocalDocServer` handles the messages only.
+- Working on updates without a document: `Yex.merge_updates/1`, `Yex.diff_update/2`,
+  `Yex.encode_state_vector_from_update/1`, `Yex.parse_update_meta/1` and the conversions
+  between v1 and v2.
+- `Yex.Sync`: encoding and decoding protocol messages by hand.
+- Storing or sending a sticky index or a snapshot: the encoding and decoding functions of
+  `Yex.StickyIndex` and `Yex.Snapshot`.
+- Inserting, loading and destroying sub documents. `Yex.LocalDoc.subdocs/1` gives their guids.
+- Copying a shared type as a prelim (`as_prelim`).
+
+Some operations are also slower than on yrs, most of all encoding a large document as a
+whole, loading one, and reading a long text as a string.

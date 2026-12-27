@@ -12,6 +12,14 @@ the commit history.
 
 ## [Unreleased]
 
+### Deprecated
+
+- **The implementation on yrs goes away in the next major version**: `Yex.Doc`, its shared
+  types, `Yex.Awareness`, `Yex.UndoManager`, `Yex.DocServer` and `Yex.Sync.SharedDoc`.
+  `Yex.LocalDoc` and what goes with it take their place. Nothing changes until then, and
+  the compiler does not warn. See
+  [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md). ([#397])
+
 ### Added
 
 - `Yex.LocalDoc`, `Yex.LocalAwareness` and `Yex.LocalDocServer` (experimental): documents

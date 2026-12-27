@@ -43,7 +43,7 @@ defmodule Yex.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      extras: ["README.md", "guides/moving_to_local_doc.md", "CHANGELOG.md", "LICENSE"],
       groups_for_modules: [
         Document: [
           Yex,
@@ -143,6 +143,7 @@ defmodule Yex.MixProject do
         "native/yex/Cargo.*",
         "native/yex/Cross.*",
         "native/yex/README.md",
+        "guides",
         "README.md",
         "CHANGELOG.md",
         "checksum-*.exs",
