@@ -102,6 +102,7 @@ defmodule Yex.Pure.Json do
     end
 
     def decode(bin) when is_binary(bin) do
+      unless String.valid?(bin), do: throw({:json, :invalid_utf8})
       {v, rest} = value(ws(bin))
 
       case ws(rest) do
@@ -224,8 +225,10 @@ defmodule Yex.Pure.Json do
     end
 
     defp string(<<?\\, ?u, h::binary-4, r::binary>>, acc) do
-      case Integer.parse(h, 16) do
-        {cp, ""} when cp not in 0xD800..0xDFFF -> string(r, [<<cp::utf8>> | acc])
+      with true <- h =~ ~r/\A[0-9a-fA-F]{4}\z/,
+           cp when cp not in 0xD800..0xDFFF <- String.to_integer(h, 16) do
+        string(r, [<<cp::utf8>> | acc])
+      else
         _ -> throw({:json, :invalid_escape})
       end
     end
@@ -238,16 +241,12 @@ defmodule Yex.Pure.Json do
     defp number(b) do
       {num, r} = take_number(b, [])
 
-      if String.contains?(num, [".", "e", "E"]) do
-        case Float.parse(num) do
-          {f, ""} -> {f, r}
-          _ -> throw({:json, :invalid_number})
-        end
-      else
-        case Integer.parse(num) do
-          {i, ""} -> {i, r}
-          _ -> throw({:json, :invalid_number})
-        end
+      case Regex.run(~r/\A(-?(?:0|[1-9][0-9]*))(\.[0-9]+)?([eE][+-]?[0-9]+)?\z/, num) do
+        nil -> throw({:json, :invalid_number})
+        [_, _] -> {String.to_integer(num), r}
+        # (`1e5` is no float to Elixir)
+        [_, int, "", exponent] -> {String.to_float(int <> ".0" <> exponent), r}
+        _ -> {String.to_float(num), r}
       end
     end
 
