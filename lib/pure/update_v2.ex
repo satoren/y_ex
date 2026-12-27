@@ -2,9 +2,8 @@ defmodule Yex.Pure.UpdateV2 do
   @moduledoc false
   # Yjs update format v2 (UpdateEncoderV2 / UpdateDecoderV2 with the lib0 column encoders).
   #
-  # v2 updates are converted to and from v1: `to_v1/1` decodes the columns into the same
-  # struct maps `Yex.Pure.Update.decode/1` returns and re-encodes them as v1, `from_v1/1`
-  # does the opposite. Everything else (integration, merging, diffing) runs on v1.
+  # `decode/1` reads the columns into the struct maps `Yex.Pure.Update.decode/1` returns,
+  # `from_v1/1` converts a v1 update.
 
   import Bitwise
   import Yex.Pure.Item
@@ -781,24 +780,5 @@ defmodule Yex.Pure.UpdateV2 do
     d = new_dec(bin)
     {sv, _rest} = Update.decode_sv(d.rest)
     sv
-  end
-
-  @doc "v2 framing around raw rest bytes plus strings for the string column (sync messages)."
-  def frame(rest_io, strs \\ []) do
-    e = Enum.reduce(strs, new_enc(), &push(&2, :str, &1))
-    e |> rest(rest_io) |> finish()
-  end
-
-  def unframe(bin) do
-    d = new_dec(bin)
-    {d.rest, d}
-  end
-
-  def next_string(d), do: rd_str(d)
-
-  @doc "Converts a v2 update to v1."
-  def to_v1(v2) when is_binary(v2) do
-    {clients, ds, _rest} = decode(v2)
-    Update.encode_decoded(clients, ds)
   end
 end

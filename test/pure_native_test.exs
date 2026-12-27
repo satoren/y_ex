@@ -3,12 +3,13 @@ defmodule Yex.Pure.NativeTest do
   # replace produces. These compare both on documents covering every content kind.
   use ExUnit.Case, async: true
 
-  alias Yex.{Doc, Text, Array, Map, XmlFragment, XmlElement, XmlText}
-  alias Yex.Pure.{Lib0, DocProc, Native, Store, Update, UpdateV2}
+  alias Yex.LocalApi, as: Api
+  alias Yex.LocalApi.{Array, Doc, Map, Text, XmlElement, XmlFragment, XmlText}
+  alias Yex.Pure.{Lib0, Native, Store, Update, UpdateV2}
 
   @moduletag skip: not Native.enabled?()
 
-  defp store(%Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s, s} end)
+  defp store(doc), do: Api.value(doc).store
 
   defp elixir_encode(s, sv) do
     specs = Update.client_specs(s, sv)
@@ -100,13 +101,13 @@ defmodule Yex.Pure.NativeTest do
   end
 
   defp check(doc, load \\ true) do
-    {:ok, update} = Yex.encode_state_as_update(doc)
+    {:ok, update} = Api.encode_state_as_update(doc)
 
     if load do
       assert_same_load(update)
       assert_same_load(update, offset_kind: :utf16)
       assert_same_load(update, skip_gc: true)
-      assert_same_load(elem(Yex.encode_state_as_update_v2(doc), 1), v2: true)
+      assert_same_load(elem(Api.encode_state_as_update(doc, nil, :v2), 1), v2: true)
     end
 
     assert_same_decoding(update)
@@ -131,7 +132,7 @@ defmodule Yex.Pure.NativeTest do
 
     for {c, k} <- s.sv, k > 1 do
       sv = Update.encode_sv(%{c => div(k, 2)})
-      {:ok, diff} = Yex.encode_state_as_update(doc, sv)
+      {:ok, diff} = Api.encode_state_as_update(doc, sv)
       assert_same_decoding(diff)
       assert_same_v2(diff)
     end
@@ -150,15 +151,15 @@ defmodule Yex.Pure.NativeTest do
     other = Doc.new()
     ot = Doc.get_text(other, "t")
     Text.insert(ot, 0, "concurrent 🎉")
-    {:ok, u} = Yex.encode_state_as_update(other)
-    :ok = Yex.apply_update(doc, u)
+    {:ok, u} = Api.encode_state_as_update(other)
+    :ok = Api.apply_update(doc, u)
     Text.insert(t, 5, "after merge")
     Text.delete(t, 0, 2)
     check(doc)
   end
 
   test "arrays grown by pushes (chunked value lists) encode like a single insert" do
-    doc = Doc.with_options(%Doc.Options{client_id: 1})
+    doc = Doc.new(client_id: 1)
     a = Doc.get_array(doc, "a")
     for i <- 1..600, do: Array.push(a, i)
 
@@ -166,21 +167,21 @@ defmodule Yex.Pure.NativeTest do
     assert [{:any_chunks, _, 600}] = for({_, it} <- s.items, do: elem(it, 9))
     assert_same_encoding(doc)
 
-    flat = Doc.with_options(%Doc.Options{client_id: 1})
+    flat = Doc.new(client_id: 1)
     Array.insert_list(Doc.get_array(flat, "a"), 0, Enum.to_list(1..600))
-    {:ok, flat_u} = Yex.encode_state_as_update(flat)
-    {:ok, u} = Yex.encode_state_as_update(doc)
+    {:ok, flat_u} = Api.encode_state_as_update(flat)
+    {:ok, u} = Api.encode_state_as_update(doc)
     # same struct layout as one insert
     assert u == flat_u
 
     # splitting a chunked list (insert and delete in the middle)
     Array.insert(a, 300, "x")
-    Array.delete_range(a, 10, 5)
+    Array.delete(a, 10, 5)
     assert_same_encoding(doc)
 
     copy = Doc.new()
-    {:ok, u} = Yex.encode_state_as_update(doc)
-    :ok = Yex.apply_update(copy, u)
+    {:ok, u} = Api.encode_state_as_update(doc)
+    :ok = Api.apply_update(copy, u)
     assert Array.to_list(Doc.get_array(copy, "a")) == Array.to_list(a)
     assert length(Array.to_list(a)) == 596
   end
@@ -191,11 +192,11 @@ defmodule Yex.Pure.NativeTest do
     Text.insert(t, 0, "hello world")
     Text.delete(t, 2, 3)
     Text.delete(t, 6, 1)
-    {:ok, sv} = Yex.encode_state_vector(d)
-    {:ok, sv2} = Yex.encode_state_vector_v2(d)
+    sv = Api.encode_state_vector(d)
+    sv2 = Api.encode_state_vector(d, :v2)
     Text.insert(t, 1, "x")
-    {:ok, u1} = Yex.encode_state_as_update(d, sv)
-    {:ok, u2} = Yex.encode_state_as_update_v2(d, sv2)
+    {:ok, u1} = Api.encode_state_as_update(d, sv)
+    {:ok, u2} = Api.encode_state_as_update(d, sv2, :v2)
 
     s = store(d)
     {own1, s} = Update.ds_bin(s)
@@ -246,10 +247,10 @@ defmodule Yex.Pure.NativeTest do
     assert length(structs) == 100_000
 
     doc = Doc.new()
-    assert :ok = Yex.apply_update_v2(doc, update)
+    assert :ok = Api.apply_update(doc, update, :v2)
 
     assert {:ok, <<1, 1, 7, 0, 0, 160, 141, 6, 1, 7, 1, 0, 160, 141, 6>>} =
-             Yex.encode_state_as_update(doc)
+             Api.encode_state_as_update(doc)
   end
 
   test "a few structs holding much data leave the normal scheduler" do
@@ -289,13 +290,13 @@ defmodule Yex.Pure.NativeTest do
 
       update = <<1>> <> uint.(n) <> <<5, 0>> <> structs <> <<0>>
       doc = Doc.new()
-      assert :ok = Yex.apply_update(doc, update)
+      assert :ok = Api.apply_update(doc, update)
       assert map_size(store(doc).items) == 1
 
       # one struct already there: integrated in Elixir instead
       other = Doc.new()
       Map.set(Doc.get_map(other, "m"), "x", 1)
-      assert :ok = Yex.apply_update(other, update)
+      assert :ok = Api.apply_update(other, update)
       assert check.(doc) == check.(other)
     end
   end
@@ -315,53 +316,29 @@ defmodule Yex.Pure.NativeTest do
     assert bin == IO.iodata_to_binary(Update.encode_ds(ds))
   end
 
-  test "a kept text string follows remote edits" do
-    a = Doc.with_options(%Yex.Doc.Options{client_id: 1})
-    b = Doc.with_options(%Yex.Doc.Options{client_id: 2})
-    ta = Doc.get_text(a, "t")
-    tb = Doc.get_text(b, "t")
-    :rand.seed(:exsss, {4, 5, 6})
-
-    for i <- 1..300 do
-      {:ok, sv} = Yex.encode_state_vector(b)
-      len = Text.length(ta)
-
-      case :rand.uniform(4) do
-        1 when len > 5 -> Text.delete(ta, :rand.uniform(len - 3), 2)
-        2 when len > 5 -> Text.format(ta, :rand.uniform(len - 3), 2, %{"b" => i})
-        _ -> Text.insert(ta, :rand.uniform(len + 1) - 1, "<#{i}>")
-      end
-
-      {:ok, u} = Yex.encode_state_as_update(a, sv)
-      :ok = Yex.apply_update(b, u)
-      kept = Text.to_string(tb)
-      assert kept == Text.to_string(ta)
-    end
-  end
-
   test "peers with different deletions converge through apply_update" do
-    a = Doc.with_options(%Yex.Doc.Options{client_id: 1})
-    b = Doc.with_options(%Yex.Doc.Options{client_id: 2})
+    a = Doc.new(client_id: 1)
+    b = Doc.new(client_id: 2)
     Text.insert(Doc.get_text(a, "t"), 0, "abcdefghij")
-    {:ok, u} = Yex.encode_state_as_update(a)
-    :ok = Yex.apply_update(b, u)
+    {:ok, u} = Api.encode_state_as_update(a)
+    :ok = Api.apply_update(b, u)
 
     for {da, db, v2} <- [{a, b, false}, {b, a, true}, {a, b, true}, {b, a, false}] do
       Text.delete(Doc.get_text(da, "t"), 1, 1)
       Text.delete(Doc.get_text(db, "t"), 3, 2)
-      {:ok, sva} = if(v2, do: Yex.encode_state_vector_v2(da), else: Yex.encode_state_vector(da))
-      {:ok, svb} = if(v2, do: Yex.encode_state_vector_v2(db), else: Yex.encode_state_vector(db))
+      sva = if(v2, do: Api.encode_state_vector(da, :v2), else: Api.encode_state_vector(da))
+      svb = if(v2, do: Api.encode_state_vector(db, :v2), else: Api.encode_state_vector(db))
 
       if v2 do
-        {:ok, ua} = Yex.encode_state_as_update_v2(da, svb)
-        {:ok, ub} = Yex.encode_state_as_update_v2(db, sva)
-        :ok = Yex.apply_update_v2(db, ua)
-        :ok = Yex.apply_update_v2(da, ub)
+        {:ok, ua} = Api.encode_state_as_update(da, svb, :v2)
+        {:ok, ub} = Api.encode_state_as_update(db, sva, :v2)
+        :ok = Api.apply_update(db, ua, :v2)
+        :ok = Api.apply_update(da, ub, :v2)
       else
-        {:ok, ua} = Yex.encode_state_as_update(da, svb)
-        {:ok, ub} = Yex.encode_state_as_update(db, sva)
-        :ok = Yex.apply_update(db, ua)
-        :ok = Yex.apply_update(da, ub)
+        {:ok, ua} = Api.encode_state_as_update(da, svb)
+        {:ok, ub} = Api.encode_state_as_update(db, sva)
+        :ok = Api.apply_update(db, ua)
+        :ok = Api.apply_update(da, ub)
       end
 
       assert Text.to_string(Doc.get_text(da, "t")) == Text.to_string(Doc.get_text(db, "t"))
@@ -422,9 +399,9 @@ defmodule Yex.Pure.NativeTest do
     ]
 
     Array.insert_list(a, 0, values)
-    Array.delete(a, 2)
+    Array.delete(a, 2, 1)
     Array.insert_list(a, 3, Enum.to_list(1..50))
-    Array.delete_range(a, 10, 5)
+    Array.delete(a, 10, 5)
 
     m = Doc.get_map(doc, "m")
     for {v, i} <- Enum.with_index(values), do: Map.set(m, "k#{i}", v)
@@ -455,7 +432,7 @@ defmodule Yex.Pure.NativeTest do
              :fallback
 
     assert IO.iodata_to_binary(Update.encode_structs(s, %{})) == expected
-    {:ok, update} = Yex.encode_state_as_update(doc)
+    {:ok, update} = Api.encode_state_as_update(doc)
     assert_same_decoding(update)
   end
 
@@ -466,11 +443,11 @@ defmodule Yex.Pure.NativeTest do
     Array.push(a, Yex.ArrayPrelim.from([1, 2, 3]))
 
     f = Doc.get_xml_fragment(doc, "x")
-    XmlFragment.push(f, Yex.XmlTextPrelim.from("hello"))
-    XmlFragment.push(f, Yex.XmlElementPrelim.empty("div"))
+    XmlFragment.insert(f, XmlFragment.length(f), Yex.XmlTextPrelim.from("hello"))
+    XmlFragment.insert(f, XmlFragment.length(f), Yex.XmlElementPrelim.empty("div"))
     {:ok, el} = XmlFragment.fetch(f, 1)
-    XmlElement.insert_attribute(el, "class", "c1")
-    XmlElement.push(el, Yex.XmlTextPrelim.from("inside"))
+    XmlElement.set_attribute(el, "class", "c1")
+    XmlElement.insert(el, XmlElement.length(el), Yex.XmlTextPrelim.from("inside"))
     {:ok, xt} = XmlFragment.fetch(f, 0)
     XmlText.format(xt, 0, 3, %{"b" => true})
     XmlFragment.delete(f, 0, 1)
@@ -493,29 +470,30 @@ defmodule Yex.Pure.NativeTest do
     Text.delete(t, 0, 1)
     a = Doc.get_array(doc, "arr")
     Array.insert_list(a, 0, Enum.to_list(1..20))
-    Array.delete_range(a, 3, 10)
+    Array.delete(a, 3, 10)
     check(doc)
 
     # remote deletions arrive in the update's delete set, splitting structs
     other = Doc.new()
-    :ok = Yex.apply_update(other, Yex.encode_state_as_update!(doc))
+    :ok = Api.apply_update(other, Api.encode_state_as_update!(doc))
     Text.delete(Doc.get_text(other, "text"), 1, 2)
     Map.delete(Doc.get_map(other, "m"), "a")
     check(other)
   end
 
   test "sub documents" do
+    yrs = Yex.Doc.new()
+    Yex.Map.set(Yex.Doc.get_map(yrs, "m"), "sub", Yex.Doc.new())
     doc = Doc.new()
-    m = Doc.get_map(doc, "m")
-    Map.set(m, "sub", Yex.Doc.new())
+    :ok = Api.apply_update(doc, Yex.encode_state_as_update!(yrs))
     # sub documents are integrated by the Elixir code
-    assert Update.load_into_empty(%Store{}, Yex.encode_state_as_update!(doc)) == :fallback
+    assert Update.load_into_empty(%Store{}, Api.encode_state_as_update!(doc)) == :fallback
     check(doc, false)
   end
 
   test "random edits by several clients" do
     docs =
-      for i <- 1..3, do: Doc.with_options(%Yex.Doc.Options{client_id: i, offset_kind: :utf16})
+      for i <- 1..3, do: Doc.new(client_id: i, offset_kind: :utf16)
 
     :rand.seed(:exsss, {3, 2, 1})
     chars = ["a", "é", "日", "😀", "xyz"]
@@ -532,9 +510,9 @@ defmodule Yex.Pure.NativeTest do
 
       if rem(round, 5) == 0 do
         for d1 <- docs, d2 <- docs, d1 != d2 do
-          {:ok, sv} = Yex.encode_state_vector(d2)
-          {:ok, u} = Yex.encode_state_as_update(d1, sv)
-          :ok = Yex.apply_update(d2, u)
+          sv = Api.encode_state_vector(d2)
+          {:ok, u} = Api.encode_state_as_update(d1, sv)
+          :ok = Api.apply_update(d2, u)
         end
       end
     end
@@ -548,7 +526,7 @@ defmodule Yex.Pure.NativeTest do
 
       docs =
         for i <- 1..3,
-            do: Doc.with_options(%Yex.Doc.Options{client_id: i * 7, offset_kind: :utf16})
+            do: Doc.new(client_id: i * 7, offset_kind: :utf16)
 
       for round <- 1..40 do
         for d <- docs do
@@ -560,7 +538,7 @@ defmodule Yex.Pure.NativeTest do
 
           case :rand.uniform(7) do
             1 when tl > 3 -> Text.delete(t, :rand.uniform(tl - 1) - 1, 2)
-            2 when al > 2 -> Array.delete(a, :rand.uniform(al) - 1)
+            2 when al > 2 -> Array.delete(a, :rand.uniform(al) - 1, 1)
             3 -> Map.set(m, "k#{:rand.uniform(4)}", :rand.uniform(100))
             4 -> Map.delete(m, "k#{:rand.uniform(4)}")
             5 -> Array.insert(a, :rand.uniform(al + 1) - 1, Enum.random(["x", 1, nil, [1]]))
@@ -570,17 +548,17 @@ defmodule Yex.Pure.NativeTest do
 
         if rem(round, :rand.uniform(6)) == 0 do
           for d1 <- docs, d2 <- docs, d1 != d2 do
-            {:ok, sv} = Yex.encode_state_vector(d2)
-            :ok = Yex.apply_update(d2, Yex.encode_state_as_update!(d1, sv))
+            sv = Api.encode_state_vector(d2)
+            :ok = Api.apply_update(d2, Api.encode_state_as_update!(d1, sv))
           end
         end
       end
 
       for d <- docs do
-        update = Yex.encode_state_as_update!(d)
+        update = Api.encode_state_as_update!(d)
         assert_same_load(update)
         assert_same_load(update, offset_kind: :utf16)
-        assert_same_load(elem(Yex.encode_state_as_update_v2(d), 1), v2: true)
+        assert_same_load(elem(Api.encode_state_as_update(d, nil, :v2), 1), v2: true)
       end
     end
   end
@@ -591,24 +569,27 @@ defmodule Yex.Pure.NativeTest do
     cleaned =
       for seed <- 1..60 do
         :rand.seed(:exsss, {seed, 2, 4})
-        base = Doc.with_options(%Yex.Doc.Options{client_id: 100, offset_kind: :utf16})
+        base = Doc.new(client_id: 100, offset_kind: :utf16)
         Text.insert(Doc.get_text(base, "t"), 0, "some text 😀 to format")
-        nested = Array.push_and_get(Doc.get_array(base, "a"), Yex.TextPrelim.from("inner text"))
+
+        nested =
+          Array.insert_and_get(Doc.get_array(base, "a"), 0, Yex.TextPrelim.from("inner text"))
+
         Text.format(nested, 1, 4, %{"b" => true})
-        start = Yex.encode_state_as_update!(base)
+        start = Api.encode_state_as_update!(base)
 
         updates =
           for client <- 1..3 do
-            d = Doc.with_options(%Yex.Doc.Options{client_id: client, offset_kind: :utf16})
-            :ok = Yex.apply_update(d, start)
+            d = Doc.new(client_id: client, offset_kind: :utf16)
+            :ok = Api.apply_update(d, start)
 
             texts =
               if rem(seed, 3) == 0,
-                do: [Array.fetch!(Doc.get_array(d, "a"), 0)],
-                else: [Doc.get_text(d, "t"), Array.fetch!(Doc.get_array(d, "a"), 0)]
+                do: [Array.get(Doc.get_array(d, "a"), 0)],
+                else: [Doc.get_text(d, "t"), Array.get(Doc.get_array(d, "a"), 0)]
 
             for _ <- 1..6, do: format_or_edit(Enum.random(texts))
-            Yex.encode_state_as_update!(d)
+            Api.encode_state_as_update!(d)
           end
 
         {:ok, update} = Yex.merge_updates(updates)
@@ -642,7 +623,7 @@ defmodule Yex.Pure.NativeTest do
     config = %{offset_kind: :utf16, steps: 160, check_every: 16, undo: [], skip_gc: false}
 
     for ids <- [[10, 20, 30], [4_294_967_290, 77]], seed <- 1..12 do
-      {_ops, obs} = Yex.YrsScenario.generate(Elixir.Map.put(config, :client_ids, ids), seed)
+      {_ops, obs} = Yex.Scenario.generate(Elixir.Map.put(config, :client_ids, ids), seed)
 
       for %{v1: v1, v2: v2} <- states(obs) do
         assert_same_decoding(v1)
@@ -656,29 +637,29 @@ defmodule Yex.Pure.NativeTest do
   test "an update with something missing waits, also in an empty document" do
     [first, second] =
       for text <- ["one", "two"],
-          reduce: {Doc.with_options(%Yex.Doc.Options{client_id: 1}), []} do
+          reduce: {Doc.new(client_id: 1), []} do
         {doc, updates} ->
-          {:ok, sv} = Yex.encode_state_vector(doc)
+          sv = Api.encode_state_vector(doc)
           Text.insert(Doc.get_text(doc, "t"), 0, text)
-          {doc, updates ++ [Yex.encode_state_as_update!(doc, sv)]}
+          {doc, updates ++ [Api.encode_state_as_update!(doc, sv)]}
       end
       |> elem(1)
 
     assert Update.load_into_empty(%Store{}, second) == :fallback
 
     doc = Doc.new()
-    :ok = Yex.apply_update(doc, second)
+    :ok = Api.apply_update(doc, second)
     assert Text.to_string(Doc.get_text(doc, "t")) == ""
 
     # what waits is part of the state, in both formats
     for {encode, apply} <- [
-          {&Yex.encode_state_as_update_v1/1, &Yex.apply_update_v1/2},
-          {&Yex.encode_state_as_update_v2/1, &Yex.apply_update_v2/2}
+          {&Api.encode_state_as_update(&1, nil, :v1), &Api.apply_update(&1, &2, :v1)},
+          {&Api.encode_state_as_update(&1, nil, :v2), &Api.apply_update(&1, &2, :v2)}
         ] do
       {:ok, state} = encode.(doc)
       copy = Doc.new()
       :ok = apply.(copy, state)
-      :ok = Yex.apply_update(copy, first)
+      :ok = Api.apply_update(copy, first)
       assert Text.to_string(Doc.get_text(copy, "t")) == "twoone"
     end
   end
@@ -698,9 +679,9 @@ defmodule Yex.Pure.NativeTest do
     assert_same_v2(update)
 
     doc = Doc.new()
-    :ok = Yex.apply_update(doc, update)
+    :ok = Api.apply_update(doc, update)
     assert_same_encoding(doc)
-    assert Yex.encode_state_as_update!(doc) == update
+    assert Api.encode_state_as_update!(doc) == update
   end
 
   test "a Yjs document from the test data" do
@@ -709,7 +690,7 @@ defmodule Yex.Pure.NativeTest do
     assert_same_decoding(update)
     assert_same_v2(update)
     doc = Doc.new()
-    :ok = Yex.apply_update(doc, update)
+    :ok = Api.apply_update(doc, update)
     assert_same_encoding(doc)
   end
 

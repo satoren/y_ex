@@ -229,18 +229,12 @@ defmodule Yex.Sync.SharedDocTest do
 
       send_awareness.(%{"key2" => "value2"})
 
-      task =
-        Task.async(fn ->
-          send_awareness.(%{"key" => "value"})
-          send_awareness.(%{"key" => "value"})
-          send_awareness.(%{"key" => "value"})
-        end)
-
-      task_ref = Process.monitor(task.pid)
-      Task.await(task)
-      # The task's reply arrives before it exits: wait for the exit, which the SharedDoc
-      # sees as its observer leaving, before asking for the awareness states.
-      assert_receive {:DOWN, ^task_ref, :process, _, _}
+      Task.async(fn ->
+        send_awareness.(%{"key" => "value"})
+        send_awareness.(%{"key" => "value"})
+        send_awareness.(%{"key" => "value"})
+      end)
+      |> Task.await()
 
       {:ok, [message]} =
         SharedDoc.process_message_v1(

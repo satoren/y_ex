@@ -57,7 +57,7 @@ defmodule Yex.Pure.Events do
   # The events of the transaction in `s.txn` (Yex.Pure.Changes builds one from two
   # documents) for `bid` alone, nil when it did not change, and for `bid` and everything
   # in it, nil when none of that changed. Returns {shallow, deep}.
-  def type_events(%{txn: t} = s, doc, bid) do
+  def type_events(%{txn: t} = s, bid) do
     s = %{s | txn: for_events(s, t)}
     t = s.txn
     links = Weak.referring(s)
@@ -65,7 +65,7 @@ defmodule Yex.Pure.Events do
 
     shallow =
       case List.keyfind(changed, bid, 0) do
-        {^bid, keys} -> s |> build_event(t, doc, bid, keys, bid) |> elem(0)
+        {^bid, keys} -> s |> build_event(t, bid, keys, bid) |> elem(0)
         nil -> nil
       end
 
@@ -75,7 +75,7 @@ defmodule Yex.Pure.Events do
     deep =
       if entries != [] and Types.alive?(s, bid) do
         {events, _s} =
-          Enum.map_reduce(entries, s, fn {b, keys}, s -> build_event(s, t, doc, b, keys, bid) end)
+          Enum.map_reduce(entries, s, fn {b, keys}, s -> build_event(s, t, b, keys, bid) end)
 
         Enum.sort_by(events, &length(&1.path))
       end
@@ -86,7 +86,7 @@ defmodule Yex.Pure.Events do
   defp emit_shallow(s, t, changed, observers) do
     for {bid, keys} <- changed, sub <- observers, sub.target == bid, reduce: s do
       s ->
-        {event, s} = build_event(s, t, sub.doc, bid, keys, bid)
+        {event, s} = build_event(s, t, bid, keys, bid)
         Txn.post(s, sub, event, t.origin)
     end
   end
@@ -116,7 +116,7 @@ defmodule Yex.Pure.Events do
     if Types.alive?(s, sub.target) do
       {events, s} =
         Enum.map_reduce(entries, s, fn {bid, keys}, s ->
-          build_event(s, t, sub.doc, bid, keys, sub.target)
+          build_event(s, t, bid, keys, sub.target)
         end)
 
       Txn.post(s, sub, Enum.sort_by(events, &length(&1.path)), t.origin)
@@ -406,27 +406,27 @@ defmodule Yex.Pure.Events do
 
   # ------------------------------------------------------------------ event construction
 
-  defp build_event(s, t, doc, bid, keys, current_target) do
+  defp build_event(s, t, bid, keys, current_target) do
     b = Store.branch(s, bid)
-    target = Types.out_type(s, doc, bid)
+    target = Types.out_type(s, bid)
     {p, s} = path(s, current_target, bid)
 
     if b.kind == :weak_link,
-      do: {%Yex.WeakLinkEvent{path: p, target: target}, s},
-      else: type_event(s, t, doc, bid, b, keys, p, target)
+      do: {%Yex.LocalDoc.WeakLinkEvent{path: p, target: target}, s},
+      else: type_event(s, t, bid, b, keys, p, target)
   end
 
-  defp type_event(s, t, doc, bid, b, keys, p, target) do
+  defp type_event(s, t, bid, b, keys, p, target) do
     key_set = keys |> MapSet.delete(nil)
 
     {delta, s} =
       cond do
         b.kind == :map -> {[], s}
-        text?(b) -> text_delta(s, t, doc, bid)
-        true -> list_delta(s, t, doc, bid)
+        text?(b) -> text_delta(s, t, bid)
+        true -> list_delta(s, t, bid)
       end
 
-    {event(b.kind, p, target, delta, fn -> map_keys(s, t, doc, bid, key_set) end), s}
+    {event(b.kind, p, target, delta, fn -> map_keys(s, t, bid, key_set) end), s}
   end
 
   defp event(kind, p, target, delta, keys) do
@@ -469,10 +469,10 @@ defmodule Yex.Pure.Events do
   defp count_touched(t, it, n), do: if(adds?(t, it) or deletes?(t, it), do: n - 1, else: n)
 
   # Yjs YEvent.changes.delta. Returns {delta, store}.
-  defp list_delta(s, t, doc, bid) do
+  defp list_delta(s, t, bid) do
     {first, index, _, n} = start(s, t, bid)
     last = if index > 0, do: %{retain: index}
-    {ops, last, stop} = list_walk(s, t, doc, first, [], last, n)
+    {ops, last, stop} = list_walk(s, t, first, [], last, n)
 
     ops =
       case last do
@@ -496,24 +496,24 @@ defmodule Yex.Pure.Events do
   defp finish_op(%{insert: l} = op), do: %{op | insert: Enum.reverse(l)}
   defp finish_op(op), do: op
 
-  defp list_walk(_s, _t, _doc, id, ops, last, n) when id == nil or n == 0, do: {ops, last, id}
+  defp list_walk(_s, _t, id, ops, last, n) when id == nil or n == 0, do: {ops, last, id}
 
-  defp list_walk(s, t, doc, id, ops, last, n) do
+  defp list_walk(s, t, id, ops, last, n) do
     it = Store.item(s, id)
     n = count_touched(t, it, n)
 
     {ops, last} =
       if itm(it, :deleted) or Store.countable?(it),
-        do: list_op(s, doc, it, change(t, it), ops, last),
+        do: list_op(s, it, change(t, it), ops, last),
         else: {ops, last}
 
-    list_walk(s, t, doc, itm(it, :right), ops, last, n)
+    list_walk(s, t, itm(it, :right), ops, last, n)
   end
 
-  defp list_op(_s, _doc, _it, :none, ops, last), do: {ops, last}
+  defp list_op(_s, _it, :none, ops, last), do: {ops, last}
 
-  defp list_op(s, doc, it, :add, ops, last) do
-    values = s |> item_values(doc, it) |> Enum.reverse()
+  defp list_op(s, it, :add, ops, last) do
+    values = s |> item_values(it) |> Enum.reverse()
 
     case last do
       %{insert: l} -> {ops, %{insert: values ++ l}}
@@ -521,14 +521,14 @@ defmodule Yex.Pure.Events do
     end
   end
 
-  defp list_op(_s, _doc, it, :delete, ops, last) do
+  defp list_op(_s, it, :delete, ops, last) do
     case last do
       %{delete: n} -> {ops, %{delete: n + itm(it, :len)}}
       _ -> {push(ops, last), %{delete: itm(it, :len)}}
     end
   end
 
-  defp list_op(_s, _doc, it, :keep, ops, last) do
+  defp list_op(_s, it, :keep, ops, last) do
     case last do
       %{retain: n} -> {ops, %{retain: n + itm(it, :len)}}
       _ -> {push(ops, last), %{retain: itm(it, :len)}}
@@ -538,34 +538,34 @@ defmodule Yex.Pure.Events do
   defp push(ops, nil), do: ops
   defp push(ops, op), do: [op | ops]
 
-  defp item_values(s, doc, it) do
+  defp item_values(s, it) do
     case itm(it, :content) do
-      {:type, _, _} -> [Types.out_value(s, doc, it)]
-      {:doc, _, _} -> [Types.out_value(s, doc, it)]
+      {:type, _, _} -> [Types.out_value(s, it)]
+      {:doc, _, _} -> [Types.out_value(s, it)]
       c -> c |> Content.values() |> Enum.map(&Types.out_any/1)
     end
   end
 
   # Yjs YEvent.keys
-  def map_keys(s, t, doc, bid, keys) do
+  def map_keys(s, t, bid, keys) do
     b = Store.branch(s, bid)
 
     for key <- keys,
         id = Map.get(b.map, key),
-        change = key_change(s, t, doc, Store.item(s, id)),
+        change = key_change(s, t, Store.item(s, id)),
         into: %{},
         do: {key, change}
   end
 
-  defp key_change(s, t, doc, it) do
+  defp key_change(s, t, it) do
     case {adds?(t, it), deletes?(t, it)} do
       {true, deleted?} ->
         prev = first_non_added_left(s, t, itm(it, :left))
         prev = if prev != nil and deletes?(t, prev), do: prev
-        added_change(s, doc, it, prev, deleted?)
+        added_change(s, it, prev, deleted?)
 
       {false, true} ->
-        %{action: :delete, old_value: last_value(s, doc, it)}
+        %{action: :delete, old_value: last_value(s, it)}
 
       {false, false} ->
         nil
@@ -573,19 +573,19 @@ defmodule Yex.Pure.Events do
   end
 
   # `prev` is the entry this one replaced
-  defp added_change(_s, _doc, _it, nil, true), do: nil
+  defp added_change(_s, _it, nil, true), do: nil
 
-  defp added_change(s, doc, _it, prev, true),
-    do: %{action: :delete, old_value: last_value(s, doc, prev)}
+  defp added_change(s, _it, prev, true),
+    do: %{action: :delete, old_value: last_value(s, prev)}
 
-  defp added_change(s, doc, it, nil, false),
-    do: %{action: :add, new_value: last_value(s, doc, it)}
+  defp added_change(s, it, nil, false),
+    do: %{action: :add, new_value: last_value(s, it)}
 
-  defp added_change(s, doc, it, prev, false) do
+  defp added_change(s, it, prev, false) do
     %{
       action: :update,
-      old_value: last_value(s, doc, prev),
-      new_value: last_value(s, doc, it)
+      old_value: last_value(s, prev),
+      new_value: last_value(s, it)
     }
   end
 
@@ -596,16 +596,16 @@ defmodule Yex.Pure.Events do
     if adds?(t, it), do: first_non_added_left(s, t, itm(it, :left)), else: it
   end
 
-  defp last_value(s, doc, it) do
+  defp last_value(s, it) do
     case itm(it, :content) do
       {:deleted} -> nil
       {:gc} -> nil
-      _ -> Types.item_value(s, doc, it)
+      _ -> Types.item_value(s, it)
     end
   end
 
   # Yjs YTextEvent.delta. Returns {delta, store}.
-  defp text_delta(s, t, doc, bid) do
+  defp text_delta(s, t, bid) do
     {first, index, attrs, n} = start(s, t, bid)
 
     st = %{
@@ -621,7 +621,7 @@ defmodule Yex.Pure.Events do
       delta: []
     }
 
-    {st, stop} = text_walk(s, t, doc, first, st)
+    {st, stop} = text_walk(s, t, first, st)
     st = add_op(s, st)
 
     delta =
@@ -634,25 +634,25 @@ defmodule Yex.Pure.Events do
     {delta, mark(s, t, bid, first, index, attrs, stop)}
   end
 
-  defp text_walk(_s, _t, _doc, nil, st), do: {st, nil}
+  defp text_walk(_s, _t, nil, st), do: {st, nil}
 
   # past the last change only text that got other formats still counts
-  defp text_walk(_s, _t, _doc, id, %{left: 0, attrs: attrs} = st) when map_size(attrs) == 0,
+  defp text_walk(_s, _t, id, %{left: 0, attrs: attrs} = st) when map_size(attrs) == 0,
     do: {st, id}
 
-  defp text_walk(s, t, doc, id, st) do
+  defp text_walk(s, t, id, st) do
     it = Store.item(s, id)
     st = %{st | left: count_touched(t, it, st.left)}
 
     st =
       case itm(it, :content) do
-        c when elem(c, 0) in [:type, :embed] -> walk_embed(s, doc, it, change(t, it), st)
+        c when elem(c, 0) in [:type, :embed] -> walk_embed(s, it, change(t, it), st)
         {:string, u} -> walk_string(s, it, u, change(t, it), st)
         {:format, key, value} -> walk_format(s, it, key, value, change(t, it), st)
         _ -> st
       end
 
-    text_walk(s, t, doc, itm(it, :right), st)
+    text_walk(s, t, itm(it, :right), st)
   end
 
   # what the transaction did to an item (:none: added and deleted, or deleted before)
@@ -665,12 +665,12 @@ defmodule Yex.Pure.Events do
     end
   end
 
-  defp walk_embed(s, doc, it, :add, st) do
+  defp walk_embed(s, it, :add, st) do
     st = add_op(s, st)
-    add_op(s, %{st | action: :insert, insert_embed: {:v, item_values(s, doc, it) |> hd()}})
+    add_op(s, %{st | action: :insert, insert_embed: {:v, item_values(s, it) |> hd()}})
   end
 
-  defp walk_embed(s, _doc, _it, change, st), do: walk_over(s, 1, change, st)
+  defp walk_embed(s, _it, change, st), do: walk_over(s, 1, change, st)
 
   defp walk_string(s, _it, u, :add, st) do
     st = switch_action(s, st, :insert)

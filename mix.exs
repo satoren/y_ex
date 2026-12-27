@@ -5,7 +5,7 @@ defmodule Yex.MixProject do
   @repo "https://github.com/satoren/y_ex"
 
   @description """
-  Yjs for Elixir
+  Elixir wrapper for Yjs
   """
 
   def project do
@@ -98,6 +98,12 @@ defmodule Yex.MixProject do
           Yex.Awareness
         ],
         Server: [Yex.DocServer, Yex.DocServer.State],
+        "Local documents (pure Elixir)": [
+          Yex.LocalDoc,
+          ~r/^Yex\.LocalDoc\./,
+          Yex.LocalAwareness,
+          Yex.LocalDocServer
+        ],
         Errors: [Yex.DeletedSharedTypeError, Yex.TransactionAcqError]
       ]
     ]
@@ -121,8 +127,7 @@ defmodule Yex.MixProject do
 
   def application do
     [
-      mod: {Yex.Application, []},
-      extra_applications: [:logger, :crypto]
+      extra_applications: [:logger]
     ]
   end
 
@@ -134,13 +139,16 @@ defmodule Yex.MixProject do
       links: %{"Github" => @repo},
       files: [
         "lib",
+        "native/yex/src",
+        "native/yex/Cargo.*",
+        "native/yex/Cross.*",
+        "native/yex/README.md",
         "native/yex_pure/src",
-        "native/yex_pure/Cargo.toml",
-        "native/yex_pure/Cargo.lock",
-        "native/yex_guard/src",
-        "native/yex_guard/Cargo.*",
+        "native/yex_pure/Cargo.*",
+        "native/yex_pure/Cross.*",
         "README.md",
         "CHANGELOG.md",
+        "checksum-*.exs",
         "mix.exs"
       ]
     ]
@@ -148,7 +156,8 @@ defmodule Yex.MixProject do
 
   defp deps do
     [
-      {:rustler, "~> 0.38", runtime: false},
+      {:rustler, "~> 0.38", optional: true},
+      {:rustler_precompiled, ">= 0.6.0"},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},

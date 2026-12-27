@@ -1,8 +1,9 @@
 defmodule Yex.Pure.Native do
   @moduledoc false
-  # Rust NIFs (native/yex_pure) for the hot, self-contained steps of the pure backend:
+  # Rust NIFs (native/yex_pure) for the hot, self-contained steps of `Yex.LocalDoc`:
   # translating between the Yjs update binary and the terms of `Yex.Pure.Update`. The
-  # document model and its processes stay in Elixir; these only build or read terms.
+  # document model stays in Elixir; these only build or read terms. Nothing here needs yrs
+  # or `Yex.Nif`.
   #
   # Every NIF returns `{:ok, result}` or `:fallback`. On `:fallback` the caller runs the
   # Elixir implementation, which handles malformed input (with its usual errors) and the
@@ -12,7 +13,24 @@ defmodule Yex.Pure.Native do
   @enabled System.get_env("YEX_PURE_NIF") not in ["0", "false"]
 
   if @enabled do
-    use Rustler, otp_app: :y_ex, crate: "yex_pure", mode: :release
+    version = Mix.Project.config()[:version]
+
+    # as in Yex.Nif, whose variable builds both
+    force_build =
+      case System.get_env("RUSTLER_PRECOMPILATION_YEX_BUILD") do
+        nil -> []
+        value -> [force_build: value in ["1", "true"]]
+      end
+
+    use RustlerPrecompiled,
+        [
+          otp_app: :y_ex,
+          crate: "yex_pure",
+          base_url: "https://github.com/satoren/y_ex/releases/download/v#{version}",
+          version: version,
+          # keep in sync with the release workflow's matrix
+          nif_versions: ["2.15"]
+        ] ++ force_build
   end
 
   @doc "Whether the NIF is compiled in."
@@ -153,46 +171,41 @@ defmodule Yex.Pure.Native do
          do: encode_ds_dirty(ds, pend, v2)
   end
 
-  if @enabled do
-    def load_update_v1(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
-    def load_update_v1_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
-    def load_update_v2(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
-    def load_update_v2_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_ds_nif(_ds, _pend, _v2), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_ds_dirty(_ds, _pend, _v2), do: :erlang.nif_error(:nif_not_loaded)
-    def text_string_nif(_items, _start), do: :erlang.nif_error(:nif_not_loaded)
-    def text_string_dirty(_items, _start), do: :erlang.nif_error(:nif_not_loaded)
-    def decode_update_v1(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
-    def decode_update_v1_dirty(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_structs_v1(_items, _index, _clients, _most), do: :erlang.nif_error(:nif_not_loaded)
+  # what the functions above call: {name, arity}
+  @nifs [
+    decode_update_v1: 2,
+    decode_update_v1_dirty: 2,
+    decode_update_v2: 2,
+    decode_update_v2_dirty: 2,
+    encode_structs_v1: 4,
+    encode_structs_v1_dirty: 4,
+    encode_store_v2_nif: 5,
+    encode_store_v2_dirty: 5,
+    encode_decoded_v2_nif: 2,
+    encode_decoded_v2_dirty: 2,
+    load_update_v1: 4,
+    load_update_v1_dirty: 4,
+    load_update_v2: 4,
+    load_update_v2_dirty: 4,
+    text_string_nif: 2,
+    text_string_dirty: 2,
+    encode_ds_nif: 3,
+    encode_ds_dirty: 3
+  ]
 
-    def encode_structs_v1_dirty(_items, _index, _clients, _most),
-      do: :erlang.nif_error(:nif_not_loaded)
+  for {name, arity} <- @nifs do
+    args = Macro.generate_unique_arguments(arity, __MODULE__)
 
-    def decode_update_v2(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
-    def decode_update_v2_dirty(_bin, _known), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_store_v2_nif(_i, _x, _c, _d, _m), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_store_v2_dirty(_i, _x, _c, _d, _m), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_decoded_v2_nif(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
-    def encode_decoded_v2_dirty(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
-  else
-    def load_update_v1(_b, _r, _u, _g), do: :fallback
-    def load_update_v1_dirty(_b, _r, _u, _g), do: :fallback
-    def load_update_v2(_b, _r, _u, _g), do: :fallback
-    def load_update_v2_dirty(_b, _r, _u, _g), do: :fallback
-    def encode_ds_nif(_ds, _pend, _v2), do: :fallback
-    def encode_ds_dirty(_ds, _pend, _v2), do: :fallback
-    def text_string_nif(_items, _start), do: :fallback
-    def text_string_dirty(_items, _start), do: :fallback
-    def decode_update_v1(_bin, _known), do: :fallback
-    def decode_update_v1_dirty(_bin, _known), do: :fallback
-    def encode_structs_v1(_items, _index, _clients, _most), do: :fallback
-    def encode_structs_v1_dirty(_items, _index, _clients, _most), do: :fallback
-    def decode_update_v2(_bin, _known), do: :fallback
-    def decode_update_v2_dirty(_bin, _known), do: :fallback
-    def encode_store_v2_nif(_i, _x, _c, _d, _m), do: :fallback
-    def encode_store_v2_dirty(_i, _x, _c, _d, _m), do: :fallback
-    def encode_decoded_v2_nif(_c, _d), do: :fallback
-    def encode_decoded_v2_dirty(_c, _d), do: :fallback
+    if @enabled do
+      def unquote(name)(unquote_splicing(args)) do
+        _ = unquote(args)
+        :erlang.nif_error(:nif_not_loaded)
+      end
+    else
+      def unquote(name)(unquote_splicing(args)) do
+        _ = unquote(args)
+        :fallback
+      end
+    end
   end
 end

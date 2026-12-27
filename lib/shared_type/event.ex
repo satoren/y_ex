@@ -18,25 +18,6 @@ defmodule Yex.ArrayEvent do
         }
 end
 
-defmodule Yex.WeakLinkEvent do
-  @moduledoc """
-  Event when what a weak link refers to changes: the entry of a map, or something in the
-  quoted range of a text or array.
-
-  @see Yex.SharedType.observe/1
-  @see Yex.SharedType.observe_deep/1
-  """
-  defstruct [
-    :path,
-    :target
-  ]
-
-  @type t :: %__MODULE__{
-          path: list(number() | String.t()),
-          target: Yex.WeakLink.t()
-        }
-end
-
 defmodule Yex.MapEvent do
   @moduledoc """
 

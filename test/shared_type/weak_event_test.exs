@@ -1,7 +1,9 @@
 defmodule Yex.WeakEventTest do
   # Events of weak links: a change to what a link refers to is one of the link.
   use ExUnit.Case, async: true
-  alias Yex.{Array, Doc, LocalDoc, Map, SharedType, Text, WeakLink, WeakLinkEvent}
+  alias Yex.{LocalApi, LocalDoc}
+  alias Yex.LocalApi.{Array, Doc, Map, Text, WeakLink}
+  alias Yex.LocalDoc.WeakLinkEvent
 
   # [1, 2, 3, 4, 5, 6] or "abcdef" with a link to three from the second on
   defp quoted(kind) do
@@ -13,12 +15,12 @@ defmodule Yex.WeakEventTest do
         :text ->
           text = Doc.get_text(doc, "source")
           Text.insert(text, 0, "abcdef")
-          {text, Text.quote(text, 1, 3)}
+          {text, Text.quote_range(text, 1, 3)}
 
         :array ->
           array = Doc.get_array(doc, "source")
           Array.insert_list(array, 0, [1, 2, 3, 4, 5, 6])
-          {array, Array.quote(array, 1, 3)}
+          {array, Array.quote_range(array, 1, 3)}
       end
 
     %{doc: doc, links: links, source: source, link: Array.insert_and_get(links, 0, quotation)}
@@ -27,10 +29,15 @@ defmodule Yex.WeakEventTest do
   defp insert(%Text{} = text, index), do: Text.insert(text, index, "X")
   defp insert(%Array{} = array, index), do: Array.insert(array, index, "X")
   defp delete(%Text{} = text, index, n), do: Text.delete(text, index, n)
-  defp delete(%Array{} = array, index, n), do: Array.delete_range(array, index, n)
+  defp delete(%Array{} = array, index, n), do: Array.delete(array, index, n)
+
+  defp set_and_get(map, key, value) do
+    Map.set(map, key, value)
+    Map.get(map, key)
+  end
 
   defp sync(from, to),
-    do: :ok = Yex.apply_update(to, Yex.encode_state_as_update!(from))
+    do: :ok = LocalApi.apply_update(to, LocalApi.encode_state_as_update!(from))
 
   for kind <- [:text, :array] do
     describe "a quotation (#{kind})" do
@@ -39,7 +46,7 @@ defmodule Yex.WeakEventTest do
       end
 
       test "tells of insertions between its ends", %{source: source, link: link} do
-        ref = SharedType.observe(link)
+        ref = LocalApi.observe(link)
         insert(source, 1)
         insert(source, 6)
         refute_received {:observe_event, ^ref, _, _, _}
@@ -53,7 +60,7 @@ defmodule Yex.WeakEventTest do
       end
 
       test "tells of each deletion in it", %{source: source, link: link} do
-        ref = SharedType.observe(link)
+        ref = LocalApi.observe(link)
         delete(source, 5, 1)
         delete(source, 0, 1)
         refute_received {:observe_event, ^ref, _, _, _}
@@ -68,7 +75,7 @@ defmodule Yex.WeakEventTest do
       end
 
       test "tells once for a transaction, with its origin", %{doc: doc} = context do
-        ref = SharedType.observe(context.link)
+        ref = LocalApi.observe(context.link)
 
         Doc.transaction(doc, "origin", fn ->
           insert(context.source, 2)
@@ -81,7 +88,7 @@ defmodule Yex.WeakEventTest do
 
       test "tells observe_deep of what holds the link", %{source: source, links: links} do
         Array.insert(links, 0, "first")
-        ref = SharedType.observe_deep(links, metadata: :meta)
+        ref = LocalApi.observe_deep(links, metadata: :meta)
         insert(source, 2)
         assert_received {:observe_deep_event, ^ref, [%WeakLinkEvent{path: [1]}], nil, :meta}
         insert(source, 0)
@@ -98,8 +105,8 @@ defmodule Yex.WeakEventTest do
             do: Doc.get_text(peer, "source"),
             else: Doc.get_array(peer, "source")
 
-        peer_ref = SharedType.observe(Array.fetch!(Doc.get_array(peer, "links"), 0))
-        ref = SharedType.observe(link)
+        peer_ref = LocalApi.observe(Array.get(Doc.get_array(peer, "links"), 0))
+        ref = LocalApi.observe(link)
         insert(peer_source, 2)
         assert_received {:observe_event, ^peer_ref, %WeakLinkEvent{}, _, _}
         sync(peer, doc)
@@ -107,8 +114,8 @@ defmodule Yex.WeakEventTest do
       end
 
       test "says nothing once the link is deleted", %{source: source, link: link, links: links} do
-        ref = SharedType.observe(link)
-        Array.delete(links, 0)
+        ref = LocalApi.observe(link)
+        Array.delete(links, 0, 1)
         insert(source, 2)
         refute_received {:observe_event, ^ref, _, _, _}
       end
@@ -117,7 +124,7 @@ defmodule Yex.WeakEventTest do
 
   test "a quotation tells of formats in it" do
     %{source: text, link: link} = quoted(:text)
-    ref = SharedType.observe(link)
+    ref = LocalApi.observe(link)
     Text.format(text, 1, 2, %{"b" => true})
     assert_received {:observe_event, ^ref, %WeakLinkEvent{}, _, _}
   end
@@ -128,13 +135,13 @@ defmodule Yex.WeakEventTest do
       map = Doc.get_map(doc, "map")
       Map.set(map, "a", 1)
       links = Doc.get_map(doc, "links")
-      %{map: map, links: links, link: Map.set_and_get(links, "l", Map.link(map, "a"))}
+      %{map: map, links: links, link: set_and_get(links, "l", Map.link(map, "a"))}
     end
 
     test "tells when the entry is set or deleted, not of others", context do
       %{map: map, links: links, link: link} = context
-      ref = SharedType.observe(link)
-      deep = SharedType.observe_deep(links)
+      ref = LocalApi.observe(link)
+      deep = LocalApi.observe_deep(links)
 
       for {change, value} <- [
             {fn -> Map.set(map, "a", 2) end, 2.0},
@@ -157,10 +164,10 @@ defmodule Yex.WeakEventTest do
       links: links,
       link: link
     } do
-      nested = Map.set_and_get(map, "a", Yex.MapPrelim.from(%{"x" => 1}))
-      ref = SharedType.observe(link)
-      deep = SharedType.observe_deep(link)
-      holder = SharedType.observe_deep(links)
+      nested = set_and_get(map, "a", Yex.MapPrelim.from(%{"x" => 1}))
+      ref = LocalApi.observe(link)
+      deep = LocalApi.observe_deep(link)
+      holder = LocalApi.observe_deep(links)
       Map.set(nested, "x", 2)
 
       assert_received {:observe_deep_event, ^deep, [%Yex.MapEvent{target: ^nested}], _, _}
@@ -169,9 +176,9 @@ defmodule Yex.WeakEventTest do
     end
 
     test "that is in what it refers to does not go round for ever", %{map: map} do
-      nested = Map.set_and_get(map, "n", Yex.MapPrelim.from(%{}))
+      nested = set_and_get(map, "n", Yex.MapPrelim.from(%{}))
       Map.set(nested, "self", Map.link(map, "n"))
-      ref = SharedType.observe_deep(map)
+      ref = LocalApi.observe_deep(map)
       Map.set(nested, "x", 2)
       assert_received {:observe_deep_event, ^ref, [%Yex.MapEvent{path: ["n"]}], _, _}
     end
@@ -179,10 +186,10 @@ defmodule Yex.WeakEventTest do
 
   test "an undone deletion of a link brings its events back" do
     %{doc: doc, links: links, source: source} = quoted(:text)
-    {:ok, manager} = Yex.UndoManager.new(doc, links)
-    Array.delete(links, 0)
-    Yex.UndoManager.undo(manager)
-    ref = SharedType.observe_deep(links)
+    manager = LocalApi.undo_manager(links, %Yex.UndoManager.Options{})
+    Array.delete(links, 0, 1)
+    LocalApi.undo(doc, :undo, manager)
+    ref = LocalApi.observe_deep(links)
     insert(source, 2)
     assert_received {:observe_deep_event, ^ref, [%WeakLinkEvent{path: [0]}], _, _}
   end

@@ -9,7 +9,7 @@ defmodule Yex.Awareness do
   ]
 
   @type t :: %__MODULE__{
-          reference: term()
+          reference: reference()
         }
 
   @doc """

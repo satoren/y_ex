@@ -10,10 +10,7 @@ defmodule Yex.WeakLink do
   - `to_list/1` for Array quotes
   - `deref/1` for Map links
 
-  Calling the wrong method gives an empty or meaningless result.
-
-  `Yex.SharedType.observe/2` tells of changes to what the link refers to, with a
-  `Yex.WeakLinkEvent`.
+  Calling the wrong method may result in undefined behavior or panics.
   """
 
   alias Yex.Doc
@@ -30,7 +27,7 @@ defmodule Yex.WeakLink do
   """
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: term()
+          reference: reference()
         }
 
   @spec to_string(Yex.WeakLink.t()) :: String.t()
@@ -83,7 +80,8 @@ defmodule Yex.WeakPrelim do
 
   A preliminary weak link to a value.
 
-  It refers to the document it was made in, by the ids in `reference`, which is opaque.
+  This Prelim type contains native resources,
+  so it cannot be serialized or deserialized for now.
   """
 
   defstruct [
@@ -91,6 +89,6 @@ defmodule Yex.WeakPrelim do
   ]
 
   @type t :: %__MODULE__{
-          reference: term()
+          reference: reference()
         }
 end

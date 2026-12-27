@@ -5,6 +5,8 @@ defmodule Yex.XmlElement do
 
   """
 
+  alias Yex.Xml
+
   defstruct [
     :doc,
     :reference
@@ -16,7 +18,7 @@ defmodule Yex.XmlElement do
 
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: term()
+          reference: reference()
         }
 
   @u32_max 2 ** 32 - 1
@@ -24,7 +26,7 @@ defmodule Yex.XmlElement do
   Returns the first child node of the XML element.
   Returns nil if the element has no children.
   """
-  @spec first_child(t) :: xml_node() | nil
+  @spec first_child(t) :: Yex.XmlElement.t() | Yex.XmlText.t() | nil
   def first_child(%__MODULE__{} = xml_element) do
     fetch(xml_element, 0)
     |> case do
@@ -36,24 +38,18 @@ defmodule Yex.XmlElement do
   @doc """
   Returns a stream of all child nodes of the XML element.
 
-  A yjs peer can also put another shared type here, for example a `Y.Map`. It is
-  returned like the others, as a `Yex.Map`.
+  A child that is not an XML node (for example a `Y.Map` a yjs peer inserted into
+  the fragment) ends the stream: yrs `Xml::siblings` stops there, so later children
+  are not returned.
   """
-  @spec children(t) :: Enumerable.t(xml_node())
+  @spec children(t) :: Enumerable.t(Yex.XmlElement.t() | Yex.XmlText.t())
   def children(%__MODULE__{doc: doc} = xml_element) do
     Doc.run_in_worker_process(doc,
       do:
         Stream.unfold(first_child(xml_element), fn
           nil -> nil
-          xml -> {xml, next_child(xml)}
+          xml -> {xml, Xml.next_sibling(xml)}
         end)
-    )
-  end
-
-  # (works for a child of any type)
-  defp next_child(%{doc: doc} = child) do
-    Doc.run_in_worker_process(doc,
-      do: Yex.Nif.xml_element_next_sibling(child, cur_txn(child))
     )
   end
 
@@ -67,9 +63,8 @@ defmodule Yex.XmlElement do
     end
   end
 
-  @typedoc "A node returned by `children/1` and `tree_walker/2`."
-  @type xml_node ::
-          Yex.XmlElement.t() | Yex.XmlText.t() | Yex.XmlFragment.t() | Yex.SharedType.t()
+  @typedoc "A node returned by `tree_walker/2`."
+  @type xml_node :: Yex.XmlElement.t() | Yex.XmlText.t() | Yex.XmlFragment.t()
 
   @doc """
   Returns every descendant node of this element as a list, in document order
@@ -85,8 +80,9 @@ defmodule Yex.XmlElement do
   document's worker process (`doc.worker_pid`) when that is another process, so
   `self()` inside it is the worker, as with the function given to `Yex.Doc.transaction/3`.
 
-  A yjs peer can also put another shared type in the tree, for example a `Y.Map`. It
-  is returned like the nodes, as a `Yex.Map`; what it holds is not visited.
+  A child that is not an XML node (for example a `Y.Map` a yjs peer inserted into
+  the fragment) ends the walk: yrs `XmlFragment::successors` (`TreeWalker`) stops
+  there, so later nodes are not returned.
 
   ## Examples
       iex> doc = Yex.Doc.new()
@@ -409,7 +405,7 @@ defmodule Yex.XmlElement do
   @doc """
   The next sibling of this type. Is null if this is the last child of its parent.
   """
-  @spec next_sibling(t) :: xml_node() | nil
+  @spec next_sibling(t) :: Yex.XmlElement.t() | Yex.XmlText.t() | nil
   def next_sibling(%__MODULE__{doc: doc} = xml_element) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.xml_element_next_sibling(xml_element, cur_txn(xml_element))
@@ -419,7 +415,7 @@ defmodule Yex.XmlElement do
   @doc """
   The previous sibling of this type. Is null if this is the first child of its parent.
   """
-  @spec prev_sibling(t) :: xml_node() | nil
+  @spec prev_sibling(t) :: Yex.XmlElement.t() | Yex.XmlText.t() | nil
   def prev_sibling(%__MODULE__{doc: doc} = xml_element) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.xml_element_prev_sibling(xml_element, cur_txn(xml_element))
@@ -465,7 +461,6 @@ defmodule Yex.XmlElement do
     Doc.run_in_worker_process doc do
       c =
         child_list(xml_element)
-        |> Enum.reject(&is_struct(&1, Yex.UndefinedRef))
         |> Enum.map(fn child -> Yex.Output.as_prelim(child) end)
 
       attributes =

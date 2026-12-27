@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        crate: [yex, yex_guard, yex_pure]
+        crate: [yex, yex_pure]
 
     steps:
     - uses: actions/checkout@v7
@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        crate: [yex, yex_guard, yex_pure]
+        crate: [yex, yex_pure]
 
     steps:
     - uses: actions/checkout@v7

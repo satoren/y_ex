@@ -2,7 +2,8 @@ defmodule Yex.InvalidTextTest do
   # Strings that are no UTF-8, and JSON that is none: Yjs cannot read an update that holds
   # one, so neither an update nor a call may bring one into a document.
   use ExUnit.Case, async: true
-  alias Yex.{Array, Awareness, Doc, LocalDoc, Map, Text, XmlFragment, XmlText}
+  alias Yex.{LocalApi, LocalAwareness}
+  alias Yex.LocalApi.{Array, Doc, Map, Text, XmlFragment, XmlText}
 
   @bad <<0xFF>>
 
@@ -12,17 +13,10 @@ defmodule Yex.InvalidTextTest do
 
   defp assert_rejected(update, reason) do
     doc = Doc.new()
-    before = Yex.encode_state_as_update!(doc)
-    assert {:error, {:encoding_exception, message}} = Yex.apply_update(doc, update)
+    before = LocalApi.encode_state_as_update!(doc)
+    assert {:error, {:encoding_exception, message}} = LocalApi.apply_update(doc, update)
     assert message =~ reason
-    assert Yex.encode_state_as_update!(doc) == before
-
-    # the same content in the other format
-    with {:ok, v2} <- Yex.convert_update_format_v1_to_v2(update) do
-      flunk("converted to #{inspect(v2)}")
-    end
-
-    assert {:error, _} = LocalDoc.apply_update(LocalDoc.new(), update)
+    assert LocalApi.encode_state_as_update!(doc) == before
   end
 
   describe "an update is rejected for" do
@@ -58,12 +52,15 @@ defmodule Yex.InvalidTextTest do
     test "strings that are no UTF-8 in the v2 format" do
       doc = Doc.new()
       Text.insert(Doc.get_text(doc, "root"), 0, "text")
-      {:ok, v2} = Yex.encode_state_as_update_v2(doc)
+      {:ok, v2} = LocalApi.encode_state_as_update(doc, nil, :v2)
 
       for part <- ["root", "text"] do
         bad = :binary.replace(v2, part, @bad <> binary_part(part, 1, 3))
         assert bad != v2
-        assert {:error, {:encoding_exception, message}} = Yex.apply_update_v2(Doc.new(), bad)
+
+        assert {:error, {:encoding_exception, message}} =
+                 LocalApi.apply_update(Doc.new(), bad, :v2)
+
         assert message =~ "UTF-8"
       end
     end
@@ -73,27 +70,27 @@ defmodule Yex.InvalidTextTest do
     doc = Doc.new()
     # half of a surrogate pair, next to a whole one and an escaped backslash
     json = ~S("\ud83d-\ud83d\ude00-\\ud83d")
-    :ok = Yex.apply_update(doc, update(5, <<byte_size(json)>> <> json, "t"))
+    :ok = LocalApi.apply_update(doc, update(5, <<byte_size(json)>> <> json, "t"))
     assert Text.to_delta(Doc.get_text(doc, "t")) == [%{insert: "\uFFFD-😀-\\ud83d"}]
 
     doc = Doc.new()
-    :ok = Yex.apply_update(doc, update(5, <<21, "123456789012345680000">>, "t"))
+    :ok = LocalApi.apply_update(doc, update(5, <<21, "123456789012345680000">>, "t"))
     assert [%{insert: float}] = Text.to_delta(Doc.get_text(doc, "t"))
     assert float === 123_456_789_012_345_680_000.0
 
     # what the document writes, it reads again
-    {:ok, v1} = Yex.encode_state_as_update(doc)
-    {:ok, v2} = Yex.encode_state_as_update_v2(doc)
+    {:ok, v1} = LocalApi.encode_state_as_update(doc)
+    {:ok, v2} = LocalApi.encode_state_as_update(doc, nil, :v2)
     {a, b} = {Doc.new(), Doc.new()}
-    :ok = Yex.apply_update(a, v1)
-    :ok = Yex.apply_update_v2(b, v2)
+    :ok = LocalApi.apply_update(a, v1)
+    :ok = LocalApi.apply_update(b, v2, :v2)
     assert Text.to_delta(Doc.get_text(a, "t")) == [%{insert: float}]
     assert Text.to_delta(Doc.get_text(b, "t")) == [%{insert: float}]
 
     # an integer too large for a float
     huge = "1" <> String.duplicate("0", 400)
     bad = <<1, 1, 1, 0, 5, 1, 1, ?t, 0x91, 3>> <> huge <> <<0>>
-    assert {:error, _} = Yex.apply_update(Doc.new(), bad)
+    assert {:error, _} = LocalApi.apply_update(Doc.new(), bad)
   end
 
   test "undefined in an embed is written as null, as JSON has none" do
@@ -101,7 +98,7 @@ defmodule Yex.InvalidTextTest do
     text = Doc.get_text(doc, "t")
     Text.insert_embed(text, 0, :undefined)
     other = Doc.new()
-    :ok = Yex.apply_update(other, Yex.encode_state_as_update!(doc))
+    :ok = LocalApi.apply_update(other, LocalApi.encode_state_as_update!(doc))
     assert Text.to_delta(Doc.get_text(other, "t")) == [%{insert: nil}]
   end
 
@@ -114,19 +111,18 @@ defmodule Yex.InvalidTextTest do
       map = Doc.get_map(doc, "m")
       fragment = Doc.get_xml_fragment(doc, "x")
       text = XmlFragment.insert_and_get(fragment, 0, Yex.XmlTextPrelim.from("a"))
-      before = Yex.encode_state_as_update!(doc)
+      before = LocalApi.encode_state_as_update!(doc)
 
       for fun <- [
             fn -> Doc.get_text(doc, @bad) end,
             fn -> Doc.get_map(doc, @bad) end,
-            fn -> LocalDoc.array(@bad) end,
             fn -> Map.set(map, @bad, 1) end,
             fn -> Map.fetch(map, @bad) end,
             fn -> Map.delete(map, @bad) end,
-            fn -> XmlText.insert_attribute(text, @bad, "v") end,
+            fn -> XmlText.set_attribute(text, @bad, "v") end,
             fn -> Text.insert(Doc.get_text(doc, "t"), 0, @bad) end,
             fn -> Text.insert(Doc.get_text(doc, "t"), 0, "a", %{@bad => true}) end,
-            fn -> Doc.with_options(%Doc.Options{guid: @bad}) end
+            fn -> Doc.new(guid: @bad) end
           ] do
         assert_raise ArgumentError, fun
       end
@@ -140,7 +136,7 @@ defmodule Yex.InvalidTextTest do
         assert_raise ErlangError, ~r/invalid_variant/, fn -> Map.set(map, "k", value) end
       end
 
-      assert Yex.encode_state_as_update!(doc) == before
+      assert LocalApi.encode_state_as_update!(doc) == before
     end
 
     test "but takes other binaries as values, which go in as Yex.Buffer", %{doc: doc} do
@@ -159,22 +155,18 @@ defmodule Yex.InvalidTextTest do
     defp state(json), do: <<2, 1, byte_size(json)>> <> json
 
     test "with a state that is no JSON is rejected as a whole" do
-      {:ok, awareness} = Awareness.new(Doc.new())
-
       for json <- ["{a}", "", <<?", 0xFF, ?">>, "1 2"] do
         update = <<2, 3, 1, 2, "{}", state(json)::binary>>
-        assert {:error, {:encoding_exception, _}} = Awareness.apply_update(awareness, update)
-        assert Awareness.get_states(awareness) == %{}
 
         assert {:error, {:encoding_exception, _}} =
-                 Yex.LocalAwareness.apply_update(Yex.LocalAwareness.new(1), update)
+                 LocalAwareness.apply_update(LocalAwareness.new(1), update)
       end
     end
 
     test "is read with half of a surrogate pair in it, or bytes after it" do
-      {:ok, awareness} = Awareness.new(Doc.new())
-      :ok = Awareness.apply_update(awareness, <<1>> <> state(~S({"n":"\ud83d"})) <> "rest")
-      assert Awareness.get_states(awareness) == %{2 => %{"n" => "\uFFFD"}}
+      update = <<1>> <> state(~S({"n":"\ud83d"})) <> "rest"
+      {:ok, awareness, _} = LocalAwareness.apply_update(LocalAwareness.new(1), update)
+      assert LocalAwareness.get_states(awareness) == %{2 => %{"n" => "\uFFFD"}}
     end
   end
 end

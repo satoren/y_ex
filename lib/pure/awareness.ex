@@ -1,57 +1,9 @@
 defmodule Yex.Pure.Awareness do
   @moduledoc false
-  # Port of yrs sync::Awareness. One process per awareness instance; like a document's (see
-  # `Yex.Pure.DocProc`) it stops when its last handle is garbage collected.
-  use GenServer
-  alias Yex.Pure.{DocProc, Guard, Json, Lib0, Types}
+  # What Yex.LocalAwareness does with its states: %{client id => {clock, time, JSON or nil}}.
+  alias Yex.Pure.{Json, Lib0, Types}
 
-  @doc "Starts the process; returns the reference of its handles."
-  def start(client_id, doc) do
-    ref = make_ref()
-    {:ok, pid} = GenServer.start(__MODULE__, {client_id, doc, self(), ref})
-    receive do: ({^ref, guard} -> {:yex_awareness, pid, guard})
-  end
-
-  def call({:yex_awareness, pid, _guard} = ref, fun) do
-    case GenServer.call(pid, {:run, ref, fun}, :infinity) do
-      {:ok, r} -> r
-      {:raise, kind, reason, st} -> :erlang.raise(kind, reason, st)
-    end
-  end
-
-  @impl true
-  def init({client_id, doc, starter, ref}) do
-    send(starter, {ref, Guard.new(self(), {:released, :awareness})})
-    {:ok, %{new_state(client_id) | doc: doc}, DocProc.pause()}
-  end
-
-  @doc false
-  # The state of an awareness held as a value, outside a process (Yex.LocalDocServer).
-  def new_state(client_id),
-    do: %{client_id: client_id, doc: nil, states: %{}, subs: %{}, next: 1}
-
-  @impl true
-  def handle_info({:released, :awareness}, st), do: {:stop, :normal, st}
-
-  def handle_info({:released, {:sub, id}}, st),
-    do: {:noreply, %{st | subs: Map.delete(st.subs, id)}, :hibernate}
-
-  def handle_info(:timeout, st), do: {:noreply, st, DocProc.paused()}
-  def handle_info(_, st), do: {:noreply, st, DocProc.pause()}
-
-  @impl true
-  def handle_call({:run, _ref, fun}, {pid, _}, st) do
-    Process.put(:yex_pure_caller, pid)
-
-    try do
-      {r, st2} = fun.(st)
-      {:reply, {:ok, r}, st2, DocProc.pause()}
-    rescue
-      e -> {:reply, {:raise, :error, e, __STACKTRACE__}, st, DocProc.pause()}
-    catch
-      k, r -> {:reply, {:raise, k, r, __STACKTRACE__}, st, DocProc.pause()}
-    end
-  end
+  def new_state(client_id), do: %{client_id: client_id, states: %{}}
 
   defp now, do: System.system_time(:millisecond)
 
@@ -60,71 +12,20 @@ defmodule Yex.Pure.Awareness do
   def set_local(st, json) do
     id = st.client_id
 
-    {prev, states} =
+    clock =
       case st.states do
-        %{^id => {clock, _ts, data}} -> {data, Map.put(st.states, id, {clock + 1, now(), json})}
-        _ -> {nil, Map.put(st.states, id, {1, now(), json})}
+        %{^id => {clock, _ts, _data}} -> clock
+        _ -> 0
       end
 
-    st = %{st | states: states}
-
-    {added, updated, changed} =
-      case prev do
-        nil -> {[id], [], []}
-        p -> {[], [id], if(p != json, do: [id], else: [])}
-      end
-
-    notify(st, added, changed, updated, [], nil)
+    put_entry(st, id, {clock + 1, now(), json})
   end
 
   def remove_state(st, id) do
-    {removed?, states} =
-      case st.states do
-        %{^id => {clock, ts, _}} -> {true, Map.put(st.states, id, {clock + 1, ts, nil})}
-        _ -> {false, Map.put(st.states, id, {1, now(), nil})}
-      end
-
-    st = %{st | states: states}
-
-    if removed? or has_subs?(st, :awareness_change) do
-      deliver_all(st, :awareness_change, %{added: [], updated: [], removed: [id]}, nil)
-
-      if removed? or has_subs?(st, :awareness_update),
-        do: deliver_all(st, :awareness_update, %{added: [], updated: [], removed: [id]}, nil)
+    case st.states do
+      %{^id => {clock, ts, _}} -> put_entry(st, id, {clock + 1, ts, nil})
+      _ -> put_entry(st, id, {1, now(), nil})
     end
-
-    st
-  end
-
-  defp has_subs?(st, kind), do: Enum.any?(st.subs, fn {_, s} -> s.kind == kind end)
-
-  defp notify(st, added, changed, updated, removed, origin) do
-    if added != [] or changed != [] or removed != [] do
-      deliver_all(
-        st,
-        :awareness_change,
-        %{added: added, updated: changed, removed: removed},
-        origin
-      )
-    end
-
-    if added != [] or updated != [] or removed != [] do
-      deliver_all(
-        st,
-        :awareness_update,
-        %{added: added, updated: updated, removed: removed},
-        origin
-      )
-    end
-
-    st
-  end
-
-  defp deliver_all(st, kind, summary, origin) do
-    st.subs
-    |> Enum.filter(fn {_, s} -> s.kind == kind end)
-    |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.each(fn {_, s} -> DocProc.deliver(s, {kind, summary, origin, s.metadata}) end)
   end
 
   def encode_update(st, clients) do
@@ -166,14 +67,6 @@ defmodule Yex.Pure.Awareness do
     {{id, clock, json}, rest}
   end
 
-  def apply_update(st, entries, origin) do
-    {st, change, update} = apply_entries(st, entries)
-    if change, do: deliver_all(st, :awareness_change, change, origin)
-    if update, do: deliver_all(st, :awareness_update, update, origin)
-    st
-  end
-
-  @doc false
   # The state after `entries`, with the summaries of the change and of the update, each nil
   # when there is none to report.
   def apply_entries(st, entries) do

@@ -1,6 +1,6 @@
 defmodule Yex.LocalDoc do
   @moduledoc """
-  ### ⚠️ Experimental (pure Elixir backend only)
+  ### ⚠️ Experimental
 
   A document held as a plain value instead of a process. Every function takes a
   `%Yex.LocalDoc{}` and the writing ones return a new one, so there is no message
@@ -8,8 +8,9 @@ defmodule Yex.LocalDoc do
   This suits a process that already serializes access to a document, such as a
   GenServer per document in a sync server.
 
-  `Yex.Doc` is a process around a `Yex.LocalDoc`: both share one implementation and
-  their updates interoperate.
+  It is written in Elixir and calls no native code, unlike `Yex.Doc`, which is the Rust
+  implementation (yrs). The two exchange updates, and their shared types are not
+  interchangeable: a `Yex.LocalDoc.Text` is of no use to `Yex.Text`, nor the other way.
 
   ## Shared types
 
@@ -60,14 +61,12 @@ defmodule Yex.LocalDoc do
   """
 
   alias Yex.LocalDoc.{Array, Map, Subdoc, Text, WeakLink, XmlElement, XmlFragment, XmlText}
-  alias Yex.Pure.{Decode, JsonPath, Ops, Ref, Snapshot, Store, Txn, Types, Undo, Update}
+  alias Yex.Pure.{Decode, JsonPath, Ops, Snapshot, Store, Txn, Types, Undo, Update}
   alias Yex.Pure.{UpdateV2, Weak}
 
-  # `handle` is the Yex.Doc on whose behalf a document process runs a function: nested types
-  # are then returned as its handles (%Yex.Map{} ...) instead of `Yex.LocalDoc.*` ones.
-  defstruct [:store, :handle]
+  defstruct [:store]
 
-  @type t :: %__MODULE__{store: Store.t(), handle: Yex.Doc.t() | nil}
+  @type t :: %__MODULE__{store: Store.t()}
 
   @type shared_type ::
           Text.t()
@@ -175,8 +174,8 @@ defmodule Yex.LocalDoc do
 
   @doc "The sub documents in the document."
   @spec subdocs(t()) :: [Subdoc.t()]
-  def subdocs(%__MODULE__{store: s, handle: h}) do
-    for {_, e} <- Yex.Pure.Subdocs.active(s), do: Yex.Pure.Subdocs.wrapper(e, h && h.worker_pid)
+  def subdocs(%__MODULE__{store: s}) do
+    for {_, e} <- Yex.Pure.Subdocs.active(s), do: Yex.Pure.Subdocs.wrapper(e)
   end
 
   @doc false
@@ -224,9 +223,8 @@ defmodule Yex.LocalDoc do
   end
 
   @doc false
-  # For a transaction that spans calls (Yex.Doc); `ref` tells whose it is.
-  def begin_transaction(%__MODULE__{store: s} = doc, origin, ref \\ nil),
-    do: %{doc | store: Txn.begin(s, origin, ref || make_ref())}
+  def begin_transaction(%__MODULE__{store: s} = doc, origin),
+    do: %{doc | store: Txn.begin(s, origin, make_ref())}
 
   @doc false
   def commit_transaction(%__MODULE__{store: s} = doc), do: %{doc | store: Txn.commit(s)}
@@ -275,17 +273,12 @@ defmodule Yex.LocalDoc do
 
   @doc "Evaluates a JSONPath query, see `Yex.Doc.json_path/2`."
   @spec json_path(t(), String.t()) :: {:ok, [term()]} | {:error, term()}
-  def json_path(%__MODULE__{store: s, handle: h}, path) do
+  def json_path(%__MODULE__{store: s}, path) do
     case JsonPath.parse(path) do
-      {:ok, tokens} when h != nil -> {:ok, JsonPath.eval(s, h, tokens)}
-      {:ok, tokens} -> {:ok, s |> JsonPath.eval(%Yex.Doc{}, tokens) |> Enum.map(&own(s, &1))}
+      {:ok, tokens} -> {:ok, JsonPath.eval(s, tokens)}
       {:error, msg} -> {:error, {:invalid_json_path, msg}}
     end
   end
-
-  # JsonPath tells types apart by the Yex.Doc handles
-  defp own(s, %{doc: %Yex.Doc{}, reference: ref}), do: Types.out_type(s, nil, Ref.decode(ref))
-  defp own(_s, value), do: value
 
   # ------------------------------------------------------------------ sync
 
@@ -398,8 +391,8 @@ defmodule Yex.LocalDoc do
 
   @doc "The current state. Reading the document through it later needs `skip_gc: true`."
   @spec snapshot(t()) :: Yex.Snapshot.t()
-  def snapshot(%__MODULE__{store: s, handle: h}),
-    do: Yex.Snapshot.new(h, s |> Snapshot.take() |> Snapshot.encode())
+  def snapshot(%__MODULE__{store: s}),
+    do: Yex.Snapshot.new(nil, s |> Snapshot.take() |> Snapshot.encode())
 
   @doc "Encodes the document as it was at `snapshot`."
   @spec encode_state_from_snapshot(t(), Yex.Snapshot.t(), version()) ::
@@ -495,7 +488,7 @@ defmodule Yex.LocalDoc do
       s ->
         # a root first made by a remote update has no kind until it is opened as one
         {s, bid} = Ops.open(s, type)
-        Yex.Pure.Events.type_events(s, nil, bid)
+        Yex.Pure.Events.type_events(s, bid)
     end
   end
 
@@ -523,7 +516,8 @@ defmodule Yex.LocalDoc do
   end
 
   @doc false
-  # `sub` holds the kind and metadata, plus what the holder needs to deliver its events
+  # Records the events of kind `sub.kind` in the store as they happen. The tests compare
+  # changes/3 and the rest with them.
   def subscribe(%__MODULE__{store: s} = doc, sub) do
     id = s.next_sub
     {%{doc | store: %{s | subs: Elixir.Map.put(s.subs, id, sub), next_sub: id + 1}}, id}
@@ -531,8 +525,8 @@ defmodule Yex.LocalDoc do
 
   # ------------------------------------------------------------------ undo
   #
-  # The undo manager kept in the document, for Yex.UndoManager (through Yex.Nif). A
-  # LocalDoc's own undo is Yex.LocalDoc.UndoHistory, a value outside the document.
+  # An undo manager kept in the document, which works as that of Yjs: the tests compare
+  # Yex.LocalDoc.UndoHistory, the undo to use, with it.
 
   @doc false
   @spec undo_manager(t(), shared_type(), Yex.UndoManager.Options.t()) ::

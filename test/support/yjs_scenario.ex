@@ -1,9 +1,9 @@
 defmodule Yex.YjsScenario do
   @moduledoc false
-  # Runs the random scenarios of Yex.YrsScenario on the real Yjs (test/support/yjs/replay.js)
+  # Runs the random scenarios of Yex.Scenario on the real Yjs (test/support/yjs/replay.js)
   # and on this implementation, and compares what both did step by step: contents, events,
-  # update messages, encoded updates, state vectors, pending updates, undo stack sizes,
-  # sticky indexes and the update functions.
+  # update messages, encoded updates, state vectors, pending updates, undo stack sizes and
+  # sticky indexes.
   alias Yex.Pure.{Update, UpdateV2}
   alias Yex.Yjs
 
@@ -50,18 +50,15 @@ defmodule Yex.YjsScenario do
 
   defp atom(v) do
     case Atom.to_string(v) do
-      "Elixir.Yex." <> name -> name
+      "Elixir.Yex.LocalApi." <> name -> name
       name -> name
     end
   end
 
   defp from_yjs(_op, %{"raised" => message}), do: %{"raised" => message}
 
-  defp from_yjs(op, %{"docs" => docs, "checks" => checks}) do
-    docs = docs |> Enum.with_index() |> Map.new(fn {d, i} -> {i, d} end)
-    checks = checks |> Enum.with_index() |> Map.new(fn {c, i} -> {i, c} end)
-    check(op, docs, checks)
-  end
+  defp from_yjs({:check}, docs) when is_list(docs),
+    do: docs |> Enum.with_index() |> Map.new(fn {d, i} -> {i, snapshot(d)} end)
 
   defp from_yjs({:send, _, _, ver}, %{"held" => held, "up" => up}),
     do: %{"held" => held, "up" => canon(up, ver)}
@@ -71,17 +68,14 @@ defmodule Yex.YjsScenario do
 
   defp from_yjs(_op, other), do: other
 
-  defp from_yex(op, {:check, docs, checks}) do
-    docs = Map.new(docs, fn {i, d} -> {i, wire(Map.delete(d, :xml))} end)
-    check(op, docs, Map.new(checks, fn {i, c} -> {i, wire(c)} end))
-  end
+  defp from_yex(_op, {:check, docs}),
+    do: Map.new(docs, fn {i, d} -> {i, d |> Map.delete(:xml) |> wire() |> snapshot()} end)
 
   defp from_yex({:send, _, _, ver}, {:send, held, up}),
     do: %{"held" => wire(held), "up" => canon(up, ver)}
 
   defp from_yex(_op, {:undo, _r, sizes, e}), do: from_effects(e, sizes)
   defp from_yex(_op, {kind, _r, e}) when kind in [:edit, :deliver], do: from_effects(e, nil)
-  defp from_yex(_op, {:sticky_new, {:ok, s}}), do: %{"sticky" => s}
   defp from_yex(_op, {:sticky_new, s}), do: %{"sticky" => s}
   defp from_yex(_op, {:sticky_get, {:ok, %{index: i}}}), do: %{"index" => i}
   defp from_yex(_op, {:sticky_get, :error}), do: %{"index" => nil}
@@ -102,43 +96,18 @@ defmodule Yex.YjsScenario do
     }
   end
 
-  defp check(_op, docs, checks) do
-    docs =
-      Map.new(docs, fn {i, d} ->
-        {i,
-         %{
-           d
-           | "v1" => canon(d["v1"], :v1),
-             "v2" => canon(d["v2"], :v2),
-             "pending" => canon(d["pending"], :v1)
-         }}
-      end)
-
-    checks =
-      Map.new(checks, fn
-        {i, nil} ->
-          {i, nil}
-
-        {i, c} ->
-          {i,
-           %{
-             c
-             | "merged" => canon(c["merged"], :v1),
-               "v2" => canon(c["v2"], :v2),
-               "back" => canon(c["back"], :v1),
-               "diff" => diff(canon(c["diff"], :v1))
-           }}
-      end)
-
-    %{"docs" => docs, "checks" => checks}
+  defp snapshot(d) do
+    %{
+      d
+      | "v1" => canon(d["v1"], :v1),
+        "v2" => canon(d["v2"], :v2),
+        "pending" => canon(d["pending"], :v1)
+    }
   end
-
-  # (cut from an update: its delete set no longer tells which structs it covered)
-  defp diff({clients, ds}), do: {clients, if(Process.get(:undo?, false), do: nil, else: ds)}
 
   # What an update holds, with mergeable neighbours joined: where structs are cut depends
   # on when they were looked up. With an undo manager (`undo?`), Yjs keeps in the document
-  # what the manager may bring back, and Yex.UndoManager in its own stack, letting the
+  # what the manager may bring back, and y_ex in the stack of the manager, letting the
   # document collect it: what an update's own delete set covers is compared as dead ranges.
   defp canon(update, ver) when is_binary(update) do
     undo? = Process.get(:undo?, false)

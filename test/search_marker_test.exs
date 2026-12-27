@@ -31,7 +31,8 @@ defmodule Yex.Pure.SearchMarkerTest do
   end
 
   defp op(s, {:embed, f}) do
-    Text.insert_embed(s, @bid, round(f * Text.length(s, @bid)), {:any, %{"img" => 1}})
+    embed = {:insert, {:embed, %{"img" => 1}}, %{}}
+    Text.apply_ops(s, @bid, [{:retain, round(f * Text.length(s, @bid)), %{}}, embed])
   end
 
   defp op(s, {:delete, f, n}) do
@@ -120,9 +121,9 @@ defmodule Yex.Pure.SearchMarkerTest do
               assert Text.to_delta_raw(a, @bid) == Text.to_delta_raw(b, @bid),
                      "seed #{seed} step #{step}"
 
-              # `a` keeps a cached string across steps; it must follow every change
-              {str, a} = Text.to_string_cached(a, @bid)
-              assert str == Text.to_string(b, @bid), "string cache: seed #{seed} step #{step}"
+              assert Text.to_string(a, @bid) == Text.to_string(b, @bid),
+                     "seed #{seed} step #{step}"
+
               {a, b, other}
             end)
           end)

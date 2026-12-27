@@ -13,12 +13,13 @@ permissions:
 
 jobs:
   build_release:
-    name: NIF ${{ matrix.nif }} - ${{ matrix.job.target }} (${{ matrix.job.os }})
+    name: ${{ matrix.crate }} NIF ${{ matrix.nif }} - ${{ matrix.job.target }} (${{ matrix.job.os }})
     runs-on: ${{ matrix.job.os }}
     strategy:
       fail-fast: false
       matrix:
-        # Keep in sync with the :nif_versions of Yex.Nif. Builds for versions not listed
+        crate: [yex, yex_pure]
+        # Keep in sync with the :nif_versions of Yex.Nif and Yex.Pure.Native. Builds for versions not listed
         # there are never downloaded.
         nif: ["2.15"]
         job:
@@ -76,12 +77,12 @@ jobs:
         id: build-crate
         uses: philss/rustler-precompiled-action@v1.1.5
         with:
-          project-name: yex
+          project-name: ${{ matrix.crate }}
           project-version: ${{ env.PROJECT_VERSION }}
           target: ${{ matrix.job.target }}
           nif-version: ${{ matrix.nif }}
           use-cross: ${{ matrix.job.use-cross }}
-          project-dir: "native/yex"
+          project-dir: "native/${{ matrix.crate }}"
 
       - name: Artifact upload
         uses: actions/upload-artifact@v7
@@ -113,7 +114,9 @@ jobs:
           mix deps.get
 
       - name: download checksum files
-        run: mix rustler_precompiled.download Yex.Nif --all --print
+        run: |
+          mix rustler_precompiled.download Yex.Nif --all --print
+          mix rustler_precompiled.download Yex.Pure.Native --all --print
         env:
           RUSTLER_PRECOMPILATION_YEX_BUILD: "true"
       - name: publish to hex

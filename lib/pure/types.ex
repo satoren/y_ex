@@ -16,12 +16,12 @@ defmodule Yex.Pure.Types do
   def to_input(%Yex.XmlElementPrelim{} = p), do: Yex.Pure.Xml.xml_input(p)
   def to_input(%Yex.XmlFragmentPrelim{} = p), do: {:prelim, :xml_fragment, p}
   def to_input(%Yex.WeakPrelim{} = p), do: {:prelim, :weak, p}
-  def to_input(%Yex.Doc{} = d), do: {:subdoc, d}
-  def to_input(v), do: {:any, to_any!(v)}
 
-  # a document inside a prelim cannot be decoded by the NIF's derived decoders
-  defp nested_input(%Yex.Doc{}), do: :erlang.error(:invalid_variant)
-  defp nested_input(v), do: to_input(v)
+  def to_input(%Yex.Doc{}) do
+    raise ArgumentError, "a Yex.Doc can only be inserted into another Yex.Doc"
+  end
+
+  def to_input(v), do: {:any, to_any!(v)}
 
   @doc "The internal form of a value; one that a document cannot hold raises ErlangError."
   def to_any!(v) do
@@ -128,22 +128,22 @@ defmodule Yex.Pure.Types do
   def out_any(v), do: v
 
   @doc """
-  Elixir value for item content at unit `i`. Nested shared types come out as handles of
-  `doc` (a `%Yex.Doc{}`), or as `Yex.LocalDoc` ones when `doc` is nil.
+  Elixir value for item content at unit `i`. Nested shared types come out as the handles
+  of `Yex.LocalDoc`.
   """
-  def out_value(s, doc, it, i \\ 0) do
+  def out_value(s, it, i \\ 0) do
     case itm(it, :content) do
-      {:type, _, _} -> out_type(s, doc, {:item, itm(it, :id)})
-      {:doc, _, _} -> Yex.Pure.Subdocs.out(s, doc, it)
+      {:type, _, _} -> out_type(s, {:item, itm(it, :id)})
+      {:doc, _, _} -> Yex.Pure.Subdocs.out(s, it)
       {:string, _} -> Enum.at(Content.values(itm(it, :content)), i)
       c -> c |> Content.values() |> Enum.at(i) |> out_any()
     end
   end
 
-  def out_type(s, nil, bid0) do
-    id = Yex.Pure.Ref.to_branch_id(bid0)
+  def out_type(s, bid) do
+    id = Yex.Pure.Ref.to_branch_id(bid)
 
-    case Store.branch(s, bid0) do
+    case Store.branch(s, bid) do
       %{kind: :text} -> %LocalDoc.Text{id: id}
       %{kind: :array} -> %LocalDoc.Array{id: id}
       %{kind: :map} -> %LocalDoc.Map{id: id}
@@ -151,25 +151,9 @@ defmodule Yex.Pure.Types do
       %{kind: :xml_fragment} -> %LocalDoc.XmlFragment{id: id}
       %{kind: :xml_text} -> %LocalDoc.XmlText{id: id}
       %{kind: :weak_link} -> %LocalDoc.WeakLink{id: id}
-      _ -> %Yex.UndefinedRef{doc: nil}
+      _ -> %LocalDoc.UnknownType{id: id}
     end
   end
-
-  def out_type(s, doc, bid0) do
-    case Store.branch(s, bid0) do
-      nil -> %Yex.UndefinedRef{doc: doc}
-      b -> out_handle(b.kind, doc, Yex.Pure.Ref.encode(bid0))
-    end
-  end
-
-  defp out_handle(:text, doc, ref), do: %Yex.Text{doc: doc, reference: ref}
-  defp out_handle(:array, doc, ref), do: %Yex.Array{doc: doc, reference: ref}
-  defp out_handle(:map, doc, ref), do: %Yex.Map{doc: doc, reference: ref}
-  defp out_handle(:xml_element, doc, ref), do: %Yex.XmlElement{doc: doc, reference: ref}
-  defp out_handle(:xml_fragment, doc, ref), do: %Yex.XmlFragment{doc: doc, reference: ref}
-  defp out_handle(:xml_text, doc, ref), do: %Yex.XmlText{doc: doc, reference: ref}
-  defp out_handle(:weak_link, doc, ref), do: %Yex.WeakLink{doc: doc, reference: ref}
-  defp out_handle(_kind, doc, ref), do: %Yex.UndefinedRef{doc: doc, reference: ref}
 
   @doc "Whether the item holds a nested shared type."
   def nested?(it), do: match?({:type, _, _}, itm(it, :content))
@@ -220,16 +204,15 @@ defmodule Yex.Pure.Types do
     do: {{:type, :xml_element, tag}, {:xml_element, p}}
 
   defp input_content(_s, {:prelim, kind, data}), do: {{:type, kind, nil}, {kind, data}}
-  defp input_content(s, {:subdoc, d}), do: Yex.Pure.Subdocs.content(s, d)
 
   def fill_prelim(s, bid, {:map, m}) do
     Enum.reduce(entries!(m), s, fn {k, v}, s ->
-      map_set(s, bid, prelim_name!(k), nested_input(v))
+      map_set(s, bid, prelim_name!(k), to_input(v))
     end)
   end
 
   def fill_prelim(s, bid, {:array, l}) do
-    list_insert(s, bid, 0, Enum.map(elements!(l), &nested_input/1))
+    list_insert(s, bid, 0, Enum.map(elements!(l), &to_input/1))
   end
 
   def fill_prelim(s, bid, {:text, delta}), do: Yex.Pure.Text.fill(s, bid, delta)
@@ -254,12 +237,12 @@ defmodule Yex.Pure.Types do
     collect(s, itm(it, :right), acc)
   end
 
-  def list_values(s, doc, bid) do
+  def list_values(s, bid) do
     list_items(s, bid)
     |> Enum.flat_map(fn it ->
       case itm(it, :content) do
-        {:type, _, _} -> [out_value(s, doc, it)]
-        {:doc, _, _} -> [out_value(s, doc, it)]
+        {:type, _, _} -> [out_value(s, it)]
+        {:doc, _, _} -> [out_value(s, it)]
         c -> c |> Content.values() |> Enum.map(&out_any/1)
       end
     end)
@@ -487,12 +470,6 @@ defmodule Yex.Pure.Types do
     end
   end
 
-  @doc "Remembers where `found`, the result of list_get/3 for `index`, is."
-  def mark_found(s, bid, index, {it, offset}) when index > offset,
-    do: Store.add_marker(s, bid, {index - offset, itm(it, :id), nil})
-
-  def mark_found(s, _bid, _index, _found), do: s
-
   defp get_at(_s, nil, _), do: nil
 
   defp get_at(s, id, index) do
@@ -552,17 +529,17 @@ defmodule Yex.Pure.Types do
     end
   end
 
-  def item_value(s, doc, it) do
+  def item_value(s, it) do
     case itm(it, :content) do
       {:any, l} -> out_any(List.last(l))
       {:any_chunks, [l | _], _} -> out_any(List.last(l))
       {:json, l} -> out_any(List.last(l))
-      _ -> out_value(s, doc, it, itm(it, :len) - 1)
+      _ -> out_value(s, it, itm(it, :len) - 1)
     end
   end
 
-  def map_values(s, doc, bid),
-    do: s |> map_entries(bid) |> Map.new(fn {k, it} -> {k, item_value(s, doc, it)} end)
+  def map_values(s, bid),
+    do: s |> map_entries(bid) |> Map.new(fn {k, it} -> {k, item_value(s, it)} end)
 
   def map_clear(s, bid),
     do:

@@ -1,4 +1,5 @@
-//! Hot primitives of the pure Elixir backend (`Yex.Pure.*`).
+//! Hot primitives of `Yex.LocalDoc`, the documents in Elixir (`Yex.Pure.*`). Nothing here
+//! uses yrs. Called through `Yex.Pure.Native`.
 //!
 //! The document model stays in Elixir: these functions only translate between the
 //! Yjs binary update format and the Elixir terms that `Yex.Pure.Update` uses. Each one

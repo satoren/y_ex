@@ -4,7 +4,7 @@ defmodule Yex.Pure.Sticky do
   # {scope, assoc} with scope {:relative, id} | {:nested, id} | {:root, name}.
 
   import Yex.Pure.Item
-  alias Yex.Pure.{Content, Lib0, Store, Text, UpdateV2}
+  alias Yex.Pure.{Content, Lib0, Store, Text}
 
   # ------------------------------------------------------------------ creation
 
@@ -257,9 +257,6 @@ defmodule Yex.Pure.Sticky do
     IO.iodata_to_binary([scope_bytes(scope), assoc_bytes(assoc)])
   end
 
-  def encode_v2({{:root, name}, assoc}), do: UpdateV2.frame([1, assoc_bytes(assoc)], [name])
-  def encode_v2({scope, assoc}), do: UpdateV2.frame([scope_bytes(scope), assoc_bytes(assoc)])
-
   defp scope_bytes({:relative, {c, k}}), do: [0, Lib0.var_uint(c), Lib0.var_uint(k)]
   defp scope_bytes({:nested, {c, k}}), do: [2, Lib0.var_uint(c), Lib0.var_uint(k)]
   defp scope_bytes({:root, name}), do: [1, Lib0.var_string(name)]
@@ -290,21 +287,6 @@ defmodule Yex.Pure.Sticky do
     {scope, read_assoc(r)}
   end
 
-  def decode_v2(bin) do
-    {r, d} = UpdateV2.unframe(bin)
-    {tag, r} = Lib0.read_var_uint(r)
-
-    {scope, r} =
-      case tag do
-        0 -> read_id(r, :relative)
-        2 -> read_id(r, :nested)
-        1 -> (fn {n, _d} -> {{:root, n}, r} end).(UpdateV2.next_string(d))
-        _ -> throw(:unexpected_value)
-      end
-
-    {scope, read_assoc(r)}
-  end
-
   defp read_id(r, kind) do
     {c, r} = Lib0.read_var_uint(r)
     {k, r} = Lib0.read_var_uint(r)
@@ -315,47 +297,4 @@ defmodule Yex.Pure.Sticky do
     {v, _} = Lib0.read_var_int(r)
     if v >= 0, do: :after, else: :before
   end
-
-  # ------------------------------------------------------------------ JSON
-
-  def to_json({scope, assoc}) do
-    a = if assoc == :before, do: -1, else: 0
-
-    case scope do
-      {:relative, {c, k}} -> ~s({"item":{"client":#{c},"clock":#{k}},"assoc":#{a}})
-      {:nested, {c, k}} -> ~s({"type":{"client":#{c},"clock":#{k}},"assoc":#{a}})
-      {:root, name} -> ~s({"tname":#{Yex.Pure.Json.encode!(name)},"assoc":#{a}})
-    end
-  end
-
-  def from_json(json) do
-    case Yex.Pure.Json.decode(json) do
-      {:ok, m} when is_map(m) ->
-        if Map.keys(m) -- ["item", "type", "tname", "assoc"] != [], do: throw(:bad)
-        {:ok, {json_scope(m), json_assoc(Map.get(m, "assoc"))}}
-
-      _ ->
-        :error
-    end
-  catch
-    _, _ -> :error
-  end
-
-  defp json_scope(%{"item" => id}) when id != nil, do: {:relative, json_id(id)}
-  defp json_scope(%{"tname" => name}) when name != nil, do: {:root, json_str(name)}
-  defp json_scope(%{"type" => id}) when id != nil, do: {:nested, json_id(id)}
-  defp json_scope(_m), do: throw(:bad)
-
-  defp json_assoc(a) when a == nil or a === 0, do: :after
-  defp json_assoc(-1), do: :before
-  defp json_assoc(_a), do: throw(:bad)
-
-  defp json_id(%{"client" => c, "clock" => k} = m)
-       when is_integer(c) and c >= 0 and is_integer(k) and k >= 0 and map_size(m) == 2,
-       do: {c, k}
-
-  defp json_id(_), do: throw(:bad)
-
-  defp json_str(s) when is_binary(s), do: s
-  defp json_str(_), do: throw(:bad)
 end
