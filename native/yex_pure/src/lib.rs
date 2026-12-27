@@ -12,7 +12,6 @@ mod budget;
 mod decode;
 mod ds;
 mod encode;
-mod guard;
 mod item;
 mod json;
 mod load;

@@ -154,7 +154,6 @@ defmodule Yex.Pure.Native do
   end
 
   if @enabled do
-    def guard_new(_pid, _msg), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v1(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v1_dirty(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
     def load_update_v2(_b, _r, _u, _g), do: :erlang.nif_error(:nif_not_loaded)
@@ -177,7 +176,6 @@ defmodule Yex.Pure.Native do
     def encode_decoded_v2_nif(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
     def encode_decoded_v2_dirty(_c, _d), do: :erlang.nif_error(:nif_not_loaded)
   else
-    def guard_new(_pid, _msg), do: nil
     def load_update_v1(_b, _r, _u, _g), do: :fallback
     def load_update_v1_dirty(_b, _r, _u, _g), do: :fallback
     def load_update_v2(_b, _r, _u, _g), do: :fallback
