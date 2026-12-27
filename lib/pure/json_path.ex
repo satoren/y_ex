@@ -4,7 +4,8 @@ defmodule Yex.Pure.JsonPath do
   # over a read transaction (json_path/iter_txn.rs). Values are walked in their
   # Elixir output form: shared types as Yex structs, plain values as maps/lists.
 
-  alias Yex.Pure.{Store, Types, Xml}
+  alias Yex.LocalDoc
+  alias Yex.Pure.{Ops, Store, Types, Xml}
 
   # ------------------------------------------------------------------ parsing
 
@@ -146,56 +147,56 @@ defmodule Yex.Pure.JsonPath do
 
   # ------------------------------------------------------------------ evaluation
 
-  def eval(_s, _doc, []), do: []
-  def eval(s, doc, tokens), do: run(s, doc, List.to_tuple(tokens), 0, :root, false)
+  def eval(_s, []), do: []
+  def eval(s, tokens), do: run(s, List.to_tuple(tokens), 0, :root, false)
 
-  defp run(_s, _doc, toks, i, cur, _desc) when i == tuple_size(toks), do: [cur]
+  defp run(_s, toks, i, cur, _desc) when i == tuple_size(toks), do: [cur]
 
-  defp run(s, doc, toks, i, cur, desc) do
-    case step(s, doc, elem(toks, i), cur) do
+  defp run(s, toks, i, cur, desc) do
+    case step(s, elem(toks, i), cur) do
       {:one, v} ->
-        run(s, doc, toks, i + 1, v, desc)
+        run(s, toks, i + 1, v, desc)
 
       {:many, vs} ->
         desc = desc or elem(toks, i) == :descend
-        Enum.flat_map(vs, &run(s, doc, toks, i + 1, &1, desc))
+        Enum.flat_map(vs, &run(s, toks, i + 1, &1, desc))
 
       :none when desc ->
         # inside '..' a segment that does not match is retried on every child
-        vs = children(s, doc, cur) || []
-        Enum.flat_map(vs, &run(s, doc, toks, i, &1, desc))
+        vs = children(s, cur) || []
+        Enum.flat_map(vs, &run(s, toks, i, &1, desc))
 
       :none ->
         []
     end
   end
 
-  defp step(_s, _doc, :root, _cur), do: {:one, :root}
-  defp step(_s, _doc, :current, cur), do: {:one, cur}
+  defp step(_s, :root, _cur), do: {:one, :root}
+  defp step(_s, :current, cur), do: {:one, cur}
 
-  defp step(s, doc, {:member, k}, cur) do
-    case member(s, doc, cur, k) do
+  defp step(s, {:member, k}, cur) do
+    case member(s, cur, k) do
       :error -> :none
       {:ok, v} -> {:one, v}
     end
   end
 
-  defp step(s, doc, {:index, i}, cur) do
-    case index(s, doc, cur, i) do
+  defp step(s, {:index, i}, cur) do
+    case index(s, cur, i) do
       :error -> :none
       {:ok, v} -> {:one, v}
     end
   end
 
-  defp step(s, doc, tok, cur) when tok in [:wildcard, :descend] do
-    case children(s, doc, cur) do
+  defp step(s, tok, cur) when tok in [:wildcard, :descend] do
+    case children(s, cur) do
       nil -> :none
       vs -> {:many, vs}
     end
   end
 
-  defp step(s, doc, {:slice, from, to, by}, cur) do
-    case list(s, doc, cur) do
+  defp step(s, {:slice, from, to, by}, cur) do
+    case list(s, cur) do
       nil ->
         :none
 
@@ -205,47 +206,41 @@ defmodule Yex.Pure.JsonPath do
     end
   end
 
-  defp step(s, doc, {:member_union, keys}, cur) do
-    if cur == :root or is_struct(cur, Yex.Map) or (is_map(cur) and not is_struct(cur)) do
-      {:many, Enum.flat_map(keys, &found(member(s, doc, cur, &1)))}
+  defp step(s, {:member_union, keys}, cur) do
+    if cur == :root or is_struct(cur, LocalDoc.Map) or (is_map(cur) and not is_struct(cur)) do
+      {:many, Enum.flat_map(keys, &found(member(s, cur, &1)))}
     else
       :none
     end
   end
 
-  defp step(s, doc, {:index_union, idx}, cur) do
-    case list(s, doc, cur) do
+  defp step(s, {:index_union, idx}, cur) do
+    case list(s, cur) do
       nil -> :none
-      _ -> {:many, Enum.flat_map(idx, &found(index(s, doc, cur, &1)))}
+      _ -> {:many, Enum.flat_map(idx, &found(index(s, cur, &1)))}
     end
   end
 
-  defp member(s, doc, :root, k) do
+  defp member(s, :root, k) do
     case Store.branch(s, {:root, k}) do
       nil -> :error
-      _ -> {:ok, Types.out_type(s, doc, {:root, k})}
+      _ -> {:ok, Types.out_type(s, {:root, k})}
     end
   end
 
-  defp member(s, doc, %mod{} = t, k)
-       when mod in [Yex.Map, Yex.XmlElement, Yex.XmlText, Yex.UndefinedRef] do
-    case bid_of(t) do
-      nil ->
-        :error
-
-      bid ->
-        case Types.map_get_item(s, bid, k) do
-          nil -> :error
-          it -> {:ok, Types.item_value(s, doc, it)}
-        end
+  defp member(s, %mod{} = t, k)
+       when mod in [LocalDoc.Map, LocalDoc.XmlElement, LocalDoc.XmlText, LocalDoc.UnknownType] do
+    case Types.map_get_item(s, Ops.id_of(t), k) do
+      nil -> :error
+      it -> {:ok, Types.item_value(s, it)}
     end
   end
 
-  defp member(_s, _doc, m, k) when is_map(m) and not is_struct(m), do: Map.fetch(m, k)
-  defp member(_s, _doc, _cur, _k), do: :error
+  defp member(_s, m, k) when is_map(m) and not is_struct(m), do: Map.fetch(m, k)
+  defp member(_s, _cur, _k), do: :error
 
-  defp index(s, doc, cur, i) do
-    case list(s, doc, cur) do
+  defp index(s, cur, i) do
+    case list(s, cur) do
       nil ->
         :error
 
@@ -256,28 +251,25 @@ defmodule Yex.Pure.JsonPath do
   end
 
   # ordered children for index / slice operators
-  defp list(_s, _doc, l) when is_list(l), do: l
-  defp list(s, doc, %Yex.Array{} = a), do: Types.list_values(s, doc, bid_of(a))
+  defp list(_s, l) when is_list(l), do: l
+  defp list(s, %LocalDoc.Array{} = a), do: Types.list_values(s, Ops.id_of(a))
 
-  defp list(s, doc, %mod{} = x) when mod in [Yex.XmlElement, Yex.XmlFragment],
-    do: Xml.children(s, doc, bid_of(x))
+  defp list(s, %mod{} = x) when mod in [LocalDoc.XmlElement, LocalDoc.XmlFragment],
+    do: Xml.children(s, Ops.id_of(x))
 
-  defp list(_s, _doc, _), do: nil
+  defp list(_s, _), do: nil
 
   # children for wildcard / recursive descent
-  defp children(s, doc, :root) do
-    for {{:root, name}, _} <- s.branches, do: Types.out_type(s, doc, {:root, name})
+  defp children(s, :root) do
+    for {{:root, name}, _} <- s.branches, do: Types.out_type(s, {:root, name})
   end
 
-  defp children(s, doc, %Yex.Map{} = m),
-    do: for({_k, it} <- Types.map_entries(s, bid_of(m)), do: Types.item_value(s, doc, it))
+  defp children(s, %LocalDoc.Map{} = m),
+    do: for({_k, it} <- Types.map_entries(s, Ops.id_of(m)), do: Types.item_value(s, it))
 
-  # a type nobody has named yet: the handle does not say which one it is
-  defp children(_s, _doc, %Yex.UndefinedRef{}), do: nil
+  # a type nobody has named yet
+  defp children(_s, %LocalDoc.UnknownType{}), do: nil
 
-  defp children(_s, _doc, m) when is_map(m) and not is_struct(m), do: Map.values(m)
-  defp children(s, doc, cur), do: list(s, doc, cur)
-
-  defp bid_of(%{reference: ref}) when ref != nil, do: Yex.Pure.Ref.decode(ref)
-  defp bid_of(_), do: nil
+  defp children(_s, m) when is_map(m) and not is_struct(m), do: Map.values(m)
+  defp children(s, cur), do: list(s, cur)
 end

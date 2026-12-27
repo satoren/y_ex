@@ -7,10 +7,7 @@
 [![hex.pm license](https://img.shields.io/hexpm/l/y_ex.svg)](https://github.com/satoren/y_ex/blob/main/LICENSE)
 [![Last Updated](https://img.shields.io/github/last-commit/satoren/y_ex.svg)](https://github.com/satoren/y_ex/commits/main)
 
-[Yjs](https://yjs.dev/) port for Elixir, written in Elixir
-
-Documents, updates (v1 and v2) and awareness messages are exchangeable with Yjs and
-[yrs](https://github.com/y-crdt/y-crdt).
+[Yjs](https://yjs.dev/) port for Elixir using [y-crdt](https://github.com/y-crdt/y-crdt)
 
 
 A demo using the phoenix framework can be found [here](https://github.com/satoren/y-phoenix-channel).
@@ -25,11 +22,21 @@ def deps do
 end
 ```
 
+## Documents without native code
 
-No Rust is needed. With Rust 1.91 or later at hand and `{:rustler, "~> 0.38"}` among the
-dependencies, a small native library is built that notices at once when a document is garbage
-collected; without it that takes up to about a second. `config :y_ex, native_guard: false`
-leaves it out.
+`Yex.Doc` runs on yrs, the Rust implementation. `Yex.LocalDoc` (experimental) is a second
+implementation, written in Elixir: a document is a plain value, held by your own process.
+Both read and write the same Yjs updates, so either can be at any end of a connection.
+
+```elixir
+alias Yex.LocalDoc
+
+text = LocalDoc.text("text")
+doc = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "Hello")
+{:ok, update} = LocalDoc.encode_state_as_update(doc)
+```
+
+`Yex.LocalAwareness` and `Yex.LocalDocServer` go with it.
 
 ## Feature parity
 

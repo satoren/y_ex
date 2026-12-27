@@ -1,10 +1,9 @@
-defmodule Yex.YrsScenario do
+defmodule Yex.Scenario do
   @moduledoc false
-  # Random scenarios that run through the public Yex API. Yex.YjsScenario repeats them on
-  # Yjs; the fixtures of test/yrs_compat_test.exs are updates that the Rust (yrs) build of
-  # y_ex made in them.
+  # Random scenarios that run on Yex.LocalDoc, through Yex.LocalApi. Yex.YjsScenario repeats
+  # them on Yjs. The fixtures of test/yrs_compat_test.exs are updates that yrs made in such
+  # scenarios.
   #
-  # Only the public API is used, so this file also compiles against the yrs build of y_ex.
   # A scenario is a list of operations made of plain data (no references). Running an
   # operation gives an observation, also plain data: what the call returned, the events
   # and update messages it caused, and every few steps the whole state of every document
@@ -13,7 +12,9 @@ defmodule Yex.YrsScenario do
   # `generate/2` picks each operation from the current documents, runs it with `exec/2` and
   # records it with its observation.
 
-  alias Yex.{Doc, Text, Array, XmlFragment, XmlElement, XmlText, StickyIndex, UndoManager}
+  alias Yex.LocalApi
+  alias Yex.LocalApi.{Array, Doc, Text, XmlElement, XmlFragment, XmlText}
+  alias Yex.Pure.Update
 
   @roots [{"t", :text}, {"a", :array}, {"m", :map}, {"x", :xml_frag}]
   @strings ["a", "bc", "def", "héllo", "日本語", "x😀y", "🎉", " ", "\n", "Q"]
@@ -25,19 +26,14 @@ defmodule Yex.YrsScenario do
   def setup(config) do
     docs =
       for {id, i} <- Enum.with_index(config.client_ids), into: %{} do
-        opts = %Doc.Options{
-          client_id: id,
-          offset_kind: config.offset_kind,
-          skip_gc: config.skip_gc
-        }
-
-        doc = Doc.with_options(opts)
+        doc =
+          Doc.new(client_id: id, offset_kind: config.offset_kind, skip_gc: config.skip_gc)
 
         for {name, kind} <- @roots, do: root(doc, name, kind)
 
         refs =
           for {name, kind} <- @roots do
-            {name, Yex.SharedType.observe_deep(root(doc, name, kind))}
+            {name, LocalApi.observe_deep(root(doc, name, kind))}
           end
 
         {:ok, _} = Doc.monitor_update_v1(doc, metadata: {:doc, i})
@@ -50,8 +46,7 @@ defmodule Yex.YrsScenario do
     %{
       docs: docs,
       queue: [],
-      stickies: [],
-      updates: Map.new(docs, fn {i, _} -> {i, []} end)
+      stickies: []
     }
   end
 
@@ -76,36 +71,20 @@ defmodule Yex.YrsScenario do
   ## Operations
 
   def exec(st, {:check}) do
-    {st, {:check, Map.new(st.docs, fn {i, d} -> {i, snapshot(d.doc)} end), update_checks(st)}}
+    {st, {:check, Map.new(st.docs, fn {i, d} -> {i, snapshot(d.doc)} end)}}
   end
 
   def exec(st, {:send, from, to, ver}) do
-    {sv, up} =
-      case ver do
-        :v1 ->
-          sv = ok(Yex.encode_state_vector_v1(st.docs[to].doc))
-          {sv, ok(Yex.encode_state_as_update_v1(st.docs[from].doc, sv))}
-
-        :v2 ->
-          sv = ok(Yex.encode_state_vector_v2(st.docs[to].doc))
-          {sv, ok(Yex.encode_state_as_update_v2(st.docs[from].doc, sv))}
-      end
-
-    # yrs writes a state vector in hash map order: compare what it holds
-    _ = sv
-    held = Yex.decode_state_vector(ok(Yex.encode_state_vector_v1(st.docs[to].doc)))
+    sv = LocalApi.encode_state_vector(st.docs[to].doc, ver)
+    up = LocalApi.encode_state_as_update!(st.docs[from].doc, sv, ver)
+    held = state_vector(st.docs[to].doc)
     {%{st | queue: st.queue ++ [{to, ver, up}]}, {:send, held, up}}
   end
 
   def exec(st, {:deliver, k}) do
     {{to, ver, up}, queue} = List.pop_at(st.queue, k)
     doc = st.docs[to].doc
-
-    r =
-      case ver do
-        :v1 -> Yex.apply_update_v1(doc, up)
-        :v2 -> Yex.apply_update_v2(doc, up)
-      end
+    r = LocalApi.apply_update(doc, up, ver)
 
     st = %{st | queue: queue}
     {st, effects} = drain(st)
@@ -113,36 +92,33 @@ defmodule Yex.YrsScenario do
   end
 
   def exec(st, {:undo, i, what}) do
-    um = st.docs[i].um
+    %{doc: doc, um: um} = st.docs[i]
 
     r =
       case what do
-        :undo -> UndoManager.undo(um)
-        :redo -> UndoManager.redo(um)
-        :stop -> UndoManager.stop_capturing(um)
-        :clear -> UndoManager.clear(um)
+        :undo -> LocalApi.undo(doc, :undo, um)
+        :redo -> LocalApi.undo(doc, :redo, um)
+        :stop -> LocalApi.undo(doc, :undo_stop_capturing, um)
+        :clear -> LocalApi.undo(doc, :undo_clear, um)
       end
 
     {st, effects} = drain(st)
-    sizes = {UndoManager.undo_stack_size(um), UndoManager.redo_stack_size(um)}
+    %{undo: undos, redo: redos} = LocalApi.undo(doc, :undo_stack_sizes, um)
+    sizes = {undos, redos}
     {st, {:undo, plain(r), sizes, effects}}
   end
 
   def exec(st, {:sticky_new, i, path, index, assoc}) do
     doc = st.docs[i].doc
 
-    case StickyIndex.new(resolve(doc, path), index, assoc) do
-      %StickyIndex{} = s ->
-        {%{st | stickies: st.stickies ++ [{i, s}]}, {:sticky_new, plain(StickyIndex.encode(s))}}
+    sticky = LocalApi.sticky_index(resolve(doc, path), index, assoc)
 
-      other ->
-        {st, {:sticky_new, plain(other)}}
-    end
+    {%{st | stickies: st.stickies ++ [{i, sticky}]}, {:sticky_new, sticky.reference}}
   end
 
   def exec(st, {:sticky_get, k}) do
-    {_i, s} = Enum.at(st.stickies, k)
-    {st, {:sticky_get, plain(StickyIndex.get_offset(s))}}
+    {i, s} = Enum.at(st.stickies, k)
+    {st, {:sticky_get, LocalApi.sticky_index_offset(st.docs[i].doc, s)}}
   end
 
   def exec(st, {:edit, i, origin, edits}) do
@@ -175,10 +151,9 @@ defmodule Yex.YrsScenario do
 
   defp undo_manager(doc, mode) do
     [first | others] = for name <- ["t", "a", "m"], do: root(doc, name, kind_of(name))
-    options = %UndoManager.Options{capture_timeout: 0}
-    {:ok, um} = UndoManager.new_with_options(doc, first, options)
-    for s <- others, do: UndoManager.expand_scope(um, s)
-    if mode == :tracked, do: UndoManager.include_origin(um, :me)
+    um = LocalApi.undo_manager(first, %Yex.UndoManager.Options{capture_timeout: 0})
+    for s <- others, do: LocalApi.undo(doc, :undo_expand_scope, um, [s])
+    if mode == :tracked, do: LocalApi.undo(doc, :undo_include_origin, um, [:me])
     um
   end
 
@@ -188,7 +163,7 @@ defmodule Yex.YrsScenario do
 
     case t do
       %Array{} -> edit_value(t, op, args)
-      %Yex.Map{} -> edit_value(t, op, args)
+      %LocalApi.Map{} -> edit_value(t, op, args)
       %type{} when type in [Text, XmlText] -> edit_text(type, t, op, args)
       %type{} -> edit_xml(type, t, op, args)
     end
@@ -198,9 +173,9 @@ defmodule Yex.YrsScenario do
     case {op, args} do
       {:array_insert, [i, v]} -> Array.insert(t, i, value(v))
       {:array_insert_list, [i, vs]} -> Array.insert_list(t, i, Enum.map(vs, &value/1))
-      {:array_delete, [i, l]} -> Array.delete_range(t, i, l)
-      {:map_set, [k, v]} -> Yex.Map.set(t, k, value(v))
-      {:map_delete, [k]} -> Yex.Map.delete(t, k)
+      {:array_delete, [i, l]} -> Array.delete(t, i, l)
+      {:map_set, [k, v]} -> LocalApi.Map.set(t, k, value(v))
+      {:map_delete, [k]} -> LocalApi.Map.delete(t, k)
     end
   end
 
@@ -219,8 +194,8 @@ defmodule Yex.YrsScenario do
     case {op, args} do
       {:xml_insert, [i, v]} -> mod.insert(t, i, value(v))
       {:xml_delete, [i, l]} -> mod.delete(t, i, l)
-      {:xml_attr, [k, nil]} -> mod.remove_attribute(t, k)
-      {:xml_attr, [k, v]} -> mod.insert_attribute(t, k, v)
+      {:xml_attr, [k, nil]} -> mod.delete_attribute(t, k)
+      {:xml_attr, [k, v]} -> mod.set_attribute(t, k, v)
     end
   end
 
@@ -238,9 +213,6 @@ defmodule Yex.YrsScenario do
 
   defp value(v), do: v
 
-  defp ok({:ok, v}), do: v
-  defp ok(v), do: v
-
   ## Paths to shared types: [root name | array indexes, map keys]
 
   defp kind_of(name), do: :proplists.get_value(name, @roots)
@@ -255,7 +227,7 @@ defmodule Yex.YrsScenario do
       {:ok, child} =
         case t do
           %Array{} -> Array.fetch(t, step)
-          %Yex.Map{} -> Yex.Map.fetch(t, step)
+          %LocalApi.Map{} -> LocalApi.Map.fetch(t, step)
           %XmlFragment{} -> XmlFragment.fetch(t, step)
           %XmlElement{} -> XmlElement.fetch(t, step)
         end
@@ -275,8 +247,8 @@ defmodule Yex.YrsScenario do
         %Array{} ->
           t |> Array.to_list() |> Enum.with_index() |> Enum.map(fn {v, i} -> {i, v} end)
 
-        %Yex.Map{} ->
-          t |> Yex.Map.to_map() |> Enum.sort()
+        %LocalApi.Map{} ->
+          t |> LocalApi.Map.to_map() |> Enum.sort()
 
         %XmlFragment{} ->
           t |> XmlFragment.children() |> Enum.with_index() |> Enum.map(fn {v, i} -> {i, v} end)
@@ -300,11 +272,6 @@ defmodule Yex.YrsScenario do
 
   defp drain(st) do
     {events, updates} = collect([], [])
-
-    st =
-      Enum.reduce(updates, st, fn {i, u}, st ->
-        %{st | updates: Map.update!(st.updates, i, &[u | &1])}
-      end)
 
     {st,
      %{
@@ -332,7 +299,7 @@ defmodule Yex.YrsScenario do
     {i, name, origin, evs}
   end
 
-  defp origin_name(%UndoManager{}), do: :undo_manager
+  defp origin_name(%Yex.UndoManager{}), do: :undo_manager
   defp origin_name(o), do: o
 
   defp event(%Yex.TextEvent{path: p, delta: d}), do: {:text, p, ev_value(d)}
@@ -355,19 +322,18 @@ defmodule Yex.YrsScenario do
   def plain(%Text{} = t), do: {:y_text, plain(Text.to_delta(t))}
 
   def plain(%XmlText{} = t),
-    do: {:y_xml_text, plain(XmlText.to_delta(t)), XmlText.get_attributes(t)}
+    do: {:y_xml_text, plain(XmlText.to_delta(t)), XmlText.attributes(t)}
 
   def plain(%Array{} = a), do: {:y_array, Enum.map(Array.to_list(a), &plain/1)}
-  def plain(%Yex.Map{} = m), do: {:y_map, plain(Yex.Map.to_map(m))}
+  def plain(%LocalApi.Map{} = m), do: {:y_map, plain(LocalApi.Map.to_map(m))}
 
   def plain(%XmlElement{} = e) do
-    {:y_xml_el, XmlElement.get_tag(e), XmlElement.get_attributes(e),
+    {:y_xml_el, XmlElement.tag(e), XmlElement.attributes(e),
      Enum.map(XmlElement.children(e), &plain/1)}
   end
 
   def plain(%XmlFragment{} = f), do: {:y_xml_frag, Enum.map(XmlFragment.children(f), &plain/1)}
   def plain(%Doc{}), do: :doc
-  def plain(%StickyIndex{} = s), do: {:sticky, StickyIndex.encode(s)}
   def plain(v) when is_struct(v), do: v
   def plain(v) when is_map(v), do: Map.new(v, fn {k, x} -> {k, plain(x)} end)
   def plain(v) when is_list(v), do: Enum.map(v, &plain/1)
@@ -379,39 +345,15 @@ defmodule Yex.YrsScenario do
       roots: Map.new(@roots, fn {name, kind} -> {name, plain(root(doc, name, kind))} end),
       xml: XmlFragment.to_string(Doc.get_xml_fragment(doc, "x")),
       text: Text.to_string(Doc.get_text(doc, "t")),
-      v1: ok(Yex.encode_state_as_update_v1(doc)),
-      v2: ok(Yex.encode_state_as_update_v2(doc)),
-      sv: Yex.decode_state_vector(ok(Yex.encode_state_vector(doc))),
-      pending: plain(Yex.get_pending_update(doc))
+      v1: LocalApi.encode_state_as_update!(doc),
+      v2: LocalApi.encode_state_as_update!(doc, nil, :v2),
+      sv: state_vector(doc),
+      pending: LocalApi.pending_update(doc)
     }
   end
 
-  # the update functions on the updates each document sent out
-  defp update_checks(st) do
-    Map.new(st.updates, fn {i, ups} ->
-      ups = ups |> Enum.reverse() |> Enum.map(&elem(&1, 0))
-
-      if ups == [] do
-        {i, nil}
-      else
-        merged = ok(Yex.merge_updates_v1(ups))
-        sv = ok(Yex.encode_state_vector_from_update_v1(merged))
-        v2 = ok(Yex.convert_update_format_v1_to_v2(merged))
-        other = st.docs |> Map.keys() |> Enum.find(&(&1 != i))
-        osv = ok(Yex.encode_state_vector(st.docs[other].doc))
-
-        {i,
-         %{
-           merged: merged,
-           sv: Yex.decode_state_vector(sv),
-           v2: v2,
-           back: ok(Yex.convert_update_format_v2_to_v1(v2)),
-           diff: ok(Yex.diff_update_v1(merged, osv)),
-           meta: plain(Yex.parse_update_meta_v1(merged))
-         }}
-      end
-    end)
-  end
+  defp state_vector(doc),
+    do: doc |> LocalApi.encode_state_vector() |> Update.decode_sv() |> elem(0)
 
   ## Picking operations
   #
@@ -518,7 +460,7 @@ defmodule Yex.YrsScenario do
       %Array{} ->
         gen_array(Array.length(t), path, y, first?, rand)
 
-      %Yex.Map{} ->
+      %LocalApi.Map{} ->
         gen_map(path, y, rand)
 
       %type{} ->

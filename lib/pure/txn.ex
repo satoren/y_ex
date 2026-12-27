@@ -272,8 +272,8 @@ defmodule Yex.Pure.Txn do
 
   @doc """
   Records an event for every subscription of `kind`. Nothing is sent from here: the events
-  wait in the store's outbox for the holder of the document, a document process (which
-  delivers them as messages, `DocProc.flush/1`) or, in tests, `Yex.LocalDocEvents`.
+  wait in the store's outbox. `Yex.LocalDoc` has no subscriptions: they are there for the tests,
+  which compare the events of `changes/3` with these (`Yex.LocalDocEvents`).
   """
   def notify(%{subs: subs} = s, _kind, _payload_fun, _origin) when map_size(subs) == 0, do: s
 

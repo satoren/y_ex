@@ -58,8 +58,8 @@ defmodule Yex.Pure.Xml do
   # ---- reading
 
   # A Yjs peer can put any shared type among the children, e.g. a Y.Map.
-  def children(s, doc, bid) do
-    child_items(s, bid) |> Enum.map(&Types.out_value(s, doc, &1))
+  def children(s, bid) do
+    child_items(s, bid) |> Enum.map(&Types.out_value(s, &1))
   end
 
   def child_items(s, bid) do
@@ -195,7 +195,7 @@ defmodule Yex.Pure.Xml do
 
   defp format_attrs(_value), do: []
 
-  def parent(s, doc, bid) do
+  def parent(s, bid) do
     case bid do
       {:root, _} ->
         nil
@@ -205,7 +205,7 @@ defmodule Yex.Pure.Xml do
 
         case itm(it, :parent) && Store.branch(s, itm(it, :parent)) do
           %{kind: k} when k in [:xml_element, :xml_fragment, :xml_text] ->
-            Types.out_type(s, doc, itm(it, :parent))
+            Types.out_type(s, itm(it, :parent))
 
           _ ->
             nil
@@ -213,19 +213,19 @@ defmodule Yex.Pure.Xml do
     end
   end
 
-  def sibling(s, doc, {:item, id}, dir) do
+  def sibling(s, {:item, id}, dir) do
     it = Store.item(s, id)
-    next_sibling(s, doc, side(it, dir), dir)
+    next_sibling(s, side(it, dir), dir)
   end
 
-  def sibling(_s, _doc, _, _), do: nil
+  def sibling(_s, _, _), do: nil
 
-  defp next_sibling(_s, _doc, nil, _dir), do: nil
+  defp next_sibling(_s, nil, _dir), do: nil
 
-  defp next_sibling(s, doc, id, dir) do
+  defp next_sibling(s, id, dir) do
     case Store.item(s, id) do
-      itm(deleted: false, content: {:type, _, _}) = it -> Types.out_value(s, doc, it)
-      it -> next_sibling(s, doc, side(it, dir), dir)
+      itm(deleted: false, content: {:type, _, _}) = it -> Types.out_value(s, it)
+      it -> next_sibling(s, side(it, dir), dir)
     end
   end
 end

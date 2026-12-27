@@ -211,19 +211,6 @@ defmodule Yex.Pure.Text do
     end
   end
 
-  def insert_embed(s, bid, index, input, attrs \\ nil) do
-    {s, pos} = find_position(s, bid, index)
-
-    input =
-      case input do
-        {:any, v} -> {:embed, v}
-        other -> other
-      end
-
-    # (without `attrs` an embed has no formats, unlike text)
-    s |> insert_marked(bid, pos, input, attrs || %{}) |> elem(0)
-  end
-
   # insert_at/5, keeping the markers: past the insert the formats are what they were
   defp insert_marked(s, bid, pos, input, attrs) do
     marks = Store.marks(s, bid)
@@ -589,41 +576,41 @@ defmodule Yex.Pure.Text do
   defp attr_name!(k), do: Types.name!(k)
 
   @doc "Delta of the current content."
-  def to_delta(s, doc, bid) do
+  def to_delta(s, bid) do
     b = Store.branch(s, bid)
-    delta_loop(s, doc, b && b.start, %{}, [], [])
+    delta_loop(s, b && b.start, %{}, [], [])
   end
 
-  defp delta_loop(_s, _doc, nil, attrs, buf, ops) do
+  defp delta_loop(_s, nil, attrs, buf, ops) do
     ops |> pack(buf, attrs) |> Enum.reverse()
   end
 
-  defp delta_loop(s, doc, id, attrs, buf, ops) do
+  defp delta_loop(s, id, attrs, buf, ops) do
     it = Store.item(s, id)
 
     if itm(it, :deleted) do
-      delta_loop(s, doc, itm(it, :right), attrs, buf, ops)
+      delta_loop(s, itm(it, :right), attrs, buf, ops)
     else
       case itm(it, :content) do
         {:string, u} ->
-          delta_loop(s, doc, itm(it, :right), attrs, [u | buf], ops)
+          delta_loop(s, itm(it, :right), attrs, [u | buf], ops)
 
         {:format, k, v} ->
           ops = pack(ops, buf, attrs)
-          delta_loop(s, doc, itm(it, :right), update_attrs(attrs, k, v), [], ops)
+          delta_loop(s, itm(it, :right), update_attrs(attrs, k, v), [], ops)
 
         {:embed, v} ->
           ops = pack(ops, buf, attrs)
           op = with_attrs(%{insert: Types.out_any(v)}, attrs)
-          delta_loop(s, doc, itm(it, :right), attrs, [], [op | ops])
+          delta_loop(s, itm(it, :right), attrs, [], [op | ops])
 
         {:type, _, _} ->
           ops = pack(ops, buf, attrs)
-          op = with_attrs(%{insert: Types.out_value(s, doc, it)}, attrs)
-          delta_loop(s, doc, itm(it, :right), attrs, [], [op | ops])
+          op = with_attrs(%{insert: Types.out_value(s, it)}, attrs)
+          delta_loop(s, itm(it, :right), attrs, [], [op | ops])
 
         _ ->
-          delta_loop(s, doc, itm(it, :right), attrs, buf, ops)
+          delta_loop(s, itm(it, :right), attrs, buf, ops)
       end
     end
   end
@@ -685,12 +672,12 @@ defmodule Yex.Pure.Text do
   # ------------------------------------------------------------------ snapshots
 
   @doc "Port of yrs Text::diff_range (hi/lo are {sv, ds} snapshots; hi is required)."
-  def diff_range(s, doc, bid, hi, lo) do
+  def diff_range(s, bid, hi, lo) do
     s = %{s | txn: nil} |> Yex.Pure.Snapshot.split_by(hi) |> Yex.Pure.Snapshot.split_by(lo)
     b = Store.branch(s, bid)
     acc = %{attrs: %{}, buf: [], ychange: nil, ops: []}
     {hi, lo} = {Yex.Pure.Snapshot.lookup(hi), Yex.Pure.Snapshot.lookup(lo)}
-    acc = diff_loop(s, doc, b && b.start, hi, lo, acc)
+    acc = diff_loop(s, b && b.start, hi, lo, acc)
     acc = diff_pack(acc)
     Enum.reverse(acc.ops)
   end
@@ -698,31 +685,31 @@ defmodule Yex.Pure.Text do
   defp seen(nil, it), do: not itm(it, :deleted)
   defp seen(snap, it), do: Yex.Pure.Snapshot.visible?(snap, itm(it, :id))
 
-  defp diff_loop(_s, _doc, nil, _hi, _lo, acc), do: acc
+  defp diff_loop(_s, nil, _hi, _lo, acc), do: acc
 
-  defp diff_loop(s, doc, id, hi, lo, acc) do
+  defp diff_loop(s, id, hi, lo, acc) do
     it = Store.item(s, id)
 
     acc =
       if seen(hi, it) or (lo != nil and seen(lo, it)),
-        do: diff_item(s, doc, it, itm(it, :content), hi, lo, acc),
+        do: diff_item(s, it, itm(it, :content), hi, lo, acc),
         else: acc
 
-    diff_loop(s, doc, itm(it, :right), hi, lo, acc)
+    diff_loop(s, itm(it, :right), hi, lo, acc)
   end
 
-  defp diff_item(_s, _doc, it, {:string, u}, hi, lo, acc) do
+  defp diff_item(_s, it, {:string, u}, hi, lo, acc) do
     acc = if hi == nil, do: acc, else: diff_change(it, hi, lo, acc)
     %{acc | buf: [u | acc.buf]}
   end
 
-  defp diff_item(_s, _doc, _it, {:embed, v}, _hi, _lo, acc),
+  defp diff_item(_s, _it, {:embed, v}, _hi, _lo, acc),
     do: diff_value(acc, Types.out_any(v))
 
-  defp diff_item(s, doc, it, {:type, _, _}, _hi, _lo, acc),
-    do: diff_value(acc, Types.out_value(s, doc, it))
+  defp diff_item(s, it, {:type, _, _}, _hi, _lo, acc),
+    do: diff_value(acc, Types.out_value(s, it))
 
-  defp diff_item(_s, _doc, it, {:format, k, v}, hi, _lo, acc) do
+  defp diff_item(_s, it, {:format, k, v}, hi, _lo, acc) do
     if seen(hi, it) do
       acc = diff_pack(acc)
       %{acc | attrs: update_attrs(acc.attrs, k, v)}
@@ -731,7 +718,7 @@ defmodule Yex.Pure.Text do
     end
   end
 
-  defp diff_item(_s, _doc, _it, _content, _hi, _lo, acc), do: acc
+  defp diff_item(_s, _it, _content, _hi, _lo, acc), do: acc
 
   defp diff_change(it, hi, lo, acc) do
     cond do

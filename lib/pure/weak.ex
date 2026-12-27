@@ -166,21 +166,21 @@ defmodule Yex.Pure.Weak do
   end
 
   @doc "Visible values of the quoted range (yrs LinkSource::unquote)."
-  def unquote(s, doc, bid) do
+  def unquote(s, bid) do
     for {it, from, n} <- units(s, source(s, bid)),
         Store.countable?(it),
-        value <- unit_values(s, doc, it, itm(it, :content), from, n),
+        value <- unit_values(s, it, itm(it, :content), from, n),
         do: value
   end
 
-  defp unit_values(s, doc, it, content, _from, _n) when elem(content, 0) in [:type, :doc],
-    do: [Types.out_value(s, doc, it)]
+  defp unit_values(s, it, content, _from, _n) when elem(content, 0) in [:type, :doc],
+    do: [Types.out_value(s, it)]
 
-  defp unit_values(_s, _doc, _it, content, from, n),
+  defp unit_values(_s, _it, content, from, n),
     do: content |> Content.values() |> Enum.slice(from, n) |> Enum.map(&Types.out_any/1)
 
   @doc "Current value of a linked map entry (yrs WeakRef::try_deref_value)."
-  def deref(s, doc, bid) do
+  def deref(s, bid) do
     {{scope, assoc}, _} = source(s, bid)
 
     with {:relative, id} <- scope,
@@ -188,8 +188,8 @@ defmodule Yex.Pure.Weak do
          last = last_right(s, it),
          false <- itm(last, :deleted) do
       case itm(last, :content) do
-        {:type, _, _} -> Types.out_value(s, doc, last)
-        {:doc, _, _} -> Types.out_value(s, doc, last)
+        {:type, _, _} -> Types.out_value(s, last)
+        {:doc, _, _} -> Types.out_value(s, last)
         c -> c |> Content.values() |> List.last() |> Types.out_any()
       end
     else

@@ -24,7 +24,7 @@ defmodule Yex.Text do
           | [%{:retain => integer(), optional(:attributes) => map()}]
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: term()
+          reference: reference()
         }
 
   @doc """
@@ -113,8 +113,6 @@ defmodule Yex.Text do
   @doc """
   Applies formatting attributes to a range of text.
   Returns :ok on success, :error on failure.
-
-  A range that goes past the end makes the text longer by as many newlines, as in Yjs.
 
   ## Parameters
     * `text` - The text object to modify
@@ -223,9 +221,6 @@ defmodule Yex.Text do
       iex> Yex.Text.apply_delta(text,delta)
       iex> Yex.Text.to_delta(text)
       [%{insert: "15"}]
-
-  As in Yjs, a `retain` that goes past the end makes the text longer by as many newlines,
-  and a `delete` that does stops at the end.
   """
   @spec apply_delta(t, delta) :: :ok | :error
   def apply_delta(%__MODULE__{doc: doc} = text, delta) do
@@ -269,6 +264,11 @@ defmodule Yex.Text do
   A `nil` `snapshot` means the current state. Unlike yjs, which then lists text deleted
   since `prev_snapshot` without a marker, that text is marked `"removed"`. When both
   are `nil` this is `to_delta/1`.
+
+  Limit: when the document holds a client's later updates but not its first ones (yrs
+  integrates them behind a gap and reports that client at clock 0), a snapshot taken on
+  it, including the current state used for a `nil` `snapshot`, does not see that
+  client's items, so they can show up marked `"removed"`.
 
   Raises `ArgumentError` when a snapshot is given and the document has garbage
   collection enabled. Inside an open `Yex.Doc.transaction/3` the call joins it; the items

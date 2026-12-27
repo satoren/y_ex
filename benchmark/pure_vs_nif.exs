@@ -1,5 +1,6 @@
-# Pure Elixir backend vs Rust NIF: run the same script on each checkout with `mix run benchmark/pure_vs_nif.exs`.
-# Same script for both backends. Runs on Benchee (BENCH_WARMUP / BENCH_TIME seconds, 1 / 5 by default) and prints
+# Yex.Doc (yrs) on the scenarios of local_doc.exs, which runs them on Yex.LocalDoc.
+#   mix run benchmark/pure_vs_nif.exs
+# Runs on Benchee (BENCH_WARMUP / BENCH_TIME seconds, 1 / 5 by default) and prints
 # "name<TAB>median_us<TAB>std_dev_percent<TAB>samples" lines.
 defmodule PureVsNifBench do
   alias Yex.{Doc, Text, Array, Map}

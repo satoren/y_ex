@@ -12,29 +12,14 @@ the commit history.
 
 ## [Unreleased]
 
-### Changed
-
-- **y_ex is written in Elixir and no longer uses yrs.** No precompiled library is
-  downloaded. Where yrs and Yjs differ, documents behave as in Yjs. ([#397])
-- A subdocument destroyed with `Yex.Doc.destroy/1` is replaced as in Yjs: the document
-  under `:added` in the event is the one `Yex.Doc.subdocs/1` returns. ([#397])
-- Formatting or retaining past the end of a text adds newlines, as in Yjs. ([#397])
-- An awareness update with a state that is no valid JSON is rejected as a whole, as in
-  Yjs; before, it was applied and that state left out by `get_states/1`. ([#397])
-- Attributes of a delta operation that a document cannot hold raise `ArgumentError`;
-  before, the operation lost all its attributes. ([#397])
-- Invalid document options raise `ArgumentError` instead of `ErlangError`. ([#397])
-
 ### Added
 
-- `Yex.LocalDoc`, `Yex.LocalAwareness` and `Yex.LocalDocServer`: documents and
-  awareness as plain values, without a process of their own. ([#397])
-- `Yex.WeakLinkEvent`, the struct observers of a weak link receive. ([#397])
+- `Yex.LocalDoc`, `Yex.LocalAwareness` and `Yex.LocalDocServer` (experimental): documents
+  and awareness as plain values, written in Elixir and without native code. They exchange
+  updates with `Yex.Doc`, which stays on yrs. Where yrs and Yjs differ, they behave as
+  Yjs does. ([#397])
 
 ### Fixed
-
-- Observers of a quotation of a text hear of every deletion in the quoted range; before,
-  only of its first character. ([#397])
 
 - `Yex.Text.as_prelim/1` and `Yex.XmlText.as_prelim/1` copy an embedded shared
   type as a prelim, so the result can be inserted; before, inserting it raised

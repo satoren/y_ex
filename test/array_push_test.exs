@@ -2,33 +2,23 @@ defmodule Yex.ArrayPushTest do
   # Pushed values are stored as chunks of one struct; that may not show outside.
   use ExUnit.Case, async: true
 
-  alias Yex.{Doc, Array}
-  alias Yex.Pure.DocProc
+  alias Yex.LocalDoc
+  alias Yex.LocalDoc.Array
 
-  defp store(%Doc{reference: pid}), do: DocProc.raw(pid, fn s -> {s, s} end)
+  @a LocalDoc.array("a")
 
   test "arrays grown by pushes encode like a single insert" do
-    doc = Doc.with_options(%Doc.Options{client_id: 1})
-    a = Doc.get_array(doc, "a")
-    for i <- 1..600, do: Array.push(a, i)
+    doc = Enum.reduce(1..600, LocalDoc.new(client_id: 1), &Array.push(&2, @a, &1))
+    assert [{:any_chunks, _, 600}] = for({_, it} <- doc.store.items, do: elem(it, 9))
 
-    s = store(doc)
-    assert [{:any_chunks, _, 600}] = for({_, it} <- s.items, do: elem(it, 9))
-
-    flat = Doc.with_options(%Doc.Options{client_id: 1})
-    Array.insert_list(Doc.get_array(flat, "a"), 0, Enum.to_list(1..600))
-    {:ok, flat_u} = Yex.encode_state_as_update(flat)
-    {:ok, u} = Yex.encode_state_as_update(doc)
-    assert u == flat_u
+    flat = Array.insert_list(LocalDoc.new(client_id: 1), @a, 0, Enum.to_list(1..600))
+    assert LocalDoc.encode_state_as_update!(doc) == LocalDoc.encode_state_as_update!(flat)
 
     # splitting a chunked list (insert and delete in the middle)
-    Array.insert(a, 300, "x")
-    Array.delete_range(a, 10, 5)
+    doc = doc |> Array.insert(@a, 300, "x") |> Array.delete(@a, 10, 5)
 
-    copy = Doc.new()
-    {:ok, u} = Yex.encode_state_as_update(doc)
-    :ok = Yex.apply_update(copy, u)
-    assert Array.to_list(Doc.get_array(copy, "a")) == Array.to_list(a)
-    assert length(Array.to_list(a)) == 596
+    {:ok, copy} = LocalDoc.apply_update(LocalDoc.new(), LocalDoc.encode_state_as_update!(doc))
+    assert Array.to_list(copy, @a) == Array.to_list(doc, @a)
+    assert Array.length(doc, @a) == 596
   end
 end

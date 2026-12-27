@@ -18,15 +18,8 @@ defmodule Yex.Pure.Undo do
 
   def get(s, ref), do: Map.fetch!(managers(s), ref)
 
-  @doc "What a manager is kept under. A Yex.Doc's handles carry a guard next to it."
-  def key(%{reference: {ref, _guard}}), do: ref
+  @doc "What a manager is kept under."
   def key(%{reference: ref}), do: ref
-
-  @doc "Forgets a manager whose last handle is gone, with its observers."
-  def drop(s, ref) do
-    subs = Map.reject(s.subs, fn {_, sub} -> match?(%{um: ^ref}, sub) end)
-    %{s | subs: subs, extra: Map.put(s.extra, :undo, Map.delete(managers(s), ref))}
-  end
 
   def put(s, ref, um), do: %{s | extra: Map.put(s.extra, :undo, Map.put(managers(s), ref, um))}
 

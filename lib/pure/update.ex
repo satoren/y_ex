@@ -889,17 +889,7 @@ defmodule Yex.Pure.Update do
 
   defp add_range(ds, c, k, l), do: Map.update(ds, c, [{k, l}], &(&1 ++ [{k, l}]))
 
-  # ------------------------------------------------------------------ update utilities (no doc)
-
-  @doc "Merges several updates into one (by integrating them into a scratch store)."
-  def merge_updates(updates) do
-    updates
-    |> Enum.map(fn update ->
-      {structs, ds, _} = decode(update)
-      {structs, ds}
-    end)
-    |> merge_decoded()
-  end
+  # ------------------------------------------------------------------ decoded structs
 
   defp merge_decoded(decoded) do
     # (from the last on: `++` copies its left side, the few of one update)
@@ -915,7 +905,7 @@ defmodule Yex.Pure.Update do
 
   # Removes duplicated / overlapping structs, keeping a clock-ordered sequence. Overlaps are
   # trimmed by slicing the later struct.
-  def dedupe_structs(list) do
+  defp dedupe_structs(list) do
     list
     |> Enum.reject(&(&1.kind == :skip))
     |> Enum.sort_by(fn %{id: {_, k}, len: len} -> {k, -len} end)
@@ -936,9 +926,10 @@ defmodule Yex.Pure.Update do
     |> Enum.reverse()
   end
 
-  def slice_decoded(%{kind: :gc} = st, off, c, k), do: %{st | id: {c, k + off}, len: st.len - off}
+  defp slice_decoded(%{kind: :gc} = st, off, c, k),
+    do: %{st | id: {c, k + off}, len: st.len - off}
 
-  def slice_decoded(%{kind: :item} = st, off, c, k) do
+  defp slice_decoded(%{kind: :item} = st, off, c, k) do
     content =
       case st.content do
         {:deleted} -> {:deleted}
@@ -946,26 +937,6 @@ defmodule Yex.Pure.Update do
       end
 
     %{st | id: {c, k + off}, len: st.len - off, origin: {c, k + off - 1}, content: content}
-  end
-
-  def state_vector_of_decoded(structs_by_client) do
-    for {c, l} <- structs_by_client,
-        clock = l |> Enum.reject(&(&1.kind == :skip)) |> Enum.sort_by(& &1.id) |> tiled(nil),
-        into: %{},
-        do: {c, clock}
-  end
-
-  # a state vector of an update only counts structs contiguous from clock 0
-  defp tiled([%{id: {_, 0}, len: len} | rest], nil), do: tiled(rest, len)
-
-  defp tiled([%{id: {_, k}, len: len} | rest], clock) when clock != nil and k <= clock,
-    do: tiled(rest, max(clock, k + len))
-
-  defp tiled(_structs, clock), do: clock
-
-  def diff_update(update, sv) do
-    {structs, ds, _} = decode(update)
-    encode_decoded(structs_after(structs, sv), ds)
   end
 
   # the parts of decoded structs that `sv` does not have yet

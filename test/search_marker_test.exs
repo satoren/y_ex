@@ -31,7 +31,8 @@ defmodule Yex.Pure.SearchMarkerTest do
   end
 
   defp op(s, {:embed, f}) do
-    Text.insert_embed(s, @bid, round(f * Text.length(s, @bid)), {:any, %{"img" => 1}})
+    embed = {:insert, {:embed, %{"img" => 1}}, %{}}
+    Text.apply_ops(s, @bid, [{:retain, round(f * Text.length(s, @bid)), %{}}, embed])
   end
 
   defp op(s, {:delete, f, n}) do

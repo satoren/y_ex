@@ -1,7 +1,8 @@
 defmodule Yex.ArgumentTest do
   # What the functions do with arguments that make no sense: raise, and change nothing.
   use ExUnit.Case, async: true
-  alias Yex.{Array, Awareness, Doc, Map, Text, UndoManager, XmlFragment}
+  alias Yex.{LocalApi, LocalAwareness, LocalDoc}
+  alias Yex.LocalApi.{Array, Doc, Map, Text, XmlFragment}
 
   setup do
     doc = Doc.new()
@@ -10,16 +11,31 @@ defmodule Yex.ArgumentTest do
     %{doc: doc, text: text, array: Doc.get_array(doc, "array"), map: Doc.get_map(doc, "map")}
   end
 
-  # the document as it was after each call
+  # A call is refused with `exception`, or because the function of LocalDoc that was called
+  # has no clause for the argument. The document is as it was after each.
   defp assert_raises(doc, exception, message, funs) do
-    before = Yex.encode_state_as_update!(doc)
+    before = LocalApi.encode_state_as_update!(doc)
 
     for {fun, i} <- Enum.with_index(funs) do
-      error = Exception.normalize(:error, catch_error(fun.()))
-      assert %{__struct__: ^exception} = error, "call #{i}: #{inspect(error)}"
-      assert Exception.message(error) =~ message, "call #{i}: #{inspect(error)}"
-      assert Yex.encode_state_as_update!(doc) == before, "call #{i} changed the document"
+      {error, [{module, _, _, _} | _]} = refused(fun)
+
+      if is_struct(error, FunctionClauseError) do
+        assert ["Yex", "LocalDoc" | _] = Module.split(module), "call #{i}: #{inspect(error)}"
+      else
+        assert %{__struct__: ^exception} = error, "call #{i}: #{inspect(error)}"
+        assert Exception.message(error) =~ message, "call #{i}: #{inspect(error)}"
+      end
+
+      assert LocalApi.encode_state_as_update!(doc) == before, "call #{i} changed the document"
     end
+  end
+
+  defp refused(fun) do
+    fun.()
+    flunk("the call was accepted")
+  rescue
+    error in [ExUnit.AssertionError] -> reraise error, __STACKTRACE__
+    error -> {error, __STACKTRACE__}
   end
 
   test "positions and lengths", %{doc: doc, text: text} do
@@ -118,25 +134,18 @@ defmodule Yex.ArgumentTest do
   end
 
   test "encoded messages that are no binaries", %{doc: doc} do
-    {:ok, awareness} = Awareness.new(doc)
+    awareness = LocalAwareness.new(1)
 
     assert_raises(doc, ArgumentError, "argument error", [
-      fn -> Yex.apply_update(doc, nil) end,
-      fn -> Yex.apply_update_v2(doc, 1) end,
-      fn -> Yex.encode_state_as_update(doc, :none) end,
-      fn -> Yex.merge_updates([nil]) end,
-      fn -> Yex.Sync.message_decode(nil) end,
-      fn -> Awareness.apply_update(awareness, nil) end,
-      fn -> Awareness.encode_update(awareness, :all) end,
-      fn -> Awareness.encode_update(awareness, ["1"]) end,
-      fn -> Awareness.remove_states(awareness, [1.0]) end,
-      fn -> Awareness.set_local_state(awareness, %{"a" => self()}) end
+      fn -> LocalApi.apply_update(doc, nil) end,
+      fn -> LocalApi.apply_update(doc, 1, :v2) end,
+      fn -> LocalApi.encode_state_as_update(doc, :none) end,
+      fn -> LocalAwareness.apply_update(awareness, nil) end,
+      fn -> LocalAwareness.set_local_state(awareness, %{"a" => self()}) end
     ])
-
-    assert Awareness.encode_update(awareness, [5]) == {:error, "client ID `5` not found"}
   end
 
-  test "options", %{doc: doc, text: text} do
+  test "options" do
     for option <- [
           guid: 1,
           collection_id: 1,
@@ -146,18 +155,13 @@ defmodule Yex.ArgumentTest do
           should_load: :no
         ] do
       name = inspect(elem(option, 0))
-
-      assert_raise ArgumentError, ~r/#{name}/, fn ->
-        Doc.with_options(struct!(Doc.Options, [option]))
-      end
-
-      assert_raise ArgumentError, ~r/#{name}/, fn -> Yex.LocalDoc.new([option]) end
+      assert_raise ArgumentError, ~r/#{name}/, fn -> LocalDoc.new([option]) end
     end
+  end
 
-    for option <- [capture_timeout: -1, capture_timeout: nil, tracked_origins: :mine] do
-      assert_raise ArgumentError, ~r/#{elem(option, 0)}/, fn ->
-        UndoManager.new_with_options(doc, text, struct!(UndoManager.Options, [option]))
-      end
+  test "a Yex.Doc cannot go in", %{doc: doc, map: map} do
+    for value <- [Yex.Doc.new(), Yex.MapPrelim.from(%{"doc" => Yex.Doc.new()})] do
+      assert_raises(doc, ArgumentError, "Yex.Doc", [fn -> Map.set(map, "k", value) end])
     end
   end
 
@@ -167,7 +171,7 @@ defmodule Yex.ArgumentTest do
 
   test "errors about malformed bytes do not tell of the code that read them" do
     for update <- [<<1, 1, 1, 0, 15, 1, 1, ?a, 0>>, <<1, 1, 1, 0, 7, 1, 1, ?a, 99, 0>>, "abc"] do
-      assert {:error, {:encoding_exception, message}} = Yex.apply_update(Doc.new(), update)
+      assert {:error, {:encoding_exception, message}} = LocalApi.apply_update(Doc.new(), update)
       refute message =~ ~r/clause|\{|match/
     end
   end

@@ -10,7 +10,7 @@ defmodule Yex.Pure.Snapshot do
   def take(%Store{} = s), do: {s.sv, Store.ds_from_store(s)}
 
   @doc "Canonical bytes (clients descending, ranges merged)."
-  def encode({sv, ds}, v2 \\ false) do
+  def encode({sv, ds}) do
     ds_entries =
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
@@ -22,13 +22,7 @@ defmodule Yex.Pure.Snapshot do
     IO.iodata_to_binary([
       Lib0.var_uint(length(ds_entries)),
       Enum.map(ds_entries, fn {c, ranges} ->
-        {body, _} =
-          Enum.map_reduce(ranges, 0, fn {k, l}, cursor ->
-            if v2,
-              do: {[Lib0.var_uint(k - cursor), Lib0.var_uint(l - 1)], k + l},
-              else: {[Lib0.var_uint(k), Lib0.var_uint(l)], k + l}
-          end)
-
+        body = Enum.map(ranges, fn {k, l} -> [Lib0.var_uint(k), Lib0.var_uint(l)] end)
         [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), body]
       end),
       Lib0.var_uint(length(sv_entries)),
@@ -36,8 +30,7 @@ defmodule Yex.Pure.Snapshot do
     ])
   end
 
-  @doc "Decodes snapshot bytes. Throws on malformed input."
-  def decode(bin, v2 \\ false) do
+  defp decode(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
 
     {ds, rest} =
@@ -45,7 +38,7 @@ defmodule Yex.Pure.Snapshot do
         {client, r} = read_client(r)
         {m, r} = Lib0.read_var_uint(r)
 
-        {ranges, r} = read_ranges(r, m, v2, 0, [])
+        {ranges, r} = read_ranges(r, m, [])
 
         ds =
           if ranges == [],
@@ -68,14 +61,14 @@ defmodule Yex.Pure.Snapshot do
     {sv, Store.normalize_ds(ds)}
   end
 
-  defp read_ranges(r, 0, _v2, _pos, acc), do: {acc, r}
+  defp read_ranges(r, 0, acc), do: {acc, r}
 
-  defp read_ranges(r, m, v2, pos, acc) do
-    {a, r} = Lib0.read_var_uint(r)
-    {b, r} = Lib0.read_var_uint(r)
-    {start, len} = if v2, do: {pos + a, b + 1}, else: {a, b}
-    acc = if len > 0, do: [{start, len} | acc], else: acc
-    read_ranges(r, m - 1, v2, Lib0.clock_end(start, len), acc)
+  defp read_ranges(r, m, acc) do
+    {start, r} = Lib0.read_var_uint(r)
+    {len, r} = Lib0.read_var_uint(r)
+    # (throws past the last clock)
+    _ = Lib0.clock_end(start, len)
+    read_ranges(r, m - 1, if(len > 0, do: [{start, len} | acc], else: acc))
   end
 
   defp read_client(r) do

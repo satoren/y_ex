@@ -18,15 +18,15 @@ defmodule Yex.LocalDoc.Array.Index do
   import Yex.Pure.Item
   alias Yex.Pure.{Content, Types}
 
-  @enforce_keys [:store, :handle, :starts, :parts, :length]
-  defstruct [:store, :handle, :starts, :parts, :length]
+  @enforce_keys [:store, :starts, :parts, :length]
+  defstruct [:store, :starts, :parts, :length]
 
   @typedoc "Its fields are private."
   @type t :: %__MODULE__{}
 
   @doc false
   # `items` are the array's visible structs in order
-  def new(store, handle, items) do
+  def new(store, items) do
     {starts, parts, len} =
       Enum.reduce(items, {[], [], 0}, fn it, {starts, parts, at} ->
         part =
@@ -41,7 +41,6 @@ defmodule Yex.LocalDoc.Array.Index do
 
     %__MODULE__{
       store: store,
-      handle: handle,
       starts: starts |> Enum.reverse() |> List.to_tuple(),
       parts: parts |> Enum.reverse() |> List.to_tuple(),
       length: len
@@ -60,7 +59,7 @@ defmodule Yex.LocalDoc.Array.Index do
     k = search(starts, i, 0, tuple_size(starts) - 1)
 
     case elem(parts, k) do
-      {:item, it} -> {:ok, Types.out_value(index.store, index.handle, it)}
+      {:item, it} -> {:ok, Types.out_value(index.store, it)}
       {:chars, t} -> {:ok, elem(t, i - elem(starts, k))}
       {:values, t} -> {:ok, Types.out_any(elem(t, i - elem(starts, k)))}
     end

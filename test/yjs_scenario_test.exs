@@ -5,7 +5,8 @@ defmodule Yex.YjsScenarioTest do
   # SEEDS sets how many scenarios of each kind run.
   use ExUnit.Case, async: true
 
-  alias Yex.{Array, Doc, LocalDoc, Text, YjsScenario, Yjs, YrsScenario}
+  alias Yex.{LocalApi, LocalDoc, Scenario, Yjs, YjsScenario}
+  alias Yex.LocalApi.{Array, Doc, Text, XmlFragment}
 
   @moduletag :yjs
   @moduletag timeout: :infinity
@@ -31,7 +32,7 @@ defmodule Yex.YjsScenarioTest do
       config = Map.merge(config, %{offset_kind: :utf16, steps: 160, check_every: 16})
 
       for seed <- 1..@seeds do
-        {ops, obs} = YrsScenario.generate(config, seed)
+        {ops, obs} = Scenario.generate(config, seed)
 
         with {:mismatch, i, op, want, have} <- YjsScenario.compare(yjs, config, ops, obs) do
           flunk("""
@@ -81,18 +82,17 @@ defmodule Yex.YjsScenarioTest do
 
       have =
         for update <- updates do
-          :ok = Yex.apply_update(doc, update)
-          sv = Yex.encode_state_vector!(doc)
-          {:ok, v2} = Yex.encode_state_as_update_v2(doc)
+          :ok = LocalApi.apply_update(doc, update)
+          sv = LocalApi.encode_state_vector(doc)
 
           [
             doc |> Doc.get_text("t") |> Text.to_string(),
             doc |> Doc.get_text("u") |> Text.to_string(),
             doc |> Doc.get_array("a") |> Array.to_list(),
             sv,
-            Yex.encode_state_as_update!(doc),
-            v2,
-            Yex.encode_state_as_update!(doc, sv)
+            LocalApi.encode_state_as_update!(doc),
+            LocalApi.encode_state_as_update!(doc, nil, :v2),
+            LocalApi.encode_state_as_update!(doc, sv)
           ]
         end
 
@@ -129,7 +129,7 @@ defmodule Yex.YjsScenarioTest do
           %{edits: edits}
         )
 
-      doc = Doc.with_options(%Doc.Options{client_id: 1, offset_kind: :utf16})
+      doc = Doc.new(client_id: 1, offset_kind: :utf16)
       text = Doc.get_text(doc, "t")
       :ok = Text.insert(text, 0, "abc")
 
@@ -143,9 +143,9 @@ defmodule Yex.YjsScenarioTest do
 
       # the same structs (Yjs merges those of one transaction, which can cut them elsewhere)
       copy = Doc.new()
-      :ok = Yex.apply_update(copy, want_update)
-      assert Yex.encode_state_vector!(copy) == Yex.encode_state_vector!(doc)
-      assert Yex.encode_state_as_update!(copy) == Yex.encode_state_as_update!(doc)
+      :ok = LocalApi.apply_update(copy, want_update)
+      assert LocalApi.encode_state_vector(copy) == LocalApi.encode_state_vector(doc)
+      assert LocalApi.encode_state_as_update!(copy) == LocalApi.encode_state_as_update!(doc)
     end
   end
 
@@ -164,15 +164,15 @@ defmodule Yex.YjsScenarioTest do
       """)
 
     doc = Doc.new()
-    :ok = Yex.apply_update(doc, update)
+    :ok = LocalApi.apply_update(doc, update)
     fragment = Doc.get_xml_fragment(doc, "x")
 
-    assert Enum.map(Yex.XmlFragment.children(fragment), &type_name/1) == children
-    assert Enum.map(Yex.XmlFragment.tree_walker(fragment), &type_name/1) == walked
+    assert Enum.map(XmlFragment.children(fragment), &type_name/1) == children
+    assert Enum.map(XmlFragment.descendants(fragment), &type_name/1) == walked
   end
 
   # (y_ex has no struct for a hook)
-  defp type_name(%Yex.UndefinedRef{}), do: "XmlHook"
+  defp type_name(%LocalDoc.UnknownType{}), do: "XmlHook"
   defp type_name(%module{}), do: module |> Module.split() |> List.last()
 
   test "what waits survives a stored state" do

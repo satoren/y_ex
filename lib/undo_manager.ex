@@ -7,7 +7,7 @@ defmodule Yex.UndoManager.Options do
     `Yex.UndoManager.include_origin/2`. `nil` (the default) tracks only transactions
     without an origin. See "Tracked origins" in `Yex.UndoManager`.
   """
-  # (the default of Yjs)
+  # Default from Yrs
   defstruct capture_timeout: 500, tracked_origins: nil
 
   @type t :: %__MODULE__{
@@ -167,8 +167,8 @@ defmodule Yex.UndoManager do
   defstruct [:reference, :doc]
 
   @type t :: %__MODULE__{
-          reference: term(),
-          doc: Yex.Doc.t()
+          reference: reference(),
+          doc: Yex.Doc.t() | nil
         }
 
   @doc """
@@ -176,7 +176,8 @@ defmodule Yex.UndoManager do
   See "Scope" in the module documentation for the accepted scopes.
 
   ## Errors
-  - Raises `Yex.DeletedSharedTypeError` when `scope` was deleted
+  - Returns `{:error, "NIF error: Failed to get branch reference"}` if there's an error
+    accessing the scope
   - Raises `Yex.TransactionAcqError` when a transaction on the document is open,
     for example inside `Yex.Doc.transaction/3`
   - Raises `ArgumentError` if `scope` belongs to a document other than `doc`
@@ -196,9 +197,7 @@ defmodule Yex.UndoManager do
   See `Yex.UndoManager.Options` for available options.
 
   ## Errors
-  - Raises `Yex.DeletedSharedTypeError` when `scope` was deleted
-  - Raises `ArgumentError` for a `:capture_timeout` that is no non-negative integer, or
-    `:tracked_origins` that are no list
+  - Returns `{:error, "NIF error: <message>"}` if underlying NIF returns an error
   - Raises `Yex.TransactionAcqError` when a transaction on the document is open,
     for example inside `Yex.Doc.transaction/3`
   - Raises `ArgumentError` if `scope` belongs to a document other than `doc`

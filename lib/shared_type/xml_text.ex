@@ -16,7 +16,7 @@ defmodule Yex.XmlText do
 
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: term()
+          reference: reference()
         }
 
   @type delta :: Yex.Text.delta()
@@ -88,8 +88,6 @@ defmodule Yex.XmlText do
   @doc """
   Applies formatting attributes to a range of text.
   Returns :ok on success, :error on failure.
-
-  A range that goes past the end makes the text longer by as many newlines, as in Yjs.
   """
   @spec format(t, integer(), integer(), map()) :: :ok | :error
   def format(%__MODULE__{doc: doc} = xml_text, index, length, attr) do
@@ -101,9 +99,6 @@ defmodule Yex.XmlText do
   @doc """
   Applies a delta of changes to the text content.
   Returns :ok on success, :error on failure.
-
-  As in Yjs, a `retain` that goes past the end makes the text longer by as many newlines,
-  and a `delete` that does stops at the end.
   """
   @spec apply_delta(t, delta) :: :ok | :error
   def apply_delta(%__MODULE__{doc: doc} = xml_text, delta) do
@@ -146,7 +141,7 @@ defmodule Yex.XmlText do
   Returns the next sibling node of this text node.
   Returns nil if this is the last child of its parent.
   """
-  @spec next_sibling(t) :: Yex.XmlFragment.xml_node() | nil
+  @spec next_sibling(t) :: Yex.XmlElement.t() | Yex.XmlText.t() | nil
   def next_sibling(%__MODULE__{doc: doc} = xml_text) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.xml_text_next_sibling(xml_text, cur_txn(xml_text))
@@ -157,7 +152,7 @@ defmodule Yex.XmlText do
   Returns the previous sibling node of this text node.
   Returns nil if this is the first child of its parent.
   """
-  @spec prev_sibling(t) :: Yex.XmlFragment.xml_node() | nil
+  @spec prev_sibling(t) :: Yex.XmlElement.t() | Yex.XmlText.t() | nil
   def prev_sibling(%__MODULE__{doc: doc} = xml_text) do
     Doc.run_in_worker_process(doc,
       do: Yex.Nif.xml_text_prev_sibling(xml_text, cur_txn(xml_text))
@@ -251,6 +246,11 @@ defmodule Yex.XmlText do
   A `nil` `snapshot` means the current state. Unlike yjs, which then lists text deleted
   since `prev_snapshot` without a marker, that text is marked `"removed"`. When both
   are `nil` this is `to_delta/1`.
+
+  Limit: when the document holds a client's later updates but not its first ones (yrs
+  integrates them behind a gap and reports that client at clock 0), a snapshot taken on
+  it, including the current state used for a `nil` `snapshot`, does not see that
+  client's items, so they can show up marked `"removed"`.
 
   Raises `ArgumentError` when a snapshot is given and the document has garbage
   collection enabled. Inside an open `Yex.Doc.transaction/3` the call joins it; the items

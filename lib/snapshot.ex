@@ -15,7 +15,7 @@ defmodule Yex.Snapshot do
   `equal?/2` rather than reading it, since a struct kept from an older y_ex may hold them
   in a different order.
 
-  Arrays, maps and XML elements have no snapshot readers; restore the state
+  Arrays, maps and XML elements have no snapshot readers (yrs has none); restore the state
   with `create_doc/3` and read it there.
   """
 
@@ -106,7 +106,8 @@ defmodule Yex.Snapshot do
   `snapshot` can come from any replica of the document, for example a decoded one.
   Returns `{:error, {:encoding_exception, _}}` when `doc` has garbage collection enabled.
 
-  A client whose first updates `doc` has not received is left out of the result.
+  A client whose first updates `doc` has not received (yrs integrates its later ones
+  behind a gap) is left out of the result.
   """
   @spec encode_state_v1(t(), Yex.Doc.t()) :: {:ok, binary()} | {:error, term()}
   def encode_state_v1(%__MODULE__{reference: reference}, %Yex.Doc{} = doc) do
@@ -130,7 +131,8 @@ defmodule Yex.Snapshot do
   `snapshot` can come from any replica of the document, for example a decoded one.
   Returns `{:error, {:encoding_exception, _}}` when `doc` has garbage collection enabled.
 
-  A client whose first updates `doc` has not received is left out of the result.
+  A client whose first updates `doc` has not received (yrs integrates its later ones
+  behind a gap) is left out of the result.
   """
   @spec encode_state_v2(t(), Yex.Doc.t()) :: {:ok, binary()} | {:error, term()}
   def encode_state_v2(%__MODULE__{reference: reference}, %Yex.Doc{} = doc) do
@@ -169,22 +171,20 @@ defmodule Yex.Snapshot do
   # Shared body of Yex.Text.to_delta/3 and Yex.XmlText.to_delta/3.
   def to_delta(%{doc: doc} = shared, nif, snapshot, prev_snapshot) do
     Doc.run_in_worker_process doc do
-      nif.(
-        shared,
-        cur_txn(shared),
-        snapshot && reference(snapshot),
-        prev_snapshot && reference(prev_snapshot)
-      )
+      nif.(shared, cur_txn(shared), reference(snapshot), reference(prev_snapshot))
     end
   end
 
   @doc false
-  @spec new(Doc.t() | nil, binary()) :: t()
-  def new(doc, reference), do: %__MODULE__{doc: doc, reference: reference}
+  # (nil: no snapshot)
+  @spec reference(t() | nil) :: binary() | nil
+  def reference(nil), do: nil
+  def reference(%__MODULE__{reference: reference}), do: reference
 
   @doc false
-  @spec reference(t()) :: binary()
-  def reference(%__MODULE__{reference: reference}), do: reference
+  # (doc nil: of a Yex.LocalDoc)
+  @spec new(Yex.Doc.t() | nil, binary()) :: t()
+  def new(doc, reference), do: %__MODULE__{doc: doc, reference: reference}
 
   defp bound_doc(%__MODULE__{doc: %Yex.Doc{} = doc}), do: doc
 

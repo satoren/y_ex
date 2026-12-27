@@ -1,4 +1,4 @@
-# Yex.LocalDoc (pure backend, no processes): the scenarios of pure_vs_nif.exs that
+# Yex.LocalDoc (pure Elixir): the scenarios of pure_vs_nif.exs that
 # it covers, under the same names so the numbers line up.
 #   mix run benchmark/local_doc.exs   (Benchee, same output and settings as pure_vs_nif.exs)
 defmodule LocalDocBench do

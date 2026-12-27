@@ -1,7 +1,7 @@
 defmodule Yex.Pure.Json do
   @moduledoc false
   # Elixir's JSON module arrived in 1.18. On older versions a small encoder/decoder with
-  # the same output stands in, so the pure backend still needs no dependencies.
+  # the same output stands in, so the pure Elixir code still needs no dependencies.
 
   @doc """
   Decodes JSON a peer wrote. JavaScript writes half of a surrogate pair as an escape, which is

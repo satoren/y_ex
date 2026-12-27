@@ -19,14 +19,14 @@ defmodule Yex.LocalDoc.Text.Index do
   import Yex.Pure.Item
   alias Yex.Pure.{Content, Store, Text}
 
-  @enforce_keys [:store, :handle, :branch, :starts, :parts, :length, :last]
-  defstruct [:store, :handle, :branch, :starts, :parts, :length, :last]
+  @enforce_keys [:store, :branch, :starts, :parts, :length, :last]
+  defstruct [:store, :branch, :starts, :parts, :length, :last]
 
   @typedoc "Its fields are private."
   @type t :: %__MODULE__{}
 
   @doc false
-  def new(s, handle, bid) do
+  def new(s, bid) do
     start =
       case Store.branch(s, bid) do
         nil -> nil
@@ -37,7 +37,6 @@ defmodule Yex.LocalDoc.Text.Index do
 
     %__MODULE__{
       store: s,
-      handle: handle,
       branch: bid,
       starts: starts |> Enum.reverse() |> List.to_tuple(),
       parts: parts |> Enum.reverse() |> List.to_tuple(),

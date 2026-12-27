@@ -254,7 +254,7 @@ defmodule Yex.Doc do
 
   A root claimed by a typed getter reports its declared type: `:map`, `:array`,
   `:text` or `:xml_fragment`. `:xml_element`, `:xml_text` and `:weak_link` cover the
-  remaining types that can be a root.
+  remaining yrs types that can be a root.
 
   A root no typed getter has claimed reports `:untyped`, whatever it holds. Every
   root a remote update created starts this way, and keeps it until something calls
@@ -286,8 +286,8 @@ defmodule Yex.Doc do
   @doc """
   Evaluates a JSONPath expression against the current document state.
 
-  Returns all matched values as a list. The path grammar is that of the JSONPath
-  support in yrs (for example: `$.users[*].name`, `$.users..nick`).
+  Returns all matched values as a list. The path grammar follows yrs JSONPath
+  support (for example: `$.users[*].name`, `$.users..nick`).
   """
   @spec json_path(t, binary()) :: {:ok, list()} | {:error, term()}
   def json_path(%__MODULE__{} = doc, path) when is_binary(path) do
@@ -406,8 +406,12 @@ defmodule Yex.Doc do
   `Yex.SharedType.observe/2` and `Yex.SharedType.observe_deep/2` subscriptions stay,
   and the document stays usable.
 
-  The document under `:added` is the replacement, the one that `subdocs/1` of the parent
-  and the container return from then on.
+  With yrs 0.28 the doc listed under `:added` is not the live replacement: yrs reports
+  the replacement as removed and then destroys it too, and `subdocs/1` on the parent
+  still lists the destroyed doc. Fetch the replacement from the container instead.
+  Until yrs changes this, destroying the parent later does not destroy that
+  replacement, and calling `subdocs/1` on the parent replaces the cached resource for
+  that guid.
 
   Raises `Yex.TransactionAcqError` when called inside a transaction on the
   document, one of its subdocuments or its parent.
@@ -677,6 +681,12 @@ defmodule Yex.Doc do
 
   A subdocument inserted in an open `transaction/3` is listed once that transaction
   commits.
+
+  This call is not free of side effects. After a subdocument was destroyed, yrs 0.28
+  leaves the parent listing the destroyed doc (see `destroy/1`). Listing it caches that
+  doc under its guid in place of the live replacement, so the next lookup of the
+  replacement through its container (`Yex.Map.fetch/2`, say) returns a new resource
+  whose `reference` differs from one fetched before this call.
   """
   @spec subdocs(t) :: [t]
   def subdocs(%__MODULE__{} = doc) do

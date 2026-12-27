@@ -77,9 +77,9 @@ defmodule Yex.LocalDocServer do
   list for `Yex.LocalDoc.new/1`, and `:assigns`.
   """
 
-  alias Yex.{LocalAwareness, LocalDoc, Sync}
+  alias Yex.{LocalAwareness, LocalDoc}
   alias Yex.LocalDocServer.State
-  alias Yex.Pure.{Decode, Lib0}
+  alias Yex.Pure.Protocol
 
   require Logger
 
@@ -192,13 +192,13 @@ defmodule Yex.LocalDocServer do
   def process_message_v1(server, <<0, tag, payload::binary>>, origin) when tag in [1, 2],
     do: GenServer.cast(server, {__MODULE__, :update, payload, origin})
 
-  def process_message_v1(server, message, origin) do
-    case Sync.message_decode(message) do
-      {:ok, {:awareness, update}} -> GenServer.cast(server, {__MODULE__, :aw, update, origin})
-      {:ok, _} -> {:error, :unknown_message}
-      error -> error
-    end
+  def process_message_v1(server, <<1, payload::binary>>, origin) do
+    with {:ok, update} <- Protocol.payload(payload),
+         do: GenServer.cast(server, {__MODULE__, :aw, update, origin})
   end
+
+  def process_message_v1(_server, message, _origin) when is_binary(message),
+    do: {:error, :unknown_message}
 
   # ------------------------------------------------------------------ module side
 
@@ -253,7 +253,7 @@ defmodule Yex.LocalDocServer do
   def awareness_message(%State{awareness: nil}, _clients), do: nil
 
   def awareness_message(%State{awareness: aw}, clients),
-    do: Sync.message_encode!({:awareness, LocalAwareness.encode_update(aw, clients)})
+    do: aw |> LocalAwareness.encode_update(clients) |> Protocol.awareness()
 
   # ------------------------------------------------------------------ GenServer
 
@@ -299,11 +299,11 @@ defmodule Yex.LocalDocServer do
   def handle_call({__MODULE__, :step1, payload}, _from, state) do
     reply =
       with {:ok, sv} <-
-             Decode.guard(payload, fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end),
+             Protocol.payload(payload),
            {:ok, diff} <- LocalDoc.encode_state_as_update(state.doc, sv) do
         local_sv = LocalDoc.encode_state_vector(state.doc)
-        aw = if state.awareness, do: LocalAwareness.encode_update(state.awareness)
-        Yex.Nif.sync_step1_replies_encode_v1(diff, local_sv, aw)
+        aw = awareness_message(state)
+        {:ok, [Protocol.sync_step2(diff), Protocol.sync_step1(local_sv) | List.wrap(aw)]}
       end
 
     {:reply, reply, state}
@@ -323,7 +323,7 @@ defmodule Yex.LocalDocServer do
 
   @impl true
   def handle_cast({__MODULE__, :update, payload, origin}, state) do
-    case Decode.guard(payload, fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
+    case Protocol.payload(payload) do
       {:ok, update} -> state |> apply_client_update(update, origin) |> noreply()
       {:error, reason} -> state |> log_failure(reason, origin) |> noreply()
     end

@@ -140,7 +140,7 @@ defmodule Yex.Pure.TypingExtendTest do
           end
 
         {a, b} = {txn(a, f), txn(b, f)}
-        assert Types.list_values(a, nil, abid) == Types.list_values(b, nil, abid)
+        assert Types.list_values(a, abid) == Types.list_values(b, abid)
         assert a.items == b.items, "seed #{seed} step #{step}"
         assert a.sv == b.sv
         assert a.branches[abid] == b.branches[abid]
