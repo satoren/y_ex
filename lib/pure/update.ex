@@ -677,40 +677,36 @@ defmodule Yex.Pure.Update do
   # ------------------------------------------------------------------ applying
 
   @doc """
-  Applies update `bin` (v1, or v2 with `version` :v2) to a store with no structs and no
-  open transaction in one native pass: the same store as `Txn.begin |> apply |> Txn.commit` would give, when
-  nothing in that commit is observable (no subscriptions, undo managers or sub
+  Applies update `bin` (v1, or v2 with `version` :v2) to a store with no structs and no open
+  transaction in one native pass: the same store as `Txn.begin |> apply |> Txn.commit` would
+  give, when nothing in that commit is observable (no subscriptions, undo managers or sub
   documents). Returns `{:ok, store}` or `:fallback`.
   """
   def load_into_empty(%Store{} = s, bin, version \\ :v1) do
-    if loadable?(s) do
-      roots = for {{:root, name}, b} <- s.branches, do: {name, b.kind, b.tag}
-      load = if version == :v2, do: &Native.load_v2/4, else: &Native.load_v1/4
+    with true <- loadable?(s),
+         {:ok, {items, index, sv, branches, dsx}} <- load(s, bin, version) do
+      index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
 
-      case with_heap_for(bin, version, fn ->
-             load.(bin, roots, s.offset_kind == :utf16, s.skip_gc)
-           end) do
-        {:ok, {items, index, sv, branches, dsx}} ->
-          index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
+      s = %{
+        s
+        | items: items,
+          index: index,
+          sv: sv,
+          branches: branches,
+          dsx: {dsx, []},
+          marks: %{}
+      }
 
-          s = %{
-            s
-            | items: items,
-              index: index,
-              sv: sv,
-              branches: branches,
-              dsx: {dsx, []},
-              marks: %{}
-          }
-
-          {:ok, Txn.cleanup_loaded(s)}
-
-        :fallback ->
-          :fallback
-      end
+      {:ok, Txn.cleanup_loaded(s)}
     else
-      :fallback
+      _ -> :fallback
     end
+  end
+
+  defp load(s, bin, version) do
+    roots = for {{:root, name}, b} <- s.branches, do: {name, b.kind, b.tag}
+    load = if version == :v2, do: &Native.load_v2/4, else: &Native.load_v1/4
+    with_heap_for(bin, version, fn -> load.(bin, roots, s.offset_kind == :utf16, s.skip_gc) end)
   end
 
   # The loaded store is one big term (about 3 words per v1 byte, 6 per v2 byte).

@@ -22,10 +22,11 @@ def deps do
 end
 ```
 
-## Documents without native code
+## Documents as Elixir values
 
 `Yex.Doc` runs on yrs, the Rust implementation. `Yex.LocalDoc` (experimental) is a second
 implementation, written in Elixir: a document is a plain value, held by your own process.
+A small Rust library, precompiled like that of `Yex.Doc`, reads and writes the updates.
 Both read and write the same Yjs updates, so either can be at any end of a connection.
 
 ```elixir

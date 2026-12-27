@@ -8,8 +8,8 @@ defmodule Yex.LocalDoc do
   This suits a process that already serializes access to a document, such as a
   GenServer per document in a sync server.
 
-  It is written in Elixir and calls no native code, unlike `Yex.Doc`, which is the Rust
-  implementation (yrs). The two exchange updates, and their shared types are not
+  It is written in Elixir, with a small Rust library that only reads and writes updates and
+  long texts, unlike `Yex.Doc`, which is the Rust implementation (yrs). The two exchange updates, and their shared types are not
   interchangeable: a `Yex.LocalDoc.Text` is of no use to `Yex.Text`, nor the other way.
 
   ## Shared types
