@@ -490,6 +490,6 @@ defmodule Yex.Pure.Ops do
   def undo_expand_scope(%LocalDoc{store: s} = doc, um, scope) do
     LocalDoc.check_no_transaction!(doc)
     {s, bid} = open(s, scope)
-    %{doc | store: Undo.expand_scope(s, um.reference, bid)}
+    %{doc | store: Undo.expand_scope(s, Undo.key(um), bid)}
   end
 end

@@ -1,61 +1,55 @@
 defmodule Yex.Pure.Awareness do
   @moduledoc false
   # Port of yrs sync::Awareness. One process per awareness instance; like a document's (see
-  # `Yex.Pure.DocProc`) it stops some time after its creator and all its callers are gone.
+  # `Yex.Pure.DocProc`) it stops when its last handle is garbage collected.
   use GenServer
-  alias Yex.Pure.{Lib0, Types, DocProc}
+  alias Yex.Pure.{DocProc, Guard, Lib0, Types}
 
-  def start(client_id) do
-    {:ok, pid} = GenServer.start(__MODULE__, {client_id, self()})
-    pid
+  @doc "Starts the process; returns the reference of its handles."
+  def start(client_id, doc) do
+    ref = make_ref()
+    {:ok, pid} = GenServer.start(__MODULE__, {client_id, doc, self(), ref})
+    receive do: ({^ref, guard} -> {:yex_awareness, pid, guard})
   end
 
-  def call(pid, fun) do
-    case GenServer.call(pid, {:run, fun}, :infinity) do
+  def call({:yex_awareness, pid, _guard} = ref, fun) do
+    case GenServer.call(pid, {:run, ref, fun}, :infinity) do
       {:ok, r} -> r
       {:raise, kind, reason, st} -> :erlang.raise(kind, reason, st)
     end
   end
 
   @impl true
-  def init({{client_id, doc}, creator}) do
-    {:ok, add_owner(%{new_state(client_id) | doc: doc}, creator)}
+  def init({client_id, doc, starter, ref}) do
+    send(starter, {ref, Guard.new(self(), {:released, :awareness})})
+    {:ok, %{new_state(client_id) | doc: doc}, DocProc.pause()}
   end
 
   @doc false
   # The state of an awareness held as a value, outside a process (Yex.LocalDocServer).
   def new_state(client_id),
-    do: %{client_id: client_id, doc: nil, states: %{}, subs: %{}, next: 1, owners: %{}}
-
-  defp add_owner(%{owners: owners} = st, pid) when is_map_key(owners, pid), do: st
-
-  defp add_owner(st, pid),
-    do: %{st | owners: Map.put(st.owners, pid, Process.monitor(pid))}
+    do: %{client_id: client_id, doc: nil, states: %{}, subs: %{}, next: 1}
 
   @impl true
-  def handle_info({:DOWN, _mon, :process, pid, _}, st) do
-    owners = Map.delete(st.owners, pid)
-    if owners == %{}, do: DocProc.linger()
-    {:noreply, %{st | owners: owners}}
-  end
+  def handle_info({:released, :awareness}, st), do: {:stop, :normal, st}
 
-  def handle_info(:stop_if_unused, %{owners: owners} = st) when owners == %{},
-    do: {:stop, :normal, st}
+  def handle_info({:released, {:sub, id}}, st),
+    do: {:noreply, %{st | subs: Map.delete(st.subs, id)}, :hibernate}
 
-  def handle_info(_, st), do: {:noreply, st}
+  def handle_info(:timeout, st), do: {:noreply, st, DocProc.paused()}
+  def handle_info(_, st), do: {:noreply, st, DocProc.pause()}
 
   @impl true
-  def handle_call({:run, fun}, {pid, _}, st) do
+  def handle_call({:run, _ref, fun}, {pid, _}, st) do
     Process.put(:yex_pure_caller, pid)
-    st = add_owner(st, pid)
 
     try do
       {r, st2} = fun.(st)
-      {:reply, {:ok, r}, st2}
+      {:reply, {:ok, r}, st2, DocProc.pause()}
     rescue
-      e -> {:reply, {:raise, :error, e, __STACKTRACE__}, st}
+      e -> {:reply, {:raise, :error, e, __STACKTRACE__}, st, DocProc.pause()}
     catch
-      k, r -> {:reply, {:raise, k, r, __STACKTRACE__}, st}
+      k, r -> {:reply, {:raise, k, r, __STACKTRACE__}, st, DocProc.pause()}
     end
   end
 

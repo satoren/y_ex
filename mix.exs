@@ -136,6 +136,8 @@ defmodule Yex.MixProject do
         "native/yex_pure/src",
         "native/yex_pure/Cargo.toml",
         "native/yex_pure/Cargo.lock",
+        "native/yex_guard/src",
+        "native/yex_guard/Cargo.*",
         "README.md",
         "CHANGELOG.md",
         "mix.exs"

@@ -1,10 +1,10 @@
 defmodule Yex.Pure.Subdocs do
   @moduledoc false
   # Subdocuments (ContentDoc). A subdocument is its own document process; the parent keeps
-  # `extra.subdocs = %{item_id => %{pid, tag, guid, should_load}}`. A subdocument handed out
-  # by its parent is a wrapper `%Yex.Doc{reference: {:yex_subdoc, pid, tag}}`: the same
-  # insertion keeps its tag, a new insertion or a destroy gets a new one (as the NIF cache
-  # handed out a new resource).
+  # `extra.subdocs = %{item_id => %{pid, guard, tag, guid, should_load}}`. A subdocument
+  # handed out by its parent is a wrapper `%Yex.Doc{reference: {:yex_subdoc, pid, tag, guard}}`:
+  # the same insertion keeps its tag, a new insertion or a destroy gets a new one (as the NIF
+  # cache handed out a new resource). With the guard the parent keeps its subdocuments alive.
   #
   # Rule against deadlocks: a document process may call its subdocuments, never its parent.
   # Ancestry is kept in a public ETS table (`Yex.Pure.EventBuffer` owns it).
@@ -48,8 +48,8 @@ defmodule Yex.Pure.Subdocs do
   # a plain value (Yex.LocalDoc) runs no processes: it only knows the guid
   def wrapper(%{pid: nil, guid: guid}, _worker_pid), do: %Yex.LocalDoc.Subdoc{guid: guid}
 
-  def wrapper(%{pid: pid, tag: tag}, worker_pid),
-    do: %Yex.Doc{reference: {:yex_subdoc, pid, tag}, worker_pid: worker_pid}
+  def wrapper(%{pid: pid, tag: tag, guard: guard}, worker_pid),
+    do: %Yex.Doc{reference: {:yex_subdoc, pid, tag, guard}, worker_pid: worker_pid}
 
   # ------------------------------------------------------------------ local insertion
 
@@ -80,12 +80,21 @@ defmodule Yex.Pure.Subdocs do
         if Map.get(cs.extra, :parent) != nil,
           do: raise(ArgumentError, "the document is already a subdocument")
 
+        Process.monitor(parent)
         {opts_of(cs), %{cs | extra: Map.put(cs.extra, :parent, {parent, id})}}
       end)
 
     set_parent(pid, parent)
-    Process.put({:yex_local_subdoc, id}, {pid, info.should_load})
+    Process.put({:yex_local_subdoc, id}, {pid, guard(ref), info.should_load})
     {{:doc, info.guid, info.opts}, nil}
+  end
+
+  defp guard({:yex_doc, _pid, guard}), do: guard
+  defp guard({:yex_subdoc, _pid, _tag, guard}), do: guard
+
+  @doc "Drops what an insertion that failed left behind."
+  def forget_insertions do
+    for {{:yex_local_subdoc, _} = key, _} <- Process.get(), do: Process.delete(key)
   end
 
   defp opts_of(cs) do
@@ -106,18 +115,15 @@ defmodule Yex.Pure.Subdocs do
   # ------------------------------------------------------------------ integration
 
   def integrate(s, id, guid, opts) do
-    {pid, should_load} =
+    {pid, guard, should_load} =
       case Process.delete({:yex_local_subdoc, id}) do
-        nil when s.host == nil -> {nil, auto_load?(opts)}
+        nil when s.host == nil -> {nil, nil, auto_load?(opts)}
         nil -> start_remote(id, guid, opts)
         local -> local
       end
 
-    s =
-      put_subdocs(
-        s,
-        Map.put(subdocs(s), id, %{pid: pid, tag: make_ref(), guid: guid, should_load: should_load})
-      )
+    entry = %{pid: pid, guard: guard, tag: make_ref(), guid: guid, should_load: should_load}
+    s = put_subdocs(s, Map.put(subdocs(s), id, entry))
 
     case s.txn do
       nil ->
@@ -151,9 +157,15 @@ defmodule Yex.Pure.Subdocs do
       extra: %{parent: {self(), id}}
     }
 
-    pid = DocProc.start(struct(Store, store_opts))
+    {pid, guard} = start(store_opts)
+    {pid, guard, auto_load}
+  end
+
+  # a subdocument process of this document
+  defp start(store_opts) do
+    {:yex_doc, pid, guard} = DocProc.start(struct(Store, store_opts))
     set_parent(pid, self())
-    {pid, auto_load}
+    {pid, guard}
   end
 
   def delete(%{txn: nil} = s, _id), do: s
@@ -257,14 +269,16 @@ defmodule Yex.Pure.Subdocs do
         new_opts =
           Map.merge(info.store_opts, %{should_load: false, extra: %{parent: {self(), id}}})
 
-        DocProc.release(pid)
-        new_pid = DocProc.start(struct(Store, new_opts))
-        set_parent(new_pid, self())
+        case Store.get_item(s, id) do
+          itm(content: {:doc, _, _}) ->
+            {pid, guard} = start(new_opts)
+            e = %{e | pid: pid, guard: guard, tag: make_ref(), should_load: false}
+            put_subdocs(s, Map.put(subdocs(s), id, e))
 
-        put_subdocs(
-          s,
-          Map.put(subdocs(s), id, %{e | pid: new_pid, tag: make_ref(), should_load: false})
-        )
+          # removed and collected: nothing leads to it any more
+          _ ->
+            put_subdocs(s, Map.delete(subdocs(s), id))
+        end
     end
   end
 

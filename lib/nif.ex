@@ -9,7 +9,7 @@ defmodule Yex.Nif do
 
   import Yex.Pure.Item
   alias Yex.LocalDoc
-  alias Yex.Pure.{Decode, DocProc, Lib0, Ops, Ref, Store, Types, Update}
+  alias Yex.Pure.{Decode, DocProc, Guard, Lib0, Ops, Ref, Store, Types, Undo, Update}
 
   def dirty_cutoff(), do: 16_384
   def dirty_encode_items(), do: 16_384
@@ -64,10 +64,9 @@ defmodule Yex.Nif do
 
   # ------------------------------------------------------------------ doc
 
-  # `worker` is the process that will operate the document: it lives as long as that one
-  def doc_new(worker \\ nil), do: new_doc([], worker)
+  def doc_new(), do: new_doc([])
 
-  def doc_with_options(%Yex.Doc.Options{} = o, worker \\ nil) do
+  def doc_with_options(%Yex.Doc.Options{} = o) do
     o
     |> Map.take([
       :client_id,
@@ -79,11 +78,11 @@ defmodule Yex.Nif do
       :should_load
     ])
     |> Enum.reject(fn {_, v} -> v == nil end)
-    |> new_doc(worker)
+    |> new_doc()
   end
 
-  defp new_doc(opts, worker),
-    do: %Yex.Doc{reference: DocProc.start(LocalDoc.new(opts), worker || self()), worker_pid: nil}
+  defp new_doc(opts),
+    do: %Yex.Doc{reference: DocProc.start(LocalDoc.new(opts)), worker_pid: nil}
 
   def doc_get_or_insert_text(doc, txn, name), do: write(doc, txn, &Ops.root(&1, name, :text))
 
@@ -114,11 +113,11 @@ defmodule Yex.Nif do
 
   def doc_force_gc(doc, txn), do: edit(doc, txn, &LocalDoc.force_gc/1)
 
-  def doc_begin_transaction(%Yex.Doc{reference: pid}, origin),
-    do: DocProc.call(pid, {:begin, origin})
+  def doc_begin_transaction(%Yex.Doc{reference: doc}, origin),
+    do: {:yex_txn, doc, DocProc.call(doc, {:begin, origin})}
 
-  def commit_transaction({:yex_txn, pid, ref}, _origin) do
-    DocProc.call(pid, {:commit, ref})
+  def commit_transaction({:yex_txn, doc, ref}, _origin) do
+    DocProc.call(doc, {:commit, ref})
     :ok
   end
 
@@ -130,14 +129,18 @@ defmodule Yex.Nif do
   defp subscribe(doc, txn, kind, pid, metadata, buffer, extra \\ %{}) do
     Yex.Pure.EventBuffer.validate!(buffer, pid)
     sub = Map.merge(%{kind: kind, pid: pid, metadata: metadata, buffer: buffer}, extra)
-    id = write(doc, txn, &LocalDoc.subscribe(&1, sub))
-    {:ok, %Yex.Subscription{reference: id, doc: doc}}
+    ref = write(doc, txn, &guarded(LocalDoc.subscribe(&1, sub)))
+    {:ok, %Yex.Subscription{reference: ref, doc: doc}}
   end
+
+  # Runs in the document's process. A subscription ends when the last copy of its reference
+  # is gone: `{id, guard}`, or `{id, guard, what it keeps alive}`.
+  defp guarded({local, id}), do: {local, {id, Guard.new(self(), {:released, {:sub, id}})}}
 
   defp subscribe_type(%{doc: doc} = t, txn, kind, pid, ref, metadata) do
     sub = %{kind: kind, pid: pid, metadata: metadata, buffer: nil, ref: ref, doc: doc}
-    id = write(doc, txn, &Ops.subscribe(&1, t, sub))
-    %Yex.Subscription{reference: id, doc: doc}
+    ref = write(doc, txn, &guarded(Ops.subscribe(&1, t, sub)))
+    %Yex.Subscription{reference: ref, doc: doc}
   end
 
   def doc_monitor_update_v1(doc, txn, pid, metadata, buffer),
@@ -229,11 +232,12 @@ defmodule Yex.Nif do
   def doc_monitor_destroy(doc, txn, pid, metadata),
     do: subscribe(doc, txn, :destroy, pid, metadata, nil)
 
-  def sub_unsubscribe(%Yex.Subscription{reference: {:awareness, pid, id}}, _txn) do
-    Yex.Pure.Awareness.call(pid, fn st -> {:ok, %{st | subs: Map.delete(st.subs, id)}} end)
+  def sub_unsubscribe(%Yex.Subscription{reference: {:awareness, ref, id, _guard}}, _txn) do
+    Yex.Pure.Awareness.call(ref, fn st -> {:ok, %{st | subs: Map.delete(st.subs, id)}} end)
   end
 
-  def sub_unsubscribe(%Yex.Subscription{reference: id, doc: doc}, _txn) do
+  def sub_unsubscribe(%Yex.Subscription{reference: ref, doc: doc}, _txn) do
+    id = elem(ref, 0)
     DocProc.raw(doc.reference, fn s -> {:ok, %{s | subs: Map.delete(s.subs, id)}} end)
   end
 
@@ -437,11 +441,10 @@ defmodule Yex.Nif do
   alias Yex.Pure.Awareness, as: Aw
 
   def awareness_new(doc) do
-    pid = Aw.start({doc_client_id(doc), doc})
-    %Yex.Awareness{reference: pid}
+    %Yex.Awareness{reference: Aw.start(doc_client_id(doc), doc)}
   end
 
-  defp aw(%Yex.Awareness{reference: pid}, fun), do: Aw.call(pid, fun)
+  defp aw(%Yex.Awareness{reference: ref}, fun), do: Aw.call(ref, fun)
 
   def awareness_client_id(a), do: aw(a, fn st -> {st.client_id, st} end)
 
@@ -476,15 +479,15 @@ defmodule Yex.Nif do
   defp aw_subscribe(a, kind, pid, metadata, buffer) do
     EB.validate!(buffer, pid)
 
-    id =
-      aw(a, fn st ->
-        id = st.next
-        sub = %{kind: kind, pid: pid, metadata: metadata, buffer: buffer}
-        {id, %{st | subs: Map.put(st.subs, id, sub), next: id + 1}}
-      end)
+    aw(a, fn st ->
+      id = st.next
+      sub = %{kind: kind, pid: pid, metadata: metadata, buffer: buffer}
+      guard = Guard.new(self(), {:released, {:sub, id}})
+      ref = {:awareness, a.reference, id, guard}
 
-    doc = aw(a, fn st -> {st.doc, st} end)
-    %Yex.Subscription{reference: {:awareness, a.reference, id}, doc: doc}
+      {%Yex.Subscription{reference: ref, doc: st.doc},
+       %{st | subs: Map.put(st.subs, id, sub), next: id + 1}}
+    end)
   end
 
   def awareness_encode_update_v1(a, clients) do
@@ -970,12 +973,11 @@ defmodule Yex.Nif do
   end
 
   # Undo functions run whoever holds a transaction (those that need one of their own then
-  # raise). A manager whose maker exited comes back to life when it is used.
+  # raise).
   # fun.(doc) -> {doc, value}
-  defp um(%Yex.UndoManager{doc: doc, reference: ref}, fun) do
+  defp um(%Yex.UndoManager{doc: doc}, fun) do
     DocProc.any(doc.reference, fn local ->
-      store = Yex.Pure.Undo.adopt(local.store, ref)
-      {local, value} = fun.(%{local | store: store, handle: doc})
+      {local, value} = fun.(%{local | handle: doc})
       {value, local}
     end)
   end
@@ -991,7 +993,8 @@ defmodule Yex.Nif do
     else
       DocProc.any(doc.reference, fn local ->
         {local, um} = Ops.undo_manager(%{local | handle: doc}, scope, options)
-        {{:ok, um}, local}
+        guard = Guard.new(self(), {:released, {:undo, um.reference}})
+        {{:ok, %{um | reference: {um.reference, guard}}}, local}
       end)
     end
   end
@@ -1028,14 +1031,16 @@ defmodule Yex.Nif do
   def undo_manager_observe(%Yex.UndoManager{doc: doc} = um, pid, ref, metadata) do
     sub = %{
       kind: :undo_manager,
-      um: um.reference,
+      um: Undo.key(um),
       pid: pid,
       ref: ref,
       metadata: metadata,
       buffer: nil
     }
 
-    %Yex.Subscription{reference: um(um, &LocalDoc.subscribe(&1, sub)), doc: doc}
+    {id, guard} = um(um, &guarded(LocalDoc.subscribe(&1, sub)))
+    # (an observed manager stays: the subscription refers to it)
+    %Yex.Subscription{reference: {id, guard, um.reference}, doc: doc}
   end
 
   def undo_manager_get_meta(um, id), do: um(um, &{&1, LocalDoc.undo_get_meta(&1, um, id)})

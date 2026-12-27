@@ -84,7 +84,7 @@ jobs:
           restore-keys: ${{ runner.os }}-mix-${{ matrix.pair.otp }}-${{ matrix.pair.elixir }}-
       - name: Install dependencies
         run: mix deps.get
-      # The tests always build the NIF (force_build in config/config.exs). Build it with
+      # The tests always build the NIF (native/yex_guard). Build it with
       # the Rust version in .tool-versions, which the release uses too.
       - name: Read the Rust version
         shell: bash
@@ -97,7 +97,7 @@ jobs:
       # the cache, so pull requests reuse it without evicting each other's entries.
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/yex
+          workspaces: native/yex_guard
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -111,6 +111,13 @@ jobs:
         run: mix coveralls.github --parallel --flagname "${{ matrix.os }}-otp-${{ matrix.pair.otp }}-elixir-${{ matrix.pair.elixir }}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # what a project that does not have Rust runs (Yex.Pure.Guard.Polling)
+      - name: Run tests without native code
+        if: matrix.pair.latest && matrix.os == 'ubuntu-latest'
+        run: mix test
+        env:
+          YEX_NATIVE_GUARD: "false"
+          MIX_BUILD_PATH: _build/without_rust
 
   test_finish:
     if: ${{ always() }}
@@ -150,7 +157,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/yex
+          workspaces: native/yex_guard
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: format check
         run: mix format --check-formatted

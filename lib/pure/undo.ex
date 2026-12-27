@@ -18,28 +18,14 @@ defmodule Yex.Pure.Undo do
 
   def get(s, ref), do: Map.fetch!(managers(s), ref)
 
-  @doc """
-  A manager whose creating process exited is orphaned: it keeps its stacks but
-  stops capturing changes (the NIF freed it once nothing referenced it). Using it
-  again from any process adopts it back.
-  """
-  def orphan(s, refs) do
-    ums =
-      Enum.reduce(refs, managers(s), fn ref, acc ->
-        case acc do
-          %{^ref => um} -> Map.put(acc, ref, Map.put(um, :orphan, true))
-          _ -> acc
-        end
-      end)
+  @doc "What a manager is kept under. A Yex.Doc's handles carry a guard next to it."
+  def key(%{reference: {ref, _guard}}), do: ref
+  def key(%{reference: ref}), do: ref
 
-    %{s | extra: Map.put(s.extra, :undo, ums)}
-  end
-
-  def adopt(s, ref) do
-    case managers(s) do
-      %{^ref => %{orphan: true} = um} -> put(s, ref, Map.delete(um, :orphan))
-      _ -> s
-    end
+  @doc "Forgets a manager whose last handle is gone, with its observers."
+  def drop(s, ref) do
+    subs = Map.reject(s.subs, fn {_, sub} -> match?(%{um: ^ref}, sub) end)
+    %{s | subs: subs, extra: Map.put(s.extra, :undo, Map.delete(managers(s), ref))}
   end
 
   def put(s, ref, um), do: %{s | extra: Map.put(s.extra, :undo, Map.put(managers(s), ref, um))}
@@ -61,7 +47,7 @@ defmodule Yex.Pure.Undo do
     }
 
     s = %{s | extra: Map.put(s.extra, :undo_seq, seq)}
-    put(s, struct.reference, um)
+    put(s, key(struct), um)
   end
 
   def expand_scope(s, ref, bid),
@@ -151,7 +137,7 @@ defmodule Yex.Pure.Undo do
 
   defp tracked?(um, origin) do
     cond do
-      match?(%Yex.UndoManager{}, origin) and origin.reference == um.struct.reference -> true
+      match?(%Yex.UndoManager{}, origin) and key(origin) == key(um.struct) -> true
       origin == nil -> MapSet.size(um.tracked) == 0
       true -> MapSet.member?(um.tracked, origin)
     end
@@ -170,7 +156,6 @@ defmodule Yex.Pure.Undo do
       changed = changed_parent_types(s, t)
 
       ums
-      |> Enum.reject(fn {_, um} -> Map.get(um, :orphan, false) end)
       |> Enum.sort_by(fn {_, um} -> um.seq end)
       |> Enum.reduce(s, fn {ref, _}, s -> handle_after(s, ref, t, changed) end)
     end
@@ -300,15 +285,19 @@ defmodule Yex.Pure.Undo do
 
   # ------------------------------------------------------------------ undo / redo
 
-  @doc "Pops the undo (undoing = true) or redo stack. Returns {changed?, s}."
-  def pop(s, ref, undoing) do
+  @doc """
+  Pops the undo (undoing = true) or redo stack. Returns {changed?, s}. `handle` is the
+  manager's handle, which is the origin of the changes.
+  """
+  def pop(s, handle, undoing) do
+    ref = key(handle)
     um = %{get(s, ref) | undoing: undoing, redoing: not undoing}
-    {changed, s} = pop_loop(put(s, ref, um), ref, undoing)
+    {changed, s} = pop_loop(put(s, ref, um), ref, handle, undoing)
     um = get(s, ref)
     {changed, put(s, ref, %{um | undoing: false, redoing: false})}
   end
 
-  defp pop_loop(s, ref, undoing) do
+  defp pop_loop(s, ref, handle, undoing) do
     um = get(s, ref)
     {from, to} = if undoing, do: {:undo, :redo}, else: {:redo, :undo}
 
@@ -320,15 +309,15 @@ defmodule Yex.Pure.Undo do
         um = %{um | from => rest}
         s = put(s, ref, um)
         s = Yex.Pure.Revert.restore(s, item.saved, item.deletions)
-        s = Txn.begin(s, um.struct, make_ref())
+        s = Txn.begin(s, handle, make_ref())
         {performed, s} = try_process(s, um, item, rest, Map.fetch!(um, to))
         s = Txn.commit(s)
         # what was put back and stayed deleted goes again
         s = if s.skip_gc, do: s, else: Store.gc_ds(s, item.deletions)
 
         if performed,
-          do: {true, notify(s, ref, item_event(:popped, from, item, um.struct), um.struct)},
-          else: pop_loop(s, ref, undoing)
+          do: {true, notify(s, ref, item_event(:popped, from, item, handle), handle)},
+          else: pop_loop(s, ref, handle, undoing)
     end
   end
 

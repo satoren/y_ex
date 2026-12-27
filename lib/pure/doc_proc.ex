@@ -4,34 +4,40 @@ defmodule Yex.Pure.DocProc do
   # (data, transactions, undo, which events happened) is the LocalDoc's business. The
   # process adds what a shared, mutable document needs: one caller at a time, a transaction
   # that stays open between calls and locks others out, delivery of events as messages, and
-  # tying subscriptions and undo managers to the life of the process that made them.
+  # an end: document, subscriptions and undo managers go when their handles are garbage
+  # collected (Yex.Pure.Guard). So a handle must not stay in the state of its own process.
   use GenServer
 
+  # What a call brought along, handles included, stays on the heap until it is collected,
+  # and keeps the document. So: after a short pause the young part of the heap, which is
+  # cheap however large the document is, and later all of it.
+  @pause 100
   @idle 5_000
-  # how long a process that nobody uses any more stays, in ms
-  @linger 30_000
 
   alias Yex.LocalDoc
-  alias Yex.Pure.{EventBuffer, Store}
+  alias Yex.Pure.{EventBuffer, Guard, Store}
 
   @doc """
-  Starts the process holding `doc` (a LocalDoc or its store) for `owner`. It stops
-  some time after the owner and every other process that has called it are gone.
+  Starts the process holding `doc` (a LocalDoc or its store). Returns the reference of its
+  handles: `{:yex_doc, pid, guard}`. The process stops when the last one is gone.
   """
-  def start(doc, owner \\ self())
-  def start(%Store{} = store, owner), do: start(%LocalDoc{store: store}, owner)
+  def start(%Store{} = store), do: start(%LocalDoc{store: store})
 
-  def start(%LocalDoc{} = doc, owner) do
-    {:ok, pid} = GenServer.start(__MODULE__, {doc, owner})
-    pid
+  def start(%LocalDoc{} = doc) do
+    ref = make_ref()
+    {:ok, pid} = GenServer.start(__MODULE__, {doc, self(), ref})
+    # (made there: if this process is killed meanwhile, the guard is gone with the message)
+    receive do: ({^ref, guard} -> {:yex_doc, pid, guard})
   end
 
-  @doc "The document process behind a doc reference (a pid, or a subdocument wrapper)."
-  def proc({:yex_subdoc, pid, _tag}), do: pid
-  def proc(pid), do: pid
+  @doc "The document process behind a doc reference (that of a document or a subdocument)."
+  def proc({:yex_doc, pid, _guard}), do: pid
+  def proc({:yex_subdoc, pid, _tag, _guard}), do: pid
+  def proc(pid) when is_pid(pid), do: pid
 
+  # (the reference goes along, so that the document stays until the call is handled)
   def call(ref, msg) do
-    case GenServer.call(proc(ref), msg, :infinity) do
+    case GenServer.call(proc(ref), {ref, msg}, :infinity) do
       {:ok, r} -> r
       {:raise, kind, reason, stack} -> :erlang.raise(kind, reason, stack)
     end
@@ -91,117 +97,77 @@ defmodule Yex.Pure.DocProc do
   # ------------------------------------------------------------------ process
 
   defp txn_ref(nil), do: nil
-  defp txn_ref({:yex_txn, _pid, ref}), do: ref
+  defp txn_ref({:yex_txn, _doc, ref}), do: ref
   defp txn_ref(_), do: nil
 
   @impl true
-  def init({doc, owner}) do
-    {:ok, %{doc | store: add_owner(%{doc.store | host: self()}, owner)}}
+  def init({%{store: s} = doc, starter, ref}) do
+    send(starter, {ref, Guard.first({:released, :document})})
+    with %{parent: {parent, _id}} <- s.extra, do: Process.monitor(parent)
+    {:ok, %{doc | store: %{s | host: self()}}, @pause}
   end
 
   @impl true
-  # A NIF resource lived as long as something referenced it. A process cannot see who holds
-  # its handle, but a `%Yex.Doc{}` only works through its worker process, so the processes
-  # that call here (the owners) are the ones that can use the document. It stops when it has
-  # had none for a while: a document returned by a task is first used after the task exited.
-  def handle_info({:DOWN, mon, :process, pid, _}, doc) do
-    s = doc.store |> drop_owner(pid) |> drop_parent(pid)
-
+  def handle_info({:DOWN, mon, :process, pid, _}, %{store: s} = doc) do
     case s.txn do
       %{owner_mon: ^mon} ->
         # The owner of the open transaction died: commit it (like the NIF resource being
         # freed) without delivering events, since there is nobody to deliver them for.
         doc = LocalDoc.commit_transaction(%{doc | store: %{s | subs: %{}}})
-        {:noreply, put_in(doc.store.subs, s.subs), @idle}
+        {:noreply, put_in(doc.store.subs, s.subs), pause()}
 
       _ ->
-        {:noreply, %{doc | store: s}, @idle}
+        {:noreply, %{doc | store: drop_parent(s, pid)}, pause()}
     end
   end
 
-  # the parent document has replaced this subdocument
-  def handle_info({:release, pid}, doc),
-    do: {:noreply, %{doc | store: drop_owner(doc.store, pid)}, @idle}
-
-  def handle_info(:stop_if_unused, %{store: %{extra: %{owners: owners}}} = doc)
-      when owners == %{} do
-    Yex.Pure.Subdocs.clear_parent(self())
+  # the last handle of the document, a subscription or an undo manager is gone
+  def handle_info({:released, :document}, doc) do
+    if is_map_key(doc.store.extra, :parent), do: Yex.Pure.Subdocs.clear_parent(self())
     {:stop, :normal, doc}
   end
 
-  def handle_info(:timeout, doc), do: {:noreply, doc, :hibernate}
+  # (what is dropped here can hold handles in turn, so clean up at once)
+  def handle_info({:released, {:sub, id}}, %{store: s} = doc),
+    do: {:noreply, %{doc | store: %{s | subs: Map.delete(s.subs, id)}}, :hibernate}
 
-  def handle_info(_, doc), do: {:noreply, doc, @idle}
+  def handle_info({:released, {:undo, ref}}, %{store: s} = doc),
+    do: {:noreply, %{doc | store: Yex.Pure.Undo.drop(s, ref)}, :hibernate}
+
+  def handle_info(:timeout, doc), do: {:noreply, doc, paused()}
+
+  def handle_info(_, doc), do: {:noreply, doc, pause()}
+
+  @doc """
+  To call when a process that is called with handles has had nothing to do for `:pause` or
+  for what this returned last: cleans up, and returns the next timeout.
+  """
+  def paused do
+    if Process.put(:yex_pure_paused, true) do
+      :hibernate
+    else
+      :erlang.garbage_collect(self(), type: :minor)
+      @idle
+    end
+  end
+
+  @doc "The timeout after a call."
+  def pause do
+    Process.delete(:yex_pure_paused)
+    @pause
+  end
 
   @impl true
-  def handle_call(msg, {pid, _} = from, doc) do
+  def handle_call({_ref, msg}, {pid, _} = from, doc) do
     Process.put(:yex_pure_caller, pid)
-    doc = %{doc | store: add_owner(doc.store, pid)}
 
     try do
       {r, doc2} = handle(msg, from, doc)
-      s = doc2.store |> flush() |> track_owner(doc.store, pid)
-      {:reply, {:ok, r}, %{doc2 | store: s}, @idle}
+      {:reply, {:ok, r}, %{doc2 | store: flush(doc2.store), handle: nil}, pause()}
     catch
-      kind, reason -> {:reply, {:raise, kind, reason, __STACKTRACE__}, doc, @idle}
-    end
-  end
-
-  # most calls register nothing: the maps are then the very same terms (compared in O(1))
-  defp track_owner(s2, s, pid) do
-    ums = Yex.Pure.Undo.managers(s)
-
-    if s2.subs == s.subs and Yex.Pure.Undo.managers(s2) == ums,
-      do: s2,
-      else: track_owner(s2, pid, Map.keys(s.subs), Map.keys(ums))
-  end
-
-  @doc "Has the calling process receive `:stop_if_unused` in a while; restarts a running wait."
-  def linger do
-    timer = Process.get(:yex_pure_linger)
-    if timer, do: Process.cancel_timer(timer)
-    Process.put(:yex_pure_linger, Process.send_after(self(), :stop_if_unused, @linger))
-  end
-
-  # owners: pid => {monitor, its subscriptions, its undo managers}
-  defp add_owner(%{extra: %{owners: owners}} = s, pid) when is_map_key(owners, pid), do: s
-
-  defp add_owner(s, pid) do
-    owners = Map.get(s.extra, :owners, %{})
-    put_owners(s, Map.put(owners, pid, {Process.monitor(pid), [], []}))
-  end
-
-  defp put_owners(s, owners), do: %{s | extra: Map.put(s.extra, :owners, owners)}
-
-  # NIF subscriptions and undo managers were freed with the last term referencing them,
-  # usually when the process that made them exited. Approximate that: whatever a call
-  # registers belongs to the caller. When the caller goes down its subscriptions are
-  # dropped and its undo managers are orphaned (see Yex.Pure.Undo.orphan/2).
-  defp track_owner(s, pid, subs0, ums0) do
-    new_subs = Map.keys(s.subs) -- subs0
-    new_ums = Map.keys(Yex.Pure.Undo.managers(s)) -- ums0
-
-    if new_subs == [] and new_ums == [] do
-      s
-    else
-      %{^pid => {mon, old_subs, old_ums}} = owners = s.extra.owners
-      put_owners(s, Map.put(owners, pid, {mon, new_subs ++ old_subs, new_ums ++ old_ums}))
-    end
-  end
-
-  @doc "Tells the document process `pid` that the calling process no longer uses it."
-  def release(pid), do: send(pid, {:release, self()})
-
-  defp drop_owner(s, pid) do
-    case Map.pop(s.extra.owners, pid) do
-      {nil, _} ->
-        s
-
-      {{mon, subs, ums}, owners} ->
-        Process.demonitor(mon, [:flush])
-        if owners == %{}, do: linger()
-        s = Yex.Pure.Undo.orphan(s, ums)
-        put_owners(%{s | subs: Map.drop(s.subs, subs)}, owners)
+      kind, reason ->
+        Yex.Pure.Subdocs.forget_insertions()
+        {:reply, {:raise, kind, reason, __STACKTRACE__}, doc, pause()}
     end
   end
 
@@ -240,7 +206,7 @@ defmodule Yex.Pure.DocProc do
     LocalDoc.check_no_transaction!(doc)
     ref = make_ref()
     doc = LocalDoc.begin_transaction(doc, origin, ref)
-    {{:yex_txn, self(), ref}, put_in(doc.store.txn[:owner_mon], Process.monitor(caller))}
+    {ref, put_in(doc.store.txn[:owner_mon], Process.monitor(caller))}
   end
 
   defp handle({:commit, ref}, _from, %{store: %{txn: %{ref: ref} = txn}} = doc) do
