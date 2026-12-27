@@ -10,7 +10,7 @@ defmodule Yex.Pure.Snapshot do
   def take(%Store{} = s), do: {s.sv, Store.ds_from_store(s)}
 
   @doc "Canonical bytes (clients descending, ranges merged)."
-  def encode({sv, ds}) do
+  def encode({sv, ds}, version) do
     ds_entries =
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
@@ -22,15 +22,27 @@ defmodule Yex.Pure.Snapshot do
     IO.iodata_to_binary([
       Lib0.var_uint(length(ds_entries)),
       Enum.map(ds_entries, fn {c, ranges} ->
-        body = Enum.map(ranges, fn {k, l} -> [Lib0.var_uint(k), Lib0.var_uint(l)] end)
-        [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), body]
+        [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), write_ranges(ranges, version)]
       end),
       Lib0.var_uint(length(sv_entries)),
       Enum.map(sv_entries, fn {c, k} -> [Lib0.var_uint(c), Lib0.var_uint(k)] end)
     ])
   end
 
-  defp decode(bin) do
+  defp write_ranges(ranges, :v1),
+    do: Enum.map(ranges, fn {k, l} -> [Lib0.var_uint(k), Lib0.var_uint(l)] end)
+
+  # (each start relative to the end of the range before)
+  defp write_ranges(ranges, :v2) do
+    ranges
+    |> Enum.map_reduce(0, fn {k, l}, at ->
+      {[Lib0.var_uint(k - at), Lib0.var_uint(l - 1)], k + l}
+    end)
+    |> elem(0)
+  end
+
+  @doc "Decodes snapshot bytes. Throws on malformed input."
+  def decode(bin, version) do
     {n, rest} = Lib0.read_var_uint(bin)
 
     {ds, rest} =
@@ -38,7 +50,7 @@ defmodule Yex.Pure.Snapshot do
         {client, r} = read_client(r)
         {m, r} = Lib0.read_var_uint(r)
 
-        {ranges, r} = read_ranges(r, m, [])
+        {ranges, r} = read_ranges(r, m, version, 0, [])
 
         ds =
           if ranges == [],
@@ -61,14 +73,15 @@ defmodule Yex.Pure.Snapshot do
     {sv, Store.normalize_ds(ds)}
   end
 
-  defp read_ranges(r, 0, acc), do: {acc, r}
+  defp read_ranges(r, 0, _version, _at, acc), do: {acc, r}
 
-  defp read_ranges(r, m, acc) do
-    {start, r} = Lib0.read_var_uint(r)
-    {len, r} = Lib0.read_var_uint(r)
-    # (throws past the last clock)
-    _ = Lib0.clock_end(start, len)
-    read_ranges(r, m - 1, if(len > 0, do: [{start, len} | acc], else: acc))
+  defp read_ranges(r, m, version, at, acc) do
+    {a, r} = Lib0.read_var_uint(r)
+    {b, r} = Lib0.read_var_uint(r)
+    {start, len} = if version == :v2, do: {at + a, b + 1}, else: {a, b}
+    acc = if len > 0, do: [{start, len} | acc], else: acc
+    # (clock_end throws past the last clock)
+    read_ranges(r, m - 1, version, Lib0.clock_end(start, len), acc)
   end
 
   defp read_client(r) do
@@ -77,9 +90,9 @@ defmodule Yex.Pure.Snapshot do
     {c, r}
   end
 
-  @doc "Decodes the bytes held in a `%Yex.Snapshot{}` reference; ArgumentError when invalid."
+  @doc "Decodes the bytes held in a `Yex.LocalDoc.Snapshot`; ArgumentError when invalid."
   def from_ref(bin) when is_binary(bin) do
-    decode(bin)
+    decode(bin, :v1)
   catch
     _, _ -> raise ArgumentError, "argument error"
   end

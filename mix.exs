@@ -43,7 +43,7 @@ defmodule Yex.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      extras: ["README.md", "guides/moving_to_local_doc.md", "CHANGELOG.md", "LICENSE"],
       groups_for_modules: [
         Document: [
           Yex,
@@ -102,6 +102,7 @@ defmodule Yex.MixProject do
           Yex.LocalDoc,
           ~r/^Yex\.LocalDoc\./,
           Yex.LocalAwareness,
+          Yex.LocalSync,
           Yex.LocalDocServer
         ],
         Errors: [Yex.DeletedSharedTypeError, Yex.TransactionAcqError]
@@ -146,6 +147,7 @@ defmodule Yex.MixProject do
         "native/yex_pure/src",
         "native/yex_pure/Cargo.*",
         "native/yex_pure/Cross.*",
+        "guides",
         "README.md",
         "CHANGELOG.md",
         "checksum-*.exs",

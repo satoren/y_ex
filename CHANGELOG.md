@@ -12,11 +12,19 @@ the commit history.
 
 ## [Unreleased]
 
+### Deprecated
+
+- **The implementation on yrs goes away in the next major version**: `Yex.Doc`, its shared
+  types, `Yex.Awareness`, `Yex.UndoManager`, `Yex.DocServer` and `Yex.Sync.SharedDoc`.
+  `Yex.LocalDoc` and what goes with it take their place. Nothing changes until then, and
+  the compiler does not warn. See
+  [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md). ([#397])
+
 ### Added
 
-- `Yex.LocalDoc`, `Yex.LocalAwareness` and `Yex.LocalDocServer` (experimental): documents
-  and awareness as plain values, written in Elixir, with a small Rust library
-  (`native/yex_pure`, no yrs) that reads and writes updates. They exchange
+- `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalSync` and `Yex.LocalDocServer`
+  (experimental): documents and awareness as plain values, written in Elixir, with a small
+  Rust library (`native/yex_pure`, no yrs) that reads and writes updates. They exchange
   updates with `Yex.Doc`, which stays on yrs. Where yrs and Yjs differ, they behave as
   Yjs does. ([#397])
 

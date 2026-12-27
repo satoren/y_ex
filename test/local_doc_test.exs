@@ -240,7 +240,7 @@ defmodule Yex.LocalDocTest do
     assert LocalDoc.Text.to_delta(doc, @t) == expected
 
     sticky = LocalDoc.sticky_index(doc, @t, 3, :after)
-    %Yex.Snapshot{} = snapshot = LocalDoc.snapshot(doc)
+    %LocalDoc.Snapshot{} = snapshot = LocalDoc.snapshot(doc)
     doc = LocalDoc.Text.apply_delta(doc, @t, [%{insert: "ab"}, %{delete: 1}])
     assert {:ok, %{index: 4}} = LocalDoc.sticky_index_offset(doc, sticky)
 

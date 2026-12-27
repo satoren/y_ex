@@ -11,6 +11,8 @@ defmodule Yex.LocalDoc do
   It is written in Elixir, with a small Rust library that only reads and writes updates and
   long texts, unlike `Yex.Doc`, which is the Rust implementation (yrs). The two exchange updates, and their shared types are not
   interchangeable: a `Yex.LocalDoc.Text` is of no use to `Yex.Text`, nor the other way.
+  The next major version of y_ex removes `Yex.Doc` and keeps this one, see
+  [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
 
   ## Shared types
 
@@ -60,7 +62,20 @@ defmodule Yex.LocalDoc do
   destroying and inserting sub documents need `Yex.Doc`.
   """
 
-  alias Yex.LocalDoc.{Array, Map, Subdoc, Text, WeakLink, XmlElement, XmlFragment, XmlText}
+  alias Yex.LocalDoc.Snapshot, as: LocalSnapshot
+
+  alias Yex.LocalDoc.{
+    Array,
+    Map,
+    StickyIndex,
+    Subdoc,
+    Text,
+    WeakLink,
+    XmlElement,
+    XmlFragment,
+    XmlText
+  }
+
   alias Yex.Pure.{Decode, JsonPath, Ops, Snapshot, Store, Txn, Types, Undo, Update}
   alias Yex.Pure.{UpdateV2, Weak}
 
@@ -390,15 +405,15 @@ defmodule Yex.LocalDoc do
   # ------------------------------------------------------------------ snapshots
 
   @doc "The current state. Reading the document through it later needs `skip_gc: true`."
-  @spec snapshot(t()) :: Yex.Snapshot.t()
+  @spec snapshot(t()) :: LocalSnapshot.t()
   def snapshot(%__MODULE__{store: s}),
-    do: Yex.Snapshot.new(nil, s |> Snapshot.take() |> Snapshot.encode())
+    do: s |> Snapshot.take() |> LocalSnapshot.new()
 
   @doc "Encodes the document as it was at `snapshot`."
-  @spec encode_state_from_snapshot(t(), Yex.Snapshot.t(), version()) ::
+  @spec encode_state_from_snapshot(t(), LocalSnapshot.t(), version()) ::
           {:ok, binary()} | {:error, term()}
   def encode_state_from_snapshot(%__MODULE__{store: s}, at, version \\ :v1) do
-    snapshot = at |> Yex.Snapshot.reference() |> Snapshot.from_ref()
+    snapshot = LocalSnapshot.read(at)
 
     cond do
       not s.skip_gc ->
@@ -414,21 +429,21 @@ defmodule Yex.LocalDoc do
 
   # ------------------------------------------------------------------ sticky index
 
-  @doc "A position in a sequence that moves with its surroundings, see `Yex.StickyIndex`."
+  @doc "A position in a sequence that moves with its surroundings."
   @spec sticky_index(
           t(),
           Text.t() | Array.t() | XmlText.t() | XmlFragment.t() | XmlElement.t(),
           integer(),
           :before | :after
-        ) :: Yex.StickyIndex.t()
+        ) :: StickyIndex.t()
   def sticky_index(%__MODULE__{} = doc, %mod{} = type, index, assoc)
       when mod in [Text, Array, XmlText, XmlFragment, XmlElement] and is_integer(index) and
              assoc in [:before, :after],
       do: Ops.sticky_index(doc, type, index, assoc)
 
   @doc "Where a sticky index is now: `{:ok, %{index: index, assoc: assoc}}` or `:error`."
-  @spec sticky_index_offset(t(), Yex.StickyIndex.t()) :: {:ok, map()} | :error
-  def sticky_index_offset(%__MODULE__{} = doc, %Yex.StickyIndex{} = sticky),
+  @spec sticky_index_offset(t(), StickyIndex.t()) :: {:ok, map()} | :error
+  def sticky_index_offset(%__MODULE__{} = doc, %StickyIndex{} = sticky),
     do: Ops.sticky_index_offset(doc, sticky)
 
   # ------------------------------------------------------------------ changes

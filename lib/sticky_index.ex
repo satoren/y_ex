@@ -43,7 +43,7 @@ defmodule Yex.StickyIndex do
   ]
 
   @type t :: %__MODULE__{
-          doc: Yex.Doc.t() | nil,
+          doc: Yex.Doc.t(),
           reference: binary(),
           assoc: :before | :after
         }

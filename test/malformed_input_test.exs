@@ -74,11 +74,7 @@ defmodule Yex.MalformedInputTest do
 
     test "in delete sets" do
       assert_rejected(abc_doc(), <<0, 1, 1, 1>> <> @max_u32 <> <<2>>)
-      snapshot = Yex.Snapshot.new(nil, <<1, 1, 1>> <> @max_u32 <> <<2, 0>>)
-
-      assert_raise ArgumentError, fn ->
-        LocalDoc.encode_state_from_snapshot(LocalDoc.new(skip_gc: true), snapshot)
-      end
+      assert {:error, _} = LocalDoc.Snapshot.decode(<<1, 1, 1>> <> @max_u32 <> <<2, 0>>)
 
       v2_empty = <<0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0>>
       assert :ok = LocalApi.apply_update(new_doc(), v2_empty <> <<0, 0>>, :v2)
@@ -107,6 +103,12 @@ defmodule Yex.MalformedInputTest do
         for doc <- [new_doc(), abc_doc()] do
           assert_rejected(doc, @v2_gc_bomb, &LocalApi.apply_update(&1, &2, :v2))
         end
+      end)
+
+      limited(fn ->
+        assert {:error, _} = LocalDoc.Update.merge([@v2_gc_bomb], :v2)
+        assert {:error, _} = LocalDoc.Update.to_v1(@v2_gc_bomb)
+        assert {:error, _} = LocalDoc.Update.state_vector(@v2_gc_bomb, :v2)
       end)
     end
 
@@ -176,14 +178,14 @@ defmodule Yex.MalformedInputTest do
     limited(fn ->
       assert_rejected(new_doc(), any_update(<<118>> <> @max_u32))
       assert_rejected(new_doc(), any_update(<<117>> <> @max_u32))
-      assert {:error, _} = LocalDoc.encode_state_as_update(LocalDoc.new(), @max_u32)
+      assert {:error, _} = LocalDoc.Update.decode_state_vector(@max_u32)
     end)
   end
 
   test "overlong variable length integers are rejected" do
     long = :binary.copy(<<0xFF>>, 200_000) <> <<1>>
     assert_rejected(new_doc(), long)
-    assert {:error, _} = LocalDoc.encode_state_as_update(LocalDoc.new(), long)
+    assert {:error, _} = LocalDoc.Update.decode_state_vector(long)
   end
 
   test "deeply nested shared types can be deleted" do

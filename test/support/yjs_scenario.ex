@@ -2,8 +2,8 @@ defmodule Yex.YjsScenario do
   @moduledoc false
   # Runs the random scenarios of Yex.Scenario on the real Yjs (test/support/yjs/replay.js)
   # and on this implementation, and compares what both did step by step: contents, events,
-  # update messages, encoded updates, state vectors, pending updates, undo stack sizes and
-  # sticky indexes.
+  # update messages, encoded updates, state vectors, pending updates, undo stack sizes,
+  # sticky indexes and the functions on updates (Yex.LocalDoc.Update).
   alias Yex.Pure.{Update, UpdateV2}
   alias Yex.Yjs
 
@@ -101,7 +101,23 @@ defmodule Yex.YjsScenario do
       d
       | "v1" => canon(d["v1"], :v1),
         "v2" => canon(d["v2"], :v2),
-        "pending" => canon(d["pending"], :v1)
+        "pending" => canon(d["pending"], :v1),
+        "updates" => update_checks(d["updates"])
+    }
+  end
+
+  defp update_checks(nil), do: nil
+
+  defp update_checks(c) do
+    {structs, ds} = canon(c["diff"], :v1)
+
+    %{
+      c
+      | "merged" => canon(c["merged"], :v1),
+        "v2" => canon(c["v2"], :v2),
+        "back" => canon(c["back"], :v1),
+        # (cut from an update: its delete set no longer tells which structs it covered)
+        "diff" => {structs, if(Process.get(:undo?, false), do: nil, else: ds)}
     }
   end
 

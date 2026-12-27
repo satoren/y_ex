@@ -51,13 +51,10 @@ defmodule Yex.LocalDoc.XmlText do
   The delta at `snapshot` (nil: now), marking what changed since the snapshot `previous`
   (nil: nothing). Needs a `:skip_gc` document.
   """
-  @spec to_delta(LocalDoc.t(), t(), Yex.Snapshot.t() | nil, Yex.Snapshot.t() | nil) ::
+  @spec to_delta(LocalDoc.t(), t(), LocalDoc.Snapshot.t() | nil, LocalDoc.Snapshot.t() | nil) ::
           Yex.Text.delta()
   def to_delta(%LocalDoc{} = doc, %__MODULE__{} = text, snapshot, previous),
-    do: Ops.text_to_delta(doc, text, bytes(snapshot), bytes(previous))
-
-  defp bytes(nil), do: nil
-  defp bytes(%Yex.Snapshot{reference: bytes}), do: bytes
+    do: Ops.text_to_delta(doc, text, snapshot, previous)
 
   @spec length(LocalDoc.t(), t()) :: non_neg_integer()
   def length(%LocalDoc{} = doc, %__MODULE__{} = text), do: Ops.text_length(doc, text)

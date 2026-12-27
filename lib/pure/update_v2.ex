@@ -781,4 +781,18 @@ defmodule Yex.Pure.UpdateV2 do
     {sv, _rest} = Update.decode_sv(d.rest)
     sv
   end
+
+  @doc "v2 framing around raw rest bytes plus strings for the string column."
+  def frame(rest_io, strs \\ []) do
+    e = Enum.reduce(strs, new_enc(), &push(&2, :str, &1))
+    e |> rest(rest_io) |> finish()
+  end
+
+  @doc "Undoes `frame/2`: `{rest bytes, what next_string/1 reads}`."
+  def unframe(bin) do
+    d = new_dec(bin)
+    {d.rest, d}
+  end
+
+  def next_string(d), do: rd_str(d)
 end
