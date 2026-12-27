@@ -35,13 +35,28 @@ defmodule Yex.Pure.Text do
   end
 
   def to_string(s, bid) do
-    start =
+    {start, len} =
       case Store.branch(s, bid) do
-        nil -> nil
-        b -> b.start
+        nil -> {nil, 0}
+        b -> {b.start, b.len}
       end
 
-    s |> collect_str(start, []) |> IO.iodata_to_binary()
+    case Yex.Pure.Native.text_string(s.items, start, len) do
+      {:ok, bin} -> bin
+      :fallback -> s |> collect_str(start, []) |> IO.iodata_to_binary()
+    end
+  end
+
+  @doc "Like to_string/2, also returning the store with the string cached."
+  def to_string_cached(s, bid) do
+    case Store.kept_string(s, bid) do
+      nil ->
+        str = to_string(s, bid)
+        {str, Store.keep_string(s, bid, str)}
+
+      str ->
+        {str, s}
+    end
   end
 
   defp collect_str(_s, nil, acc), do: Enum.reverse(acc)
@@ -777,8 +792,11 @@ defmodule Yex.Pure.Text do
         acc -> cleanup_deleted(acc, c, k, k + l)
       end
 
-    Enum.reduce(whole, s, &cleanup_text_fmt(&2, &1))
+    cleanup_formats(s, whole)
   end
+
+  @doc "Cleans the formats of the whole texts `bids`."
+  def cleanup_formats(s, bids), do: Enum.reduce(bids, s, &cleanup_text_fmt(&2, &1))
 
   defp cleanup_deleted(acc, _c, k, stop) when k >= stop, do: acc
 
