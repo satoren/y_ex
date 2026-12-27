@@ -3,6 +3,8 @@ name = "yex_guard"
 version = "0.1.0"
 authors = []
 edition = "2021"
+# what rustler 0.39 needs. CI checks this (rust.yml, msrv).
+rust-version = "1.91"
 
 [lib]
 name = "yex_guard"
