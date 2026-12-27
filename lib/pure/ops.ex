@@ -200,8 +200,8 @@ defmodule Yex.Pure.Ops do
     do: look(doc, type, &Text.to_delta(&1, &2))
 
   def text_to_delta(doc, type, snapshot, previous) do
-    hi = snapshot && Snapshot.from_ref(snapshot)
-    lo = previous && Snapshot.from_ref(previous)
+    hi = LocalDoc.Snapshot.read(snapshot)
+    lo = LocalDoc.Snapshot.read(previous)
 
     look(doc, type, fn s, bid ->
       unless s.skip_gc do
@@ -225,7 +225,7 @@ defmodule Yex.Pure.Ops do
 
     case i >= 0 && LocalDoc.Text.Index.sticky(index, i, assoc) do
       none when none == nil or none == false -> raise ArgumentError, "argument error"
-      sticky -> %Yex.StickyIndex{reference: Sticky.encode_v1(sticky), assoc: assoc}
+      sticky -> LocalDoc.StickyIndex.new(sticky)
     end
   end
 
@@ -410,13 +410,13 @@ defmodule Yex.Pure.Ops do
 
       case index >= 0 && Sticky.at(s, bid, index, assoc) do
         none when none == nil or none == false -> raise ArgumentError, "argument error"
-        sticky -> %Yex.StickyIndex{reference: Sticky.encode_v1(sticky), assoc: assoc}
+        sticky -> LocalDoc.StickyIndex.new(sticky)
       end
     end)
   end
 
-  def sticky_index_offset(%LocalDoc{store: s}, sticky),
-    do: Sticky.get_offset(s, Sticky.from_struct!(sticky))
+  def sticky_index_offset(%LocalDoc{store: s}, %LocalDoc.StickyIndex{scope: scope, assoc: assoc}),
+    do: Sticky.get_offset(s, {scope, assoc})
 
   # ------------------------------------------------------------------ lists
 

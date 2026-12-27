@@ -22,7 +22,7 @@ the commit history.
 
 ### Added
 
-- `Yex.LocalDoc`, `Yex.LocalAwareness` and `Yex.LocalDocServer` (experimental): documents
+- `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalSync` and `Yex.LocalDocServer` (experimental): documents
   and awareness as plain values, written in Elixir and without native code. They exchange
   updates with `Yex.Doc`, which stays on yrs. Where yrs and Yjs differ, they behave as
   Yjs does. ([#397])

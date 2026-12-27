@@ -13,6 +13,7 @@ defmodule Yex.Scenario do
   # records it with its observation.
 
   alias Yex.LocalApi
+  alias Yex.LocalDoc.Update, as: Updates
   alias Yex.LocalApi.{Array, Doc, Text, XmlElement, XmlFragment, XmlText}
   alias Yex.Pure.Update
 
@@ -46,7 +47,9 @@ defmodule Yex.Scenario do
     %{
       docs: docs,
       queue: [],
-      stickies: []
+      stickies: [],
+      # the updates each document sent out, the last first
+      updates: Map.new(docs, fn {i, _} -> {i, []} end)
     }
   end
 
@@ -71,7 +74,11 @@ defmodule Yex.Scenario do
   ## Operations
 
   def exec(st, {:check}) do
-    {st, {:check, Map.new(st.docs, fn {i, d} -> {i, snapshot(d.doc)} end)}}
+    {st,
+     {:check,
+      Map.new(st.docs, fn {i, d} ->
+        {i, d.doc |> snapshot() |> Map.put(:updates, update_checks(st, i))}
+      end)}}
   end
 
   def exec(st, {:send, from, to, ver}) do
@@ -113,7 +120,8 @@ defmodule Yex.Scenario do
 
     sticky = LocalApi.sticky_index(resolve(doc, path), index, assoc)
 
-    {%{st | stickies: st.stickies ++ [{i, sticky}]}, {:sticky_new, sticky.reference}}
+    {%{st | stickies: st.stickies ++ [{i, sticky}]},
+     {:sticky_new, Yex.LocalDoc.StickyIndex.encode(sticky)}}
   end
 
   def exec(st, {:sticky_get, k}) do
@@ -273,6 +281,11 @@ defmodule Yex.Scenario do
   defp drain(st) do
     {events, updates} = collect([], [])
 
+    st =
+      Enum.reduce(updates, st, fn {i, {update, _origin}}, st ->
+        %{st | updates: Map.update!(st.updates, i, &[update | &1])}
+      end)
+
     {st,
      %{
        events: events |> Enum.reverse() |> Enum.map(&name_events(st, &1)),
@@ -354,6 +367,21 @@ defmodule Yex.Scenario do
 
   defp state_vector(doc),
     do: doc |> LocalApi.encode_state_vector() |> Update.decode_sv() |> elem(0)
+
+  # Yex.LocalDoc.Update on the updates document `i` sent out
+  defp update_checks(%{updates: updates}, i) when :erlang.map_get(i, updates) == [], do: nil
+
+  defp update_checks(st, i) do
+    {:ok, merged} = st.updates[i] |> Enum.reverse() |> Updates.merge()
+    {:ok, v2} = Updates.to_v2(merged)
+    {:ok, back} = Updates.to_v1(v2)
+    {:ok, sv} = Updates.state_vector(merged)
+    {:ok, sv} = Updates.decode_state_vector(sv)
+    {:ok, meta} = Updates.meta(merged)
+    other = st.docs |> Map.keys() |> Enum.find(&(&1 != i))
+    {:ok, diff} = Updates.diff(merged, LocalApi.encode_state_vector(st.docs[other].doc))
+    %{merged: merged, v2: v2, back: back, sv: sv, meta: meta, diff: diff}
+  end
 
   ## Picking operations
   #

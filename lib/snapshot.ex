@@ -175,16 +175,8 @@ defmodule Yex.Snapshot do
     end
   end
 
-  @doc false
-  # (nil: no snapshot)
-  @spec reference(t() | nil) :: binary() | nil
-  def reference(nil), do: nil
-  def reference(%__MODULE__{reference: reference}), do: reference
-
-  @doc false
-  # (doc nil: of a Yex.LocalDoc)
-  @spec new(Yex.Doc.t() | nil, binary()) :: t()
-  def new(doc, reference), do: %__MODULE__{doc: doc, reference: reference}
+  defp reference(nil), do: nil
+  defp reference(%__MODULE__{reference: reference}), do: reference
 
   defp bound_doc(%__MODULE__{doc: %Yex.Doc{} = doc}), do: doc
 

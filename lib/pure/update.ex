@@ -299,7 +299,8 @@ defmodule Yex.Pure.Update do
     known = encode_state_as_update(%{s | pending: nil, pending_ds: nil}, remote_sv)
     {structs, ds, _} = decode(known)
     waiting = structs_after(s.pending || %{}, remote_sv)
-    merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
+    {structs, ds} = merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
+    encode_decoded(structs, ds)
   end
 
   @doc "Appends the store's delete set (v1) to `acc`, in one pass over it."
@@ -891,7 +892,8 @@ defmodule Yex.Pure.Update do
 
   # ------------------------------------------------------------------ decoded structs
 
-  defp merge_decoded(decoded) do
+  @doc "Several `{structs, delete set}` as one."
+  def merge_decoded(decoded) do
     # (from the last on: `++` copies its left side, the few of one update)
     {structs, ds} =
       List.foldr(decoded, {%{}, %{}}, fn {cl, d}, {structs, ds} ->
@@ -900,7 +902,7 @@ defmodule Yex.Pure.Update do
       end)
 
     structs = Map.new(structs, fn {c, l} -> {c, dedupe_structs(l)} end)
-    encode_decoded(structs, Store.normalize_ds(ds))
+    {structs, Store.normalize_ds(ds)}
   end
 
   # Removes duplicated / overlapping structs, keeping a clock-ordered sequence. Overlaps are
@@ -939,8 +941,37 @@ defmodule Yex.Pure.Update do
     %{st | id: {c, k + off}, len: st.len - off, origin: {c, k + off - 1}, content: content}
   end
 
-  # the parts of decoded structs that `sv` does not have yet
-  defp structs_after(structs_by_client, sv) do
+  @doc "The clocks up to which the structs of each client leave no gap."
+  def state_vector_of_decoded(structs_by_client) do
+    for {c, l} <- structs_by_client,
+        clock = l |> Enum.reject(&(&1.kind == :skip)) |> Enum.sort_by(& &1.id) |> tiled(nil),
+        into: %{},
+        do: {c, clock}
+  end
+
+  defp tiled([%{id: {_, 0}, len: len} | rest], nil), do: tiled(rest, len)
+
+  defp tiled([%{id: {_, k}, len: len} | rest], clock) when clock != nil and k <= clock,
+    do: tiled(rest, max(clock, k + len))
+
+  defp tiled(_structs, clock), do: clock
+
+  @doc "Where the structs of each client start and end: `%{from: clocks, to: clocks}`."
+  def clock_ranges(structs_by_client) do
+    ranges =
+      for {c, l} <- structs_by_client, l = Enum.reject(l, &(&1.kind == :skip)), l != [] do
+        {c, l |> Enum.map(&elem(&1.id, 1)) |> Enum.min(),
+         l |> Enum.map(&(elem(&1.id, 1) + &1.len)) |> Enum.max()}
+      end
+
+    %{
+      from: Map.new(ranges, fn {c, f, _} -> {c, f} end),
+      to: Map.new(ranges, fn {c, _, t} -> {c, t} end)
+    }
+  end
+
+  @doc "The parts of decoded structs that `sv` does not have yet."
+  def structs_after(structs_by_client, sv) do
     Map.new(structs_by_client, fn {c, l} ->
       from = Map.get(sv, c, 0)
       {c, l |> Enum.reject(&(&1.kind == :skip)) |> Enum.flat_map(&struct_after(&1, from))}

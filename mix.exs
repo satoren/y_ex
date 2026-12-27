@@ -102,6 +102,7 @@ defmodule Yex.MixProject do
           Yex.LocalDoc,
           ~r/^Yex\.LocalDoc\./,
           Yex.LocalAwareness,
+          Yex.LocalSync,
           Yex.LocalDocServer
         ],
         Errors: [Yex.DeletedSharedTypeError, Yex.TransactionAcqError]

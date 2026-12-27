@@ -59,13 +59,10 @@ defmodule Yex.LocalDoc.Text do
   The delta at `snapshot` (nil: now), marking what changed since the snapshot `previous`
   (nil: nothing). Needs a `:skip_gc` document.
   """
-  @spec to_delta(LocalDoc.t(), t(), Yex.Snapshot.t() | nil, Yex.Snapshot.t() | nil) ::
+  @spec to_delta(LocalDoc.t(), t(), LocalDoc.Snapshot.t() | nil, LocalDoc.Snapshot.t() | nil) ::
           Yex.Text.delta()
   def to_delta(%LocalDoc{} = doc, %__MODULE__{} = text, snapshot, previous),
-    do: Ops.text_to_delta(doc, text, bytes(snapshot), bytes(previous))
-
-  defp bytes(nil), do: nil
-  defp bytes(%Yex.Snapshot{reference: bytes}), do: bytes
+    do: Ops.text_to_delta(doc, text, snapshot, previous)
 
   @spec length(LocalDoc.t(), t()) :: non_neg_integer()
   def length(%LocalDoc{} = doc, %__MODULE__{} = text), do: Ops.text_length(doc, text)
@@ -96,7 +93,7 @@ defmodule Yex.LocalDoc.Text do
   @doc """
   `Yex.LocalDoc.sticky_index/4` for the text, through an index made by `index/2`.
   """
-  @spec sticky_index(Index.t(), integer(), :before | :after) :: Yex.StickyIndex.t()
+  @spec sticky_index(Index.t(), integer(), :before | :after) :: LocalDoc.StickyIndex.t()
   def sticky_index(%Index{} = index, i, assoc) when is_integer(i) and assoc in [:before, :after],
     do: Ops.text_index_sticky(index, i, assoc)
 

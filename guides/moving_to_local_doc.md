@@ -50,6 +50,19 @@ a function that writes returns the new document, and the old one stays as it was
 | `Yex.snapshot(doc)` | `LocalDoc.snapshot(doc)` |
 | `Yex.StickyIndex.new(text, i, :after)`, `get_offset(sticky)` | `LocalDoc.sticky_index(doc, text, i, :after)`, `LocalDoc.sticky_index_offset(doc, sticky)` |
 
+The functions on updates without a document are in `Yex.LocalDoc.Update`, and those of
+`Yex.Snapshot` and `Yex.StickyIndex` in modules of the same name. The bytes are the same:
+
+| `Yex` | `Yex.LocalDoc` |
+|---|---|
+| `Yex.merge_updates(updates)`, `Yex.diff_update(update, sv)` | `LocalDoc.Update.merge(updates)`, `LocalDoc.Update.diff(update, sv)` |
+| `Yex.encode_state_vector_from_update(update)`, `Yex.parse_update_meta(update)` | `LocalDoc.Update.state_vector(update)`, `LocalDoc.Update.meta(update)` |
+| `Yex.convert_update_format_v1_to_v2(update)`, `..._v2_to_v1` | `LocalDoc.Update.to_v2(update)`, `LocalDoc.Update.to_v1(update)` |
+| `Yex.decode_state_vector(sv)` | `LocalDoc.Update.decode_state_vector(sv)` |
+| `{:ok, bytes} = Yex.StickyIndex.encode(sticky)`, `decode(doc, bytes)` | `bytes = LocalDoc.StickyIndex.encode(sticky)`, `LocalDoc.StickyIndex.decode(bytes)` |
+| `Yex.StickyIndex.to_json(sticky)`, `from_json(json, doc)` | `LocalDoc.StickyIndex.to_json(sticky)`, `LocalDoc.StickyIndex.from_json(json)` |
+| `{:ok, bytes} = Yex.Snapshot.encode_v1(snapshot)`, `decode_v1(bytes)` | `bytes = LocalDoc.Snapshot.encode(snapshot)`, `LocalDoc.Snapshot.decode(bytes)` |
+
 Load what is stored, and go on from there:
 
     iex> alias Yex.LocalDoc
@@ -128,20 +141,18 @@ clients notice nothing. The callbacks change:
 
 `accept_update/4` is new: it can refuse a client's update before it is applied.
 
+To handle protocol messages yourself, `Yex.LocalSync.encode/2` and `decode/2` take the place
+of `Yex.Sync.message_encode/1` and `message_decode/1`, with the same terms.
+
 ## What Yex.LocalDoc does not do yet
 
 These have no replacement in Elixir. If you need one of them, stay on `Yex.Doc` for now:
 
 - `Yex.Sync.SharedDoc`: a ready-made server with persistence, observing processes, automatic
   exit and throttled awareness. `Yex.LocalDocServer` handles the messages only.
-- Working on updates without a document: `Yex.merge_updates/1`, `Yex.diff_update/2`,
-  `Yex.encode_state_vector_from_update/1`, `Yex.parse_update_meta/1` and the conversions
-  between v1 and v2.
-- `Yex.Sync`: encoding and decoding protocol messages by hand.
-- Storing or sending a sticky index or a snapshot: the encoding and decoding functions of
-  `Yex.StickyIndex` and `Yex.Snapshot`.
 - Inserting, loading and destroying sub documents. `Yex.LocalDoc.subdocs/1` gives their guids.
 - Copying a shared type as a prelim (`as_prelim`).
+- Printing an update for debugging (`Yex.update_debug_v1/1`).
 
 Some operations are also slower than on yrs, most of all encoding a large document as a
 whole, loading one, and reading a long text as a string.

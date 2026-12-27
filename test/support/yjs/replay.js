@@ -99,6 +99,7 @@ const docs = config.client_ids.map((id, i) => {
   const d = { doc, updates: [], um: null }
   doc.on('update', (u, origin) => {
     effects.updates.push([i, u, originName(origin)])
+    d.updates.push(u)
   })
   const mode = config.undo[i]
   if (mode) {
@@ -140,6 +141,21 @@ const snapshot = (doc) => ({
   pending: doc.store.pendingStructs ? Y.convertUpdateFormatV2ToV1(doc.store.pendingStructs.update) : null
 })
 
+const updateChecks = (updates, i) => {
+  if (updates.length === 0) return null
+  const merged = Y.mergeUpdates(updates)
+  const v2 = Y.convertUpdateFormatV1ToV2(merged)
+  const other = docs[i === 0 ? 1 : 0].doc
+  return {
+    merged,
+    v2,
+    back: Y.convertUpdateFormatV2ToV1(v2),
+    sv: Y.decodeStateVector(Y.encodeStateVectorFromUpdate(merged)),
+    meta: Y.parseUpdateMeta(merged),
+    diff: Y.diffUpdate(merged, Y.encodeStateVector(other))
+  }
+}
+
 const queue = []
 const stickies = []
 
@@ -147,7 +163,7 @@ const exec = ([op, ...a]) => {
   effects = { events: [], updates: [] }
   switch (op) {
     case 'check':
-      return docs.map(({ doc }) => snapshot(doc))
+      return docs.map(({ doc, updates }, i) => ({ ...snapshot(doc), updates: updateChecks(updates, i) }))
     case 'send': {
       const [from, to, ver] = a
       const sv = Y.encodeStateVector(docs[to].doc)
