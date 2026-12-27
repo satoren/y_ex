@@ -369,7 +369,7 @@ fn write_content<'a>(
         let k: Binary = c[1].decode().map_err(|_| Fallback)?;
         writer::var_bytes(out, k.as_slice());
         let mut j = Vec::new();
-        json::encode_top(&mut j, c[2])?;
+        json::encode_value(&mut j, c[2])?;
         writer::var_bytes(out, &j);
     } else if atoms::binary() == ctag && arity == 2 {
         let b: Binary = c[1].decode().map_err(|_| Fallback)?;
@@ -377,7 +377,7 @@ fn write_content<'a>(
         writer::var_bytes(out, b.as_slice());
     } else if atoms::embed() == ctag && arity == 2 {
         let mut j = Vec::new();
-        json::encode_top(&mut j, c[1])?;
+        json::encode_value(&mut j, c[1])?;
         writer::var_bytes(out, &j);
     } else if atoms::doc() == ctag && arity == 3 {
         let g: Binary = c[1].decode().map_err(|_| Fallback)?;

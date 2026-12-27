@@ -5,20 +5,23 @@ defmodule Yex.Pure.Xml do
   alias Yex.Pure.{Store, Types, Text, Content}
 
   def xml_input(%Yex.XmlTextPrelim{} = p), do: {:prelim, :xml_text, p}
-  def xml_input(%Yex.XmlElementPrelim{tag: tag} = p), do: {:prelim, {:xml_element, tag}, p}
+
+  def xml_input(%Yex.XmlElementPrelim{tag: tag} = p),
+    do: {:prelim, {:xml_element, Types.prelim_name!(tag)}, p}
+
   def xml_input(%Yex.XmlFragmentPrelim{} = p), do: {:prelim, :xml_fragment, p}
-  def xml_input(_), do: raise(ArgumentError, "argument error")
+  def xml_input(_), do: :erlang.error(:invalid_variant)
 
   def fill_text(s, bid, %Yex.XmlTextPrelim{delta: delta, attributes: attrs}) do
     s =
-      Enum.reduce(attrs || %{}, s, fn {k, v}, s -> Types.map_set(s, bid, k, Types.to_input(v)) end)
+      fill_attributes(s, bid, attrs || %{})
 
-    Text.apply_delta(s, bid, delta || [])
+    Text.fill(s, bid, delta || [])
   end
 
   def fill_element(s, bid, %Yex.XmlElementPrelim{attributes: attrs, children: children}) do
     s =
-      Enum.reduce(attrs || %{}, s, fn {k, v}, s -> Types.map_set(s, bid, k, Types.to_input(v)) end)
+      fill_attributes(s, bid, attrs || %{})
 
     push_children(s, bid, children || [])
   end
@@ -26,6 +29,17 @@ defmodule Yex.Pure.Xml do
   def fill_fragment(s, bid, %Yex.XmlFragmentPrelim{children: children}) do
     push_children(s, bid, children || [])
   end
+
+  defp fill_attributes(s, bid, attrs) when is_map(attrs) do
+    Enum.reduce(attrs, s, fn {k, v}, s ->
+      Types.map_set(s, bid, Types.prelim_name!(k), Types.to_input(v))
+    end)
+  end
+
+  defp fill_attributes(_s, _bid, _attrs), do: :erlang.error(:invalid_variant)
+
+  defp push_children(_s, _bid, children) when not is_list(children),
+    do: :erlang.error(:invalid_variant)
 
   defp push_children(s, bid, children) do
     Enum.reduce(children, s, fn c, s ->

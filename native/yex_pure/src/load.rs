@@ -253,8 +253,8 @@ fn read_id(r: &mut Reader) -> R<Id> {
     Ok((r.var_uint()?, r.var_uint()?))
 }
 
-fn bytes(r: &mut Reader) -> R<Vec<u8>> {
-    let (o, l) = r.var_bytes()?;
+fn text(r: &mut Reader) -> R<Vec<u8>> {
+    let (o, l) = r.text()?;
     Ok(r.buf[o..o + l].to_vec())
 }
 
@@ -294,7 +294,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                     let cant_copy = info & 0xC0 == 0;
                     let parent = if cant_copy {
                         if r.var_uint()? == 1 {
-                            DParent::Root(bytes(&mut r)?)
+                            DParent::Root(text(&mut r)?)
                         } else {
                             DParent::Id(read_id(&mut r)?)
                         }
@@ -302,7 +302,7 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                         DParent::None
                     };
                     let ps = if cant_copy && info & 0x20 != 0 {
-                        Some(Rc::from(bytes(&mut r)?))
+                        Some(Rc::from(text(&mut r)?))
                     } else {
                         None
                     };
@@ -465,8 +465,8 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                                 }
                                 4 => atoms::xml_fragment(),
                                 6 => atoms::xml_text(),
-                                7 => return Err(Fallback),
-                                _ => atoms::undefined(),
+                                // weak links, and what is unknown
+                                _ => return Err(Fallback),
                             };
                             (C::Type(kind.encode(env), nil), 1)
                         }
@@ -550,12 +550,8 @@ fn read_content<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, cref: u8) ->
             )
         }
         4 => {
-            let (o, l) = r.var_bytes()?;
-            let s = &r.buf[o..o + l];
-            if std::str::from_utf8(s).is_err() {
-                return Err(Fallback);
-            }
-            (C::Str(S::Src(o, l)), utf16_len(s))
+            let (o, l) = r.text()?;
+            (C::Str(S::Src(o, l)), utf16_len(&r.buf[o..o + l]))
         }
         5 => {
             let (o, l) = r.var_bytes()?;
@@ -563,7 +559,7 @@ fn read_content<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, cref: u8) ->
             (C::Other(tag(atoms::embed(), &[v])), 1)
         }
         6 => {
-            let (ko, kl) = r.var_bytes()?;
+            let (ko, kl) = r.text()?;
             let (vo, vl) = r.var_bytes()?;
             let v = json::decode(env, &r.buf[vo..vo + vl])?;
             (
@@ -578,7 +574,7 @@ fn read_content<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, cref: u8) ->
                 1 => atoms::map(),
                 2 => atoms::text(),
                 3 | 5 => {
-                    let (o, l) = r.var_bytes()?;
+                    let (o, l) = r.text()?;
                     return Ok((
                         C::Type(xml_kind(tref).encode(env), any::sub(env, bin, o, l)?),
                         1,
@@ -586,8 +582,8 @@ fn read_content<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, cref: u8) ->
                 }
                 4 => atoms::xml_fragment(),
                 6 => atoms::xml_text(),
-                7 => return Err(Fallback),
-                _ => atoms::undefined(),
+                // weak links, and what is unknown
+                _ => return Err(Fallback),
             };
             (C::Type(kind.encode(env), nil), 1)
         }

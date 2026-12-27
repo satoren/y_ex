@@ -308,4 +308,51 @@ defmodule Yex.EventBufferTest do
   test "rejects a buffer that is not one" do
     assert_raise ArgumentError, fn -> Doc.monitor_update(Doc.new(), buffer: :nope) end
   end
+
+  test "gives every event once, in order, while other processes add them" do
+    buffer = EventBuffer.new()
+    parent = self()
+
+    tasks =
+      for id <- 1..4 do
+        {:ok, awareness} = Awareness.new(Doc.with_options(%Doc.Options{client_id: id}))
+        Awareness.monitor_update(awareness, buffer: buffer, metadata: id)
+
+        Task.async(fn ->
+          for n <- 1..2_000, do: Awareness.set_local_state(awareness, %{"n" => n})
+          send(parent, :added)
+        end)
+      end
+
+    taken = take_while_running(buffer, length(tasks), [])
+    Task.await_many(tasks)
+    events = Enum.concat(Enum.reverse(taken, [EventBuffer.take(buffer)]))
+
+    per_client = Enum.frequencies_by(events, fn {_kind, _summary, _origin, id} -> id end)
+    assert per_client == %{1 => 2_000, 2 => 2_000, 3 => 2_000, 4 => 2_000}
+
+    for id <- 1..4 do
+      # a client is added once, first, and then only updated
+      assert [%{added: [^id]} | rest] = for({_, summary, _, ^id} <- events, do: summary)
+      assert Enum.all?(rest, &match?(%{added: [], updated: [^id]}, &1))
+    end
+  end
+
+  defp take_while_running(_buffer, 0, taken), do: taken
+
+  defp take_while_running(buffer, running, taken) do
+    taken = [EventBuffer.take(buffer) | taken]
+
+    receive do
+      :added -> take_while_running(buffer, running - 1, taken)
+    after
+      0 -> take_while_running(buffer, running, taken)
+    end
+  end
+
+  test "size, take and clear refuse what is no buffer" do
+    for fun <- [&EventBuffer.size/1, &EventBuffer.take/1, &EventBuffer.clear/1] do
+      assert_raise FunctionClauseError, fn -> fun.(:nope) end
+    end
+  end
 end

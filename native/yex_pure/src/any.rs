@@ -46,7 +46,7 @@ fn read_nested<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, depth: u32) -
         121 => atoms::false_().encode(env),
         120 => atoms::true_().encode(env),
         119 => {
-            let (o, l) = r.var_bytes()?;
+            let (o, l) = r.text()?;
             sub(env, bin, o, l)?
         }
         118 => {
@@ -55,7 +55,7 @@ fn read_nested<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, depth: u32) -
             let mut raw_keys: Vec<(usize, usize)> = Vec::with_capacity(n.min(1024));
             let mut vals: Vec<Term<'a>> = Vec::with_capacity(n.min(1024));
             for _ in 0..n {
-                let (o, l) = r.var_bytes()?;
+                let (o, l) = r.text()?;
                 let v = read_nested(env, bin, r, depth + 1)?;
                 // the first occurrence of a key wins, as in the Elixir decoder
                 let kb = &r.buf[o..o + l];

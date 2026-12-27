@@ -61,7 +61,7 @@ defmodule Yex.Pure.Update do
   defp read_parent(r, _info) do
     case Lib0.read_var_uint(r) do
       {1, r} ->
-        {name, r} = Lib0.read_var_string(r)
+        {name, r} = Lib0.read_text(r)
         {{:root, name}, r}
 
       {_, r} ->
@@ -84,7 +84,7 @@ defmodule Yex.Pure.Update do
         {origin, r} = if (info &&& 0x80) != 0, do: read_id(r), else: {nil, r}
         {right_origin, r} = if (info &&& 0x40) != 0, do: read_id(r), else: {nil, r}
         {parent, r} = read_parent(r, info)
-        {parent_sub, r} = if (info &&& 0xE0) == 0x20, do: Lib0.read_var_string(r), else: {nil, r}
+        {parent_sub, r} = if (info &&& 0xE0) == 0x20, do: Lib0.read_text(r), else: {nil, r}
         {content, len, r} = Content.decode(ref, r, nil)
 
         st = %{

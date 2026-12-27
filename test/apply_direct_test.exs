@@ -102,7 +102,7 @@ defmodule Yex.ApplyDirectTest do
     end
   end
 
-  test "a string with invalid UTF-8 is repaired as before" do
+  test "a string with invalid UTF-8 is an error, and changes nothing" do
     doc = Text.insert(LocalDoc.new(client_id: 5), LocalDoc.text("t"), 0, "ab")
     {:ok, base} = LocalDoc.encode_state_as_update(doc)
     sv = LocalDoc.encode_state_vector(doc)
@@ -113,7 +113,7 @@ defmodule Yex.ApplyDirectTest do
     assert bad != u
 
     {:ok, d0} = LocalDoc.apply_update(LocalDoc.new(), base)
-    {:ok, d} = LocalDoc.apply_update(d0, bad)
-    assert state(d) == state(general(d0, bad))
+    assert {:error, {:encoding_exception, reason}} = LocalDoc.apply_update(d0, bad)
+    assert reason =~ "invalid UTF-8"
   end
 end

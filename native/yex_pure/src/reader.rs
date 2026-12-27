@@ -61,6 +61,15 @@ impl<'b> Reader<'b> {
 
     /// A length prefixed byte string, as (offset, length) into the buffer.
     #[inline]
+    /// Like `var_bytes` for what must be UTF-8 (`Lib0.read_text/1`).
+    pub fn text(&mut self) -> R<(usize, usize)> {
+        let (o, l) = self.var_bytes()?;
+        match std::str::from_utf8(&self.buf[o..o + l]) {
+            Ok(_) => Ok((o, l)),
+            Err(_) => Err(Fallback),
+        }
+    }
+
     pub fn var_bytes(&mut self) -> R<(usize, usize)> {
         let len = self.var_uint()?;
         let len = usize::try_from(len).map_err(|_| Fallback)?;

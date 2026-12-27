@@ -161,10 +161,6 @@ defmodule Yex.Pure.Content do
   # code units, so these walk the UTF-8 bytes by their lead byte: 1-3 byte
   # sequences are one unit, 4 byte sequences (astral characters) are two.
 
-  @doc "Internal form of a string from outside: valid UTF-8."
-  def internal(s) when is_binary(s),
-    do: if(String.valid?(s), do: s, else: String.replace_invalid(s))
-
   @doc "UTF-16 length of a UTF-8 string."
   def len16(s), do: len16(s, 0)
 
@@ -174,19 +170,10 @@ defmodule Yex.Pure.Content do
   defp len16(<<_, _, _, _, rest::binary>>, n), do: len16(rest, n + 2)
   defp len16(_, n), do: n
 
-  @doc "A decoded string content and its length: `{content, len}` (invalid UTF-8 repaired)."
-  def string_content(s) do
-    case valid_len16(s, 0) do
-      :invalid ->
-        s = internal(s)
-        {{:string, s}, len16(s)}
+  @doc "A decoded string content and its length: `{content, len}`. One pass checks the UTF-8 and counts."
+  def string_content(s), do: {{:string, s}, valid_len16(s, 0)}
 
-      n ->
-        {{:string, s}, n}
-    end
-  end
-
-  # UTF-16 length of a valid UTF-8 string, :invalid otherwise (same rules as String.valid?/1)
+  # UTF-16 length of a valid UTF-8 string, throws otherwise (same rules as String.valid?/1)
   defp valid_len16(<<c, rest::binary>>, n) when c < 0x80, do: valid_len16(rest, n + 1)
 
   defp valid_len16(<<c, c2, rest::binary>>, n)
@@ -218,7 +205,7 @@ defmodule Yex.Pure.Content do
        do: valid_len16(rest, n + 2)
 
   defp valid_len16(<<>>, n), do: n
-  defp valid_len16(_, _n), do: :invalid
+  defp valid_len16(_, _n), do: throw(:invalid_utf8)
 
   @doc "Byte offset of UTF-16 offset `n`: {:ok, byte} or {:mid, byte of the astral char it splits}."
   def byte_at16(s, n), do: byte_at16(s, n, 0)
@@ -308,8 +295,9 @@ defmodule Yex.Pure.Content do
 
   def encode({:binary, b}), do: Lib0.var_buf(b)
   def encode({:string, s}), do: Lib0.var_string(s)
-  def encode({:embed, e}), do: Lib0.var_string(json_encode(e))
-  def encode({:format, k, v}), do: [Lib0.var_string(k), Lib0.var_string(json_encode(v))]
+  # (JSON has no undefined, which peers take only in a ContentJSON)
+  def encode({:embed, e}), do: Lib0.var_string(embed_json(e))
+  def encode({:format, k, v}), do: [Lib0.var_string(k), Lib0.var_string(embed_json(v))]
   def encode({:type, kind, tag}), do: encode_type_ref(kind, tag)
   def encode({:any, l}), do: [Lib0.var_uint(length(l)), Enum.map(l, &Lib0.any/1)]
   def encode({:any_chunks, _, n} = c), do: [Lib0.var_uint(n), Enum.map(values(c), &Lib0.any/1)]
@@ -345,7 +333,7 @@ defmodule Yex.Pure.Content do
 
     {l, rest} =
       Lib0.read_n(rest, n, fn b ->
-        {s, r} = Lib0.read_var_string(b)
+        {s, r} = Lib0.read_text(b)
         {if(s == "undefined", do: :undefined, else: json_decode(s)), r}
       end)
 
@@ -359,37 +347,29 @@ defmodule Yex.Pure.Content do
 
   def decode(4, bin, _) do
     {s, rest} = Lib0.read_var_string(bin)
-
-    # one pass checks the UTF-8 and counts UTF-16 units; invalid strings are repaired
-    case valid_len16(s, 0) do
-      :invalid ->
-        s = internal(s)
-        {{:string, s}, len16(s), rest}
-
-      n ->
-        {{:string, s}, n, rest}
-    end
+    {content, len} = string_content(s)
+    {content, len, rest}
   end
 
   def decode(5, bin, _) do
-    {s, rest} = Lib0.read_var_string(bin)
+    {s, rest} = Lib0.read_text(bin)
     {{:embed, json_decode(s)}, 1, rest}
   end
 
   def decode(6, bin, _) do
-    {k, rest} = Lib0.read_var_string(bin)
-    {v, rest} = Lib0.read_var_string(rest)
+    {k, rest} = Lib0.read_text(bin)
+    {v, rest} = Lib0.read_text(rest)
     {{:format, k, json_decode(v)}, 1, rest}
   end
 
   def decode(7, bin, _) do
     {r, rest} = Lib0.read_var_uint(bin)
-    kind = Map.get(@type_refs_rev, r, :undefined)
+    kind = Map.get(@type_refs_rev, r) || throw(:unexpected_value)
 
     case kind do
       # with the tag or the hook's name
       k when k in [:xml_element, :xml_hook] ->
-        {tag, rest} = Lib0.read_var_string(rest)
+        {tag, rest} = Lib0.read_text(rest)
         {{:type, k, tag}, 1, rest}
 
       :weak_link ->
@@ -408,7 +388,7 @@ defmodule Yex.Pure.Content do
   end
 
   def decode(9, bin, _) do
-    {guid, rest} = Lib0.read_var_string(bin)
+    {guid, rest} = Lib0.read_text(bin)
     {opts, rest} = Lib0.read_any(rest)
     {{:doc, guid, opts}, 1, rest}
   end
@@ -424,6 +404,9 @@ defmodule Yex.Pure.Content do
   end
 
   # ---- JSON for ContentJSON/Embed/Format ----
+  defp embed_json(:undefined), do: "null"
+  defp embed_json(v), do: json_encode(v)
+
   def json_encode(:undefined), do: "undefined"
   def json_encode(v), do: Yex.Pure.Json.encode!(to_json_term(v))
 
@@ -446,9 +429,10 @@ defmodule Yex.Pure.Content do
   end
 
   defp parse_json(s) do
-    Yex.Pure.Json.decode!(s)
-  rescue
-    _ -> nil
+    case Yex.Pure.Json.parse(s) do
+      {:ok, v} -> v
+      :error -> throw(:invalid_json)
+    end
   end
 
   defp too_deep?(v, 0), do: is_list(v) or is_map(v)

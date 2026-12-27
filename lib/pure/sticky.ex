@@ -283,7 +283,7 @@ defmodule Yex.Pure.Sticky do
       case tag do
         0 -> read_id(r, :relative)
         2 -> read_id(r, :nested)
-        1 -> (fn {n, r} -> {{:root, n}, r} end).(Lib0.read_var_string(r))
+        1 -> (fn {n, r} -> {{:root, n}, r} end).(Lib0.read_text(r))
         _ -> throw(:unexpected_value)
       end
 

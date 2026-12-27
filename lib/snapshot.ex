@@ -15,7 +15,7 @@ defmodule Yex.Snapshot do
   `equal?/2` rather than reading it, since a struct kept from an older y_ex may hold them
   in a different order.
 
-  Arrays, maps and XML elements have no snapshot readers (yrs has none); restore the state
+  Arrays, maps and XML elements have no snapshot readers; restore the state
   with `create_doc/3` and read it there.
   """
 

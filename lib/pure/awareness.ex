@@ -3,7 +3,7 @@ defmodule Yex.Pure.Awareness do
   # Port of yrs sync::Awareness. One process per awareness instance; like a document's (see
   # `Yex.Pure.DocProc`) it stops when its last handle is garbage collected.
   use GenServer
-  alias Yex.Pure.{DocProc, Guard, Lib0, Types}
+  alias Yex.Pure.{DocProc, Guard, Json, Lib0, Types}
 
   @doc "Starts the process; returns the reference of its handles."
   def start(client_id, doc) do
@@ -149,17 +149,21 @@ defmodule Yex.Pure.Awareness do
   def decode_update(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
 
-    {entries, rest} =
-      Lib0.read_n(rest, n, fn b ->
-        {id, b} = Lib0.read_var_uint(b)
-        if id > 9_007_199_254_740_991, do: throw(:invalid_client_id)
-        {clock, b} = Lib0.read_var_uint(b)
-        {json, b} = Lib0.read_var_string(b)
-        {{id, clock, json}, b}
-      end)
-
-    if rest != <<>>, do: throw(:trailing_bytes)
+    {entries, _rest} = Lib0.read_n(rest, n, &decode_entry/1)
     entries
+  end
+
+  # a state that is no JSON is refused, as by Yjs: other clients could not read it either
+  defp decode_entry(bin) do
+    {id, rest} = Lib0.read_var_uint(bin)
+    if id > 9_007_199_254_740_991, do: throw(:invalid_client_id)
+    {clock, rest} = Lib0.read_var_uint(rest)
+    {json, rest} = Lib0.read_var_string(rest)
+
+    unless Json.valid?(json),
+      do: throw(if String.valid?(json), do: :invalid_json, else: :invalid_utf8)
+
+    {{id, clock, json}, rest}
   end
 
   def apply_update(st, entries, origin) do
@@ -228,12 +232,12 @@ defmodule Yex.Pure.Awareness do
     end
   end
 
-  def decode_json(s), do: Yex.Pure.Json.decode!(s) |> from_json()
-  defp from_json(l) when is_list(l), do: Enum.map(l, &from_json/1)
-  defp from_json(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, from_json(v)} end)
-  defp from_json(v), do: v
+  def decode_json(s) do
+    {:ok, value} = Json.parse(s)
+    value
+  end
 
-  def encode_json(v), do: Yex.Pure.Json.encode!(to_json(v))
+  def encode_json(v), do: Json.encode!(to_json(v))
   defp to_json({:buffer, b}), do: :binary.bin_to_list(b)
   defp to_json(:undefined), do: nil
   defp to_json(l) when is_list(l), do: Enum.map(l, &to_json/1)

@@ -146,6 +146,7 @@ defmodule Yex.Pure.JsonPath do
 
   # ------------------------------------------------------------------ evaluation
 
+  def eval(_s, _doc, []), do: []
   def eval(s, doc, tokens), do: run(s, doc, List.to_tuple(tokens), 0, :root, false)
 
   defp run(_s, _doc, toks, i, cur, _desc) when i == tuple_size(toks), do: [cur]

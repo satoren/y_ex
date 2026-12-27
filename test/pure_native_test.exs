@@ -720,11 +720,34 @@ defmodule Yex.Pure.NativeTest do
 
     assert Native.decode_v1(<<255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255>>) ==
              :fallback
+  end
 
-    # invalid UTF-8 in a string content is repaired by the Elixir decoder
-    bad = <<1, 1, 1, 0, 4, 1, 1, ?t, 2, 0xFF, 0xFE, 0>>
-    assert Native.decode_v1(bad) == :fallback
-    assert {_, _, _} = Update.decode(bad)
+  # (test/invalid_text_test.exs checks the errors the Elixir code then gives)
+  test "updates with text that is no UTF-8, JSON that is none or an unknown type fall back" do
+    in_root = fn info, content -> <<1, 1, 1, 0, info, 1, 1, ?a, content::binary, 0>> end
+
+    for {good, bad} <- [
+          # the root's name, the key of a map entry
+          {<<1, 1, 1, 0, 4, 1, 1, ?a, 1, ?x, 0>>, <<1, 1, 1, 0, 4, 1, 1, 0xFF, 1, ?x, 0>>},
+          {in_root.(0x28, <<1, ?k, 1, 126>>), in_root.(0x28, <<1, 0xFF, 1, 126>>)},
+          # text, JSON, embed, format
+          {in_root.(4, <<1, ?x>>), in_root.(4, <<1, 0xFF>>)},
+          {in_root.(2, <<1, 9, "undefined">>), in_root.(2, <<1, 3, ?", 0xFF, ?">>)},
+          {in_root.(5, <<4, "null">>), in_root.(5, <<9, "undefined">>)},
+          {in_root.(6, <<1, ?b, 4, "true">>), in_root.(6, <<1, 0xFF, 4, "true">>)},
+          {in_root.(6, <<1, ?b, 1, ?1>>), in_root.(6, <<1, ?b, 2, "tr">>)},
+          # tag, unknown type
+          {in_root.(7, <<3, 1, ?p>>), in_root.(7, <<3, 1, 0xFF>>)},
+          {in_root.(7, <<6>>), in_root.(7, <<8>>)},
+          # values: a string, a key
+          {in_root.(8, <<1, 119, 1, ?x>>), in_root.(8, <<1, 119, 1, 0xFF>>)},
+          {in_root.(8, <<1, 118, 1, 1, ?k, 126>>), in_root.(8, <<1, 118, 1, 1, 0xFF, 126>>)}
+        ] do
+      assert {:ok, _} = Native.decode_v1(good)
+      assert {:ok, _} = Update.load_into_empty(%Store{client_id: 9}, good)
+      assert Native.decode_v1(bad) == :fallback
+      assert Update.load_into_empty(%Store{client_id: 9}, bad) == :fallback
+    end
   end
 
   test "delete sets encode like the Elixir encoders" do
@@ -752,10 +775,17 @@ defmodule Yex.Pure.NativeTest do
       assert_same_decoding(update)
     end
 
-    for json <- [~s("\\ud800"), "1e400", "[1,]", "undefined", "12345678901234567890"] do
+    # (half of a surrogate pair, an integer past 64 bits)
+    for json <- [~s("\\ud800"), "12345678901234567890"] do
       update = format_update(json)
       assert Native.decode_v1(update) == :fallback
       assert {_, _, _} = Update.decode(update)
+    end
+
+    for json <- ["1e400", "[1,]", "undefined"] do
+      update = format_update(json)
+      assert Native.decode_v1(update) == :fallback
+      assert catch_throw(Update.decode(update)) == :invalid_json
     end
   end
 

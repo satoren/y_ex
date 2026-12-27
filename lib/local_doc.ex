@@ -119,6 +119,8 @@ defmodule Yex.LocalDoc do
     unless is_integer(client_id) and client_id >= 0 and client_id <= @max_client_id,
       do: raise(ArgumentError, "client id must be in 0..#{@max_client_id}")
 
+    check_options!(opts)
+
     %__MODULE__{
       store: %Store{
         client_id: client_id,
@@ -131,6 +133,24 @@ defmodule Yex.LocalDoc do
       }
     }
   end
+
+  defp check_options!(opts) do
+    for {name, value} <- opts, not valid_option?(name, value) do
+      raise ArgumentError,
+            "invalid value for the document option #{inspect(name)}: #{inspect(value)}"
+    end
+  end
+
+  defp valid_option?(name, value) when name in [:skip_gc, :auto_load, :should_load],
+    do: is_boolean(value)
+
+  defp valid_option?(:offset_kind, value), do: value in [:bytes, :utf16]
+  defp valid_option?(:collection_id, nil), do: true
+
+  defp valid_option?(name, value) when name in [:guid, :collection_id],
+    do: is_binary(value) and String.valid?(value)
+
+  defp valid_option?(_name, _value), do: true
 
   # a guid only has to be unique, not secret: :rand is several times cheaper than :crypto
   defp uuid do
@@ -223,19 +243,19 @@ defmodule Yex.LocalDoc do
 
   @doc "The root text `name`."
   @spec text(String.t()) :: Text.t()
-  def text(name) when is_binary(name), do: %Text{id: {:root, name}}
+  def text(name) when is_binary(name), do: %Text{id: {:root, Types.name!(name)}}
 
   @doc "The root array `name`."
   @spec array(String.t()) :: Array.t()
-  def array(name) when is_binary(name), do: %Array{id: {:root, name}}
+  def array(name) when is_binary(name), do: %Array{id: {:root, Types.name!(name)}}
 
   @doc "The root map `name`."
   @spec map(String.t()) :: Map.t()
-  def map(name) when is_binary(name), do: %Map{id: {:root, name}}
+  def map(name) when is_binary(name), do: %Map{id: {:root, Types.name!(name)}}
 
   @doc "The root XML fragment `name`."
   @spec xml_fragment(String.t()) :: XmlFragment.t()
-  def xml_fragment(name) when is_binary(name), do: %XmlFragment{id: {:root, name}}
+  def xml_fragment(name) when is_binary(name), do: %XmlFragment{id: {:root, Types.name!(name)}}
 
   @doc """
   Finds the shared type a `t:Yex.SharedType.branch_id/0` names (the `id` of a shared type
@@ -303,8 +323,8 @@ defmodule Yex.LocalDoc do
   end
 
   defp decode_sv(nil, _), do: {:ok, %{}}
-  defp decode_sv(bin, :v1), do: Decode.guard(fn -> {:ok, elem(Update.decode_sv(bin), 0)} end)
-  defp decode_sv(bin, :v2), do: Decode.guard(fn -> {:ok, UpdateV2.decode_sv_framed(bin)} end)
+  defp decode_sv(bin, :v1), do: Decode.guard(bin, fn -> {:ok, elem(Update.decode_sv(bin), 0)} end)
+  defp decode_sv(bin, :v2), do: Decode.guard(bin, fn -> {:ok, UpdateV2.decode_sv_framed(bin)} end)
 
   @doc false
   # Encodes the delete set once for the updates that follow, see `Yex.Pure.Update.ds_bin/2`.
@@ -321,7 +341,7 @@ defmodule Yex.LocalDoc do
   end
 
   defp integrate_update(%__MODULE__{} = doc, update, version) do
-    Decode.guard(fn ->
+    Decode.guard(update, fn ->
       {:ok,
        Ops.write(doc, fn s ->
          s = %{s | txn: %{s.txn | local: false}}

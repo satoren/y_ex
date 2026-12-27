@@ -5,7 +5,7 @@ defmodule Yex.MixProject do
   @repo "https://github.com/satoren/y_ex"
 
   @description """
-  Elixir wrapper for Yjs
+  Yjs for Elixir
   """
 
   def project do
@@ -121,6 +121,7 @@ defmodule Yex.MixProject do
 
   def application do
     [
+      mod: {Yex.Application, []},
       extra_applications: [:logger, :crypto]
     ]
   end

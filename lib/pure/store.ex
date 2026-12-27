@@ -952,7 +952,7 @@ defmodule Yex.Pure.Store do
     bid = {:item, id}
 
     case branch(s, bid) do
-      nil -> put_branch(s, bid, new_branch(kind, tag, id))
+      nil -> s |> put_branch(bid, new_branch(kind, tag, id)) |> note_weak(kind, bid)
       _ -> s
     end
   end
@@ -984,6 +984,12 @@ defmodule Yex.Pure.Store do
   end
 
   defp integrate_content(s, _), do: s
+
+  @doc "Keeps the ids of the weak links in extra :weak, for the events about what they refer to."
+  def note_weak(s, :weak_link, bid),
+    do: %{s | extra: Map.update(s.extra, :weak, [bid], &[bid | &1])}
+
+  def note_weak(s, _kind, _bid), do: s
 
   @doc "Notes that some type of the document has held formats (`fmt` of its branch)."
   def note_formats(%{extra: %{fmt: true}} = s), do: s

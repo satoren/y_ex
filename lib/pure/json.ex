@@ -3,6 +3,90 @@ defmodule Yex.Pure.Json do
   # Elixir's JSON module arrived in 1.18. On older versions a small encoder/decoder with
   # the same output stands in, so the pure backend still needs no dependencies.
 
+  @doc """
+  Decodes JSON a peer wrote. JavaScript writes half of a surrogate pair as an escape, which is
+  no UTF-8: it becomes U+FFFD, as where Yjs splits a string there. An integer that takes more
+  than 64 bits, which an update cannot hold, becomes a float, as all numbers are there.
+  """
+  def parse(bin) do
+    with :error <- try_decode(bin) do
+      case replace_lone_surrogates(bin) do
+        ^bin -> :error
+        bin -> try_decode(bin)
+      end
+    end
+  end
+
+  @doc """
+  Whether `parse/1` can read `bin`. Every awareness message is asked about: the plain JSON
+  they are made of is checked without building the value, and anything else is parsed.
+  """
+  def valid?(bin), do: plain_value(bin, []) or parse(bin) != :error
+
+  # `open` holds the arrays and objects around: what follows a value depends on the last one
+  defp plain_value(<<?", r::binary>>, open), do: plain_string(r, open)
+  defp plain_value(<<?{, ?", r::binary>>, open), do: plain_string(r, [:key | open])
+  defp plain_value(<<"{}", r::binary>>, open), do: plain_next(r, open)
+  defp plain_value(<<"[]", r::binary>>, open), do: plain_next(r, open)
+  defp plain_value(<<?[, r::binary>>, open), do: plain_value(r, [:array | open])
+  defp plain_value(<<?0, r::binary>>, open), do: plain_next(r, open)
+  defp plain_value(<<c, r::binary>>, open) when c in ?1..?9, do: plain_integer(r, open, 17)
+  defp plain_value(<<"null", r::binary>>, open), do: plain_next(r, open)
+  defp plain_value(<<"true", r::binary>>, open), do: plain_next(r, open)
+  defp plain_value(<<"false", r::binary>>, open), do: plain_next(r, open)
+  defp plain_value(_, _open), do: false
+
+  # `left`: more digits than that may be out of range
+  defp plain_integer(<<c, r::binary>>, open, left) when c in ?0..?9 and left > 0,
+    do: plain_integer(r, open, left - 1)
+
+  defp plain_integer(r, open, _left), do: plain_next(r, open)
+
+  # printable ASCII without escapes
+  defp plain_string(<<?", ?:, r::binary>>, [:key | open]), do: plain_value(r, [:object | open])
+  defp plain_string(<<?", _::binary>>, [:key | _]), do: false
+  defp plain_string(<<?", r::binary>>, open), do: plain_next(r, open)
+
+  defp plain_string(<<c, r::binary>>, open) when c in 0x20..0x7E and c != ?\\,
+    do: plain_string(r, open)
+
+  defp plain_string(_, _open), do: false
+
+  # after a value
+  defp plain_next(<<?,, ?", r::binary>>, [:object | open]), do: plain_string(r, [:key | open])
+  defp plain_next(<<?}, r::binary>>, [:object | open]), do: plain_next(r, open)
+  defp plain_next(<<?,, r::binary>>, [:array | _] = open), do: plain_value(r, open)
+  defp plain_next(<<?], r::binary>>, [:array | open]), do: plain_next(r, open)
+  defp plain_next(rest, open), do: rest == "" and open == []
+
+  # (a number out of range raises)
+  defp try_decode(bin) do
+    case decode(bin) do
+      {:ok, value} -> {:ok, floats(value)}
+      {:error, _} -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  defp floats(n) when is_integer(n) and n not in -0x8000000000000000..0x7FFFFFFFFFFFFFFF,
+    do: n * 1.0
+
+  defp floats(l) when is_list(l), do: Enum.map(l, &floats/1)
+  defp floats(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, floats(v)} end)
+  defp floats(v), do: v
+
+  defp replace_lone_surrogates(bin) do
+    Regex.replace(
+      ~r/\\(?:u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|(u[dD][89a-fA-F][0-9a-fA-F]{2})|.)/s,
+      bin,
+      fn
+        escape, "" -> escape
+        _lone, _ -> "\\ufffd"
+      end
+    )
+  end
+
   if Code.ensure_loaded?(JSON) do
     def encode!(term), do: JSON.encode!(term)
     def decode(bin), do: JSON.decode(bin)
@@ -18,6 +102,7 @@ defmodule Yex.Pure.Json do
     end
 
     def decode(bin) when is_binary(bin) do
+      unless String.valid?(bin), do: throw({:json, :invalid_utf8})
       {v, rest} = value(ws(bin))
 
       case ws(rest) do
@@ -140,8 +225,10 @@ defmodule Yex.Pure.Json do
     end
 
     defp string(<<?\\, ?u, h::binary-4, r::binary>>, acc) do
-      case Integer.parse(h, 16) do
-        {cp, ""} when cp not in 0xD800..0xDFFF -> string(r, [<<cp::utf8>> | acc])
+      with true <- h =~ ~r/\A[0-9a-fA-F]{4}\z/,
+           cp when cp not in 0xD800..0xDFFF <- String.to_integer(h, 16) do
+        string(r, [<<cp::utf8>> | acc])
+      else
         _ -> throw({:json, :invalid_escape})
       end
     end
@@ -154,16 +241,12 @@ defmodule Yex.Pure.Json do
     defp number(b) do
       {num, r} = take_number(b, [])
 
-      if String.contains?(num, [".", "e", "E"]) do
-        case Float.parse(num) do
-          {f, ""} -> {f, r}
-          _ -> throw({:json, :invalid_number})
-        end
-      else
-        case Integer.parse(num) do
-          {i, ""} -> {i, r}
-          _ -> throw({:json, :invalid_number})
-        end
+      case Regex.run(~r/\A(-?(?:0|[1-9][0-9]*))(\.[0-9]+)?([eE][+-]?[0-9]+)?\z/, num) do
+        nil -> throw({:json, :invalid_number})
+        [_, _] -> {String.to_integer(num), r}
+        # (`1e5` is no float to Elixir)
+        [_, int, "", exponent] -> {String.to_float(int <> ".0" <> exponent), r}
+        _ -> {String.to_float(num), r}
       end
     end
 

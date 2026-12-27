@@ -7,7 +7,10 @@
 [![hex.pm license](https://img.shields.io/hexpm/l/y_ex.svg)](https://github.com/satoren/y_ex/blob/main/LICENSE)
 [![Last Updated](https://img.shields.io/github/last-commit/satoren/y_ex.svg)](https://github.com/satoren/y_ex/commits/main)
 
-[Yjs](https://yjs.dev/) port for Elixir using [y-crdt](https://github.com/y-crdt/y-crdt)
+[Yjs](https://yjs.dev/) port for Elixir, written in Elixir
+
+Documents, updates (v1 and v2) and awareness messages are exchangeable with Yjs and
+[yrs](https://github.com/y-crdt/y-crdt).
 
 
 A demo using the phoenix framework can be found [here](https://github.com/satoren/y-phoenix-channel).
@@ -22,6 +25,11 @@ def deps do
 end
 ```
 
+
+No Rust is needed. With Rust 1.91 or later at hand and `{:rustler, "~> 0.38"}` among the
+dependencies, a small native library is built that notices at once when a document is garbage
+collected; without it that takes up to about a second. `config :y_ex, native_guard: false`
+leaves it out.
 
 ## Feature parity
 

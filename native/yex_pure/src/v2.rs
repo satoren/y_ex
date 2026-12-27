@@ -473,8 +473,8 @@ fn read_content<'a>(d: &mut Dec<'a, '_>, cref: u8) -> R<(Term<'a>, u64)> {
                 }
                 4 => atoms::xml_fragment(),
                 6 => atoms::xml_text(),
-                7 => return Err(Fallback),
-                _ => atoms::undefined(),
+                // weak links, and what is unknown
+                _ => return Err(Fallback),
             };
             (tag(env, atoms::type_(), &[kind.encode(env), nil]), 1)
         }

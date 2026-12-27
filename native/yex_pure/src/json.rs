@@ -275,6 +275,11 @@ pub fn bytes_term<'a>(env: Env<'a>, b: &[u8]) -> R<Term<'a>> {
 
 // ------------------------------------------------------------------ encoding
 
+/// `Content.embed_json/1`: only a ContentJSON may hold `undefined`, which is null here.
+pub fn encode_value(out: &mut Vec<u8>, t: Term) -> R<()> {
+    encode(out, t, 0)
+}
+
 /// `Content.json_encode/1`.
 pub fn encode_top(out: &mut Vec<u8>, t: Term) -> R<()> {
     if t == atoms::undefined().encode(t.get_env()) {

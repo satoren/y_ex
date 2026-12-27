@@ -133,7 +133,7 @@ fn read_struct<'a>(
             let cant_copy = info & 0xC0 == 0;
             let parent = if cant_copy {
                 if r.var_uint()? == 1 {
-                    let (o, l) = r.var_bytes()?;
+                    let (o, l) = r.text()?;
                     make_tuple(env, &[atoms::root().encode(env), sub(env, bin, o, l)?])
                 } else {
                     let pid = read_id(env, r)?;
@@ -143,7 +143,7 @@ fn read_struct<'a>(
                 nil
             };
             let parent_sub = if cant_copy && info & 0x20 != 0 {
-                let (o, l) = r.var_bytes()?;
+                let (o, l) = r.text()?;
                 sub(env, bin, o, l)?
             } else {
                 nil
@@ -198,15 +198,10 @@ fn read_content<'a>(
             (tag(env, atoms::binary(), &[sub(env, bin, o, l)?]), 1)
         }
         4 => {
-            let (o, l) = r.var_bytes()?;
-            let s = &r.buf[o..o + l];
-            // invalid UTF-8 is repaired by the Elixir decoder
-            if std::str::from_utf8(s).is_err() {
-                return Err(Fallback);
-            }
+            let (o, l) = r.text()?;
             (
                 tag(env, atoms::string(), &[sub(env, bin, o, l)?]),
-                utf16_len(s),
+                utf16_len(&r.buf[o..o + l]),
             )
         }
         5 => {
@@ -215,7 +210,7 @@ fn read_content<'a>(
             (tag(env, atoms::embed(), &[v]), 1)
         }
         6 => {
-            let (ko, kl) = r.var_bytes()?;
+            let (ko, kl) = r.text()?;
             let (vo, vl) = r.var_bytes()?;
             let v = json::decode(env, &r.buf[vo..vo + vl])?;
             (tag(env, atoms::format(), &[sub(env, bin, ko, kl)?, v]), 1)
@@ -229,7 +224,7 @@ fn read_content<'a>(
                 2 => tag(env, atoms::type_(), &[atoms::text().encode(env), nil]),
                 // with the tag or the hook's name
                 3 | 5 => {
-                    let (o, l) = r.var_bytes()?;
+                    let (o, l) = r.text()?;
                     let k = xml_kind(tref).encode(env);
                     tag(env, atoms::type_(), &[k, sub(env, bin, o, l)?])
                 }
@@ -239,9 +234,8 @@ fn read_content<'a>(
                     &[atoms::xml_fragment().encode(env), nil],
                 ),
                 6 => tag(env, atoms::type_(), &[atoms::xml_text().encode(env), nil]),
-                // weak links are validated by the Elixir decoder
-                7 => return Err(Fallback),
-                _ => tag(env, atoms::type_(), &[atoms::undefined().encode(env), nil]),
+                // weak links are validated by the Elixir decoder, the rest is unknown
+                _ => return Err(Fallback),
             };
             (t, 1)
         }
@@ -254,7 +248,7 @@ fn read_content<'a>(
             (tag(env, atoms::any(), &[items.encode(env)]), n)
         }
         9 => {
-            let (o, l) = r.var_bytes()?;
+            let (o, l) = r.text()?;
             let opts = any::read(env, bin, r)?;
             (tag(env, atoms::doc(), &[sub(env, bin, o, l)?, opts]), 1)
         }
