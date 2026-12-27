@@ -241,6 +241,10 @@ defmodule Yex.LocalSharedDocTest do
       end)
       |> Task.await()
 
+      # The server learns of the task's exit through its own monitor, which can arrive after
+      # Task.await/1 returns.
+      wait_until(fn -> map_size(:sys.get_state(pid).assigns.observers) == 1 end)
+
       {:ok, [message]} =
         SharedDoc.process_message_v1(
           pid,
