@@ -103,7 +103,10 @@ defmodule Yex.MixProject do
           ~r/^Yex\.LocalDoc\./,
           Yex.LocalAwareness,
           Yex.LocalSync,
-          Yex.LocalDocServer
+          Yex.LocalDocServer,
+          Yex.LocalDocServer.State,
+          Yex.LocalSharedDoc,
+          Yex.LocalSharedDoc.Persistence
         ],
         Errors: [Yex.DeletedSharedTypeError, Yex.TransactionAcqError]
       ]

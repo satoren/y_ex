@@ -58,8 +58,9 @@ defmodule Yex.LocalDoc do
 
   ## Sub documents
 
-  A sub document inside a LocalDoc is only its guid (`Yex.LocalDoc.Subdoc`): loading,
-  destroying and inserting sub documents need `Yex.Doc`.
+  A document only refers to its sub documents, by guid: put a `Yex.LocalDoc.Subdoc` in as
+  a value, and hold the content as another LocalDoc with that guid. See
+  `Yex.LocalDoc.Subdoc`.
   """
 
   alias Yex.LocalDoc.Snapshot, as: LocalSnapshot
@@ -190,7 +191,7 @@ defmodule Yex.LocalDoc do
   @doc "The sub documents in the document."
   @spec subdocs(t()) :: [Subdoc.t()]
   def subdocs(%__MODULE__{store: s}) do
-    for {_, e} <- Yex.Pure.Subdocs.active(s), do: Yex.Pure.Subdocs.wrapper(e)
+    for {_, {guid, opts}} <- Yex.Pure.Subdocs.active(s), do: Yex.Pure.Subdocs.value(guid, opts)
   end
 
   @doc false

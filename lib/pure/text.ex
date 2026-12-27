@@ -517,6 +517,8 @@ defmodule Yex.Pure.Text do
   def embed_input(v) do
     case Types.to_input(v) do
       {:any, a} -> {:embed, a}
+      # Yjs has no sub documents in a text either
+      {:doc, _, _} -> :erlang.error(:invalid_variant)
       other -> other
     end
   end

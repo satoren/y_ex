@@ -94,7 +94,7 @@ defmodule Yex.LocalCodecsTest do
             meta: fn -> Update.meta(bad) end,
             to_v2: fn -> Update.to_v2(bad) end
           ] do
-        assert {name, bad, {:error, {:encoding_exception, _}}} = {name, bad, call.()}
+        assert match?({:error, {:encoding_exception, _}}, call.()), inspect({name, bad})
       end
     end
 

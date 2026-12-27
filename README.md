@@ -36,7 +36,7 @@ doc = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "Hello")
 {:ok, update} = LocalDoc.encode_state_as_update(doc)
 ```
 
-`Yex.LocalAwareness`, `Yex.LocalSync` and `Yex.LocalDocServer` go with it.
+`Yex.LocalAwareness`, `Yex.LocalSync`, `Yex.LocalDocServer` and `Yex.LocalSharedDoc` go with it.
 
 **The next major version removes `Yex.Doc` and everything else that runs on yrs, and keeps
 `Yex.LocalDoc`.** [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md) shows

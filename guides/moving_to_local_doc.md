@@ -4,7 +4,8 @@ y_ex has two implementations of Yjs documents:
 
 - `Yex.Doc` with its shared types, `Yex.Awareness`, `Yex.UndoManager`, `Yex.DocServer` and
   `Yex.Sync.SharedDoc` run on [yrs](https://github.com/y-crdt/y-crdt), a native library.
-- `Yex.LocalDoc`, `Yex.LocalAwareness` and `Yex.LocalDocServer` are written in Elixir.
+- `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalDocServer` and `Yex.LocalSharedDoc` are
+  written in Elixir.
 
 **The next major version removes the first and keeps the second.** Until then both are
 there, `Yex.Doc` works as before, and nothing warns about using it.
@@ -28,7 +29,7 @@ a function that writes returns the new document, and the old one stays as it was
 - The document is the first argument of every function. A shared type such as `text` only
   names a place in it, so it can be a module attribute.
 - The document belongs to the process that holds it. To share one between processes, keep
-  it in a process of your own, such as a `Yex.LocalDocServer`.
+  it in a process, such as a `Yex.LocalSharedDoc` or a `Yex.LocalDocServer` of your own.
 - Nothing is sent when it changes. Compare the document before and after instead.
 - `insert`, `set` and the like return the document, not `:ok`.
 - Where yrs and Yjs differ, `Yex.LocalDoc` does what Yjs does. For example, an update that
@@ -90,6 +91,28 @@ the same prelims (`Yex.TextPrelim`, `Yex.MapPrelim`, ...). These have another na
 | `Yex.XmlElement.get_tag(e)` | `LocalDoc.XmlElement.tag(doc, e)` |
 | `Yex.XmlFragment.tree_walker(f)`, `query_selector_all(f, "p")` | `LocalDoc.XmlFragment.descendants(doc, f)`, `elements(doc, f, "p")` |
 
+## Sub documents
+
+A `Yex.Doc` inside another one is a live document. A `Yex.LocalDoc` holds a reference
+instead, a `Yex.LocalDoc.Subdoc` with the guid and options, and the content is another
+`Yex.LocalDoc` that you hold and sync by its guid. What is stored in the parent is the same.
+
+    iex> alias Yex.LocalDoc
+    iex> pages = LocalDoc.array("pages")
+    iex> page = LocalDoc.new()
+    iex> subdoc = %LocalDoc.Subdoc{guid: LocalDoc.guid(page), auto_load: true}
+    iex> parent = LocalDoc.Array.push(LocalDoc.new(), pages, subdoc)
+    iex> [found] = LocalDoc.subdocs(parent)
+    iex> found == subdoc
+    true
+
+| `Yex.Doc` | `Yex.LocalDoc` |
+|---|---|
+| inserting a `Yex.Doc` | inserting a `Yex.LocalDoc.Subdoc` with its guid |
+| `Yex.Doc.load(subdoc)` | `LocalDoc.new(guid: subdoc.guid)`, and start syncing it |
+| `Yex.Doc.destroy(subdoc)` | stop syncing it, and drop it |
+| `Yex.Doc.monitor_subdocs(doc)` | `LocalDoc.changes(old, new, type)`, or compare `LocalDoc.subdocs/1` of both |
+
 ## Observing changes
 
 Instead of `observe`, `observe_deep` and `Yex.Doc.monitor_update`, compare two states. The
@@ -141,6 +164,39 @@ clients notice nothing. The callbacks change:
 
 `accept_update/4` is new: it can refuse a client's update before it is applied.
 
+### SharedDoc
+
+`Yex.LocalSharedDoc` takes the place of `Yex.Sync.SharedDoc`. The start options, `observe/1`,
+`unobserve/1`, `start_sync/2`, `send_yjs_message/2` and the `{:yjs, message, server}` messages
+are the same, so channels only need the new module name. The document is a value inside the
+process, which changes this:
+
+| `Yex.Sync.SharedDoc` | `Yex.LocalSharedDoc` |
+|---|---|
+| `get_doc(server)`, then reading it | `read(server, fn doc -> ... end)`, which copies only the result; `get_doc(server)` copies the whole document |
+| `get_doc(server)`, then editing it | `update_doc(server, fn doc -> ... end)` |
+| `update_doc(server, fun)` keeps what `fun` changed before it failed | changes nothing when `fun` fails; `fun` returns the new document |
+
+A persistence module has to be adapted. Its behaviour is `Yex.LocalSharedDoc.Persistence`,
+and `bind/3` returns the loaded document together with the state for the other callbacks:
+
+    # Yex.Sync.SharedDoc
+    def bind(state, doc_name, doc) do
+      Yex.apply_update(doc, load(doc_name))
+      state
+    end
+
+    # Yex.LocalSharedDoc
+    def bind(state, doc_name, doc) do
+      {:ok, doc} = LocalDoc.apply_update(doc, load(doc_name))
+      {doc, state}
+    end
+
+`update_v1/4` and `unbind/3` keep their arguments, with a `Yex.LocalDoc` as the document.
+`update_v1/4` is no longer called for what `bind/3` loads.
+
+### Protocol messages
+
 To handle protocol messages yourself, `Yex.LocalSync.encode/2` and `decode/2` take the place
 of `Yex.Sync.message_encode/1` and `message_decode/1`, with the same terms.
 
@@ -148,9 +204,6 @@ of `Yex.Sync.message_encode/1` and `message_decode/1`, with the same terms.
 
 These have no replacement in Elixir. If you need one of them, stay on `Yex.Doc` for now:
 
-- `Yex.Sync.SharedDoc`: a ready-made server with persistence, observing processes, automatic
-  exit and throttled awareness. `Yex.LocalDocServer` handles the messages only.
-- Inserting, loading and destroying sub documents. `Yex.LocalDoc.subdocs/1` gives their guids.
 - Copying a shared type as a prelim (`as_prelim`).
 - Printing an update for debugging (`Yex.update_debug_v1/1`).
 

@@ -212,9 +212,13 @@ defmodule Yex.LocalDocServer do
     changed(state, doc, update, origin)
   end
 
-  defp changed(state, _doc, nil, _origin), do: state
+  @doc false
+  # Takes the document of a transaction the module ran itself with
+  # `LocalDoc.transaction_with_update/3` on `state.doc`, as `update_doc/3` does.
+  def changed(state, doc, update, origin)
+  def changed(state, _doc, nil, _origin), do: state
 
-  defp changed(%{doc: old} = state, doc, update, origin) do
+  def changed(%{doc: old} = state, doc, update, origin) do
     %{state | doc: doc}
     |> run_callback(:handle_update_v1, update, origin)
     |> run_callback(:handle_doc_change, old, origin)
