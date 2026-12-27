@@ -17,6 +17,8 @@ defmodule Yex.Pure.EventBuffer do
   @events :yex_pure_events
   # where `notified` is in the row
   @notified 3
+  # comes before every `seq`
+  @first -1.0e300
 
   def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
 
@@ -62,7 +64,7 @@ defmodule Yex.Pure.EventBuffer do
   def validate!(nil, _pid), do: :ok
 
   def validate!(buffer, pid) do
-    if owner(buffer) != pid do
+    if not match?({^pid, _}, row(buffer)) do
       raise ArgumentError,
             "a Yex.EventBuffer can only be subscribed with by the process that created it"
     end
@@ -70,16 +72,15 @@ defmodule Yex.Pure.EventBuffer do
     :ok
   end
 
-  defp owner({ref, _guard}) when is_reference(ref) do
-    Supervisor.ensure_started()
-
+  # {owner, notified}, nil when there is no such buffer. (The table is there when one is.)
+  defp row({ref, _guard}) when is_reference(ref) do
     case :ets.lookup(@buffers, ref) do
-      [{_, owner, _}] -> owner
+      [{_, owner, notified}] -> {owner, notified}
       [] -> nil
     end
   end
 
-  defp owner(_), do: nil
+  defp row(_), do: nil
 
   def push({ref, _guard} = buffer, msg) do
     with [{_, owner, _}] <- :ets.lookup(@buffers, ref) do
@@ -103,32 +104,41 @@ defmodule Yex.Pure.EventBuffer do
 
   @doc "Takes all events, in order."
   def take({ref, _guard} = buffer) do
-    check_owner!(buffer)
-    rearm(ref)
+    own!(buffer)
 
-    # only rows that were read are deleted: others may come in meanwhile
-    for {key, msg} <- :ets.select(@events, [{{{ref, :_}, :_}, [], [:"$_"]}]) do
-      :ets.delete(@events, key)
-      msg
-    end
+    take_next(ref, :ets.next(@events, {ref, @first}), [])
   end
 
+  defp take_next(ref, {ref, _} = key, taken) do
+    [{_, msg}] = :ets.take(@events, key)
+    take_next(ref, :ets.next(@events, key), [msg | taken])
+  end
+
+  defp take_next(_ref, _other, taken), do: Enum.reverse(taken)
+
   def clear({ref, _guard} = buffer) do
-    check_owner!(buffer)
-    rearm(ref)
+    own!(buffer)
     delete_events(ref)
   end
 
   def size({ref, _guard}), do: :ets.select_count(@events, [{{{ref, :_}, :_}, [], [true]}])
 
-  # before the events are read: one that comes later has the owner told again
-  defp rearm(ref), do: :ets.update_element(@buffers, ref, {@notified, 0})
-
   defp delete_events(ref), do: :ets.select_delete(@events, [{{{ref, :_}, :_}, [], [true]}])
 
-  defp check_owner!(buffer) do
-    if owner(buffer) != self(),
-      do:
-        raise(ArgumentError, "a Yex.EventBuffer can only be used by the process that created it")
+  # The buffer has to be the caller's. That happens before the events are read: the owner is
+  # told again of one that comes later.
+  defp own!({ref, _guard} = buffer) do
+    me = self()
+
+    case row(buffer) do
+      {^me, 0} ->
+        :ok
+
+      {^me, _} ->
+        :ets.update_element(@buffers, ref, {@notified, 0})
+
+      _ ->
+        raise ArgumentError, "a Yex.EventBuffer can only be used by the process that created it"
+    end
   end
 end

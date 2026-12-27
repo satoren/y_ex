@@ -36,9 +36,9 @@ defmodule Yex.Pure.Supervisor do
 
   @impl true
   def init(_) do
-    options = [:named_table, :public, read_concurrency: true, write_concurrency: true]
-    :ets.new(@buffers, [:set | options])
-    :ets.new(@events, [:ordered_set | options])
+    :ets.new(@buffers, [:named_table, :public, read_concurrency: true, write_concurrency: true])
+    # (:auto, as it is twice as fast as none with many documents changing at once)
+    :ets.new(@events, [:named_table, :public, :ordered_set, write_concurrency: :auto])
     # (the last one, which ensure_started/0 looks for)
     :ets.new(@parents, [:named_table, :public, :set, read_concurrency: true])
 
