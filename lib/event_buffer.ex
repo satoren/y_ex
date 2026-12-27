@@ -83,10 +83,10 @@ defmodule Yex.EventBuffer do
   """
 
   @typedoc """
-  A buffer. It is a reference to a native resource, not a struct: a process takes its
-  buffer after every change, and a bare resource is cheaper to pass to native code.
+  A buffer, to pass on as it is. It is freed when it is garbage collected, or when the
+  process that created it exits.
   """
-  @opaque t :: reference()
+  @type t :: term()
 
   @typedoc """
   An event, as `take/1` returns it: the message the subscription would have sent.
@@ -109,7 +109,7 @@ defmodule Yex.EventBuffer do
   Raises `ArgumentError` unless called by the process that created the buffer.
   """
   @spec take(t) :: [event]
-  def take(buffer) when is_reference(buffer) do
+  def take(buffer) do
     # The native take returns at most a batch at a time, so that one call holds the buffer
     # for a bounded time: take until it returns none.
     case Yex.Nif.event_buffer_take(buffer) do
@@ -145,7 +145,7 @@ defmodule Yex.EventBuffer do
       []
   """
   @spec clear(t) :: non_neg_integer()
-  def clear(buffer) when is_reference(buffer), do: Yex.Nif.event_buffer_clear(buffer)
+  def clear(buffer), do: Yex.Nif.event_buffer_clear(buffer)
 
   @doc """
   Returns the number of events in the buffer, without taking them.
@@ -165,5 +165,5 @@ defmodule Yex.EventBuffer do
       0
   """
   @spec size(t) :: non_neg_integer()
-  def size(buffer) when is_reference(buffer), do: Yex.Nif.event_buffer_size(buffer)
+  def size(buffer), do: Yex.Nif.event_buffer_size(buffer)
 end

@@ -514,7 +514,7 @@ defmodule Yex.LocalDoc do
 
   defp pop(%__MODULE__{store: s} = doc, um, undoing) do
     check_no_transaction!(doc)
-    {changed, s} = Undo.pop(s, um.reference, undoing)
+    {changed, s} = Undo.pop(s, um, undoing)
     {%{doc | store: s}, changed}
   end
 
@@ -522,19 +522,19 @@ defmodule Yex.LocalDoc do
   @spec undo_stack_sizes(t(), Yex.UndoManager.t()) ::
           %{undo: non_neg_integer(), redo: non_neg_integer()}
   def undo_stack_sizes(%__MODULE__{store: s}, um) do
-    um = Undo.get(s, um.reference)
+    um = Undo.get(s, Undo.key(um))
     %{undo: length(um.undo), redo: length(um.redo)}
   end
 
   @doc false
   @spec undo_stop_capturing(t(), Yex.UndoManager.t()) :: t()
-  def undo_stop_capturing(doc, um), do: undo_state(doc, &Undo.stop_capturing(&1, um.reference))
+  def undo_stop_capturing(doc, um), do: undo_state(doc, &Undo.stop_capturing(&1, Undo.key(um)))
 
   @doc false
   @spec undo_clear(t(), Yex.UndoManager.t()) :: t()
   def undo_clear(doc, um) do
     check_no_transaction!(doc)
-    undo_state(doc, &Undo.clear(&1, um.reference))
+    undo_state(doc, &Undo.clear(&1, Undo.key(um)))
   end
 
   @doc false
@@ -545,17 +545,17 @@ defmodule Yex.LocalDoc do
   @doc false
   @spec undo_include_origin(t(), Yex.UndoManager.t(), term()) :: t()
   def undo_include_origin(doc, um, origin),
-    do: undo_state(doc, &Undo.include_origin(&1, um.reference, origin))
+    do: undo_state(doc, &Undo.include_origin(&1, Undo.key(um), origin))
 
   @doc false
   @spec undo_exclude_origin(t(), Yex.UndoManager.t(), term()) :: t()
   def undo_exclude_origin(doc, um, origin),
-    do: undo_state(doc, &Undo.exclude_origin(&1, um.reference, origin))
+    do: undo_state(doc, &Undo.exclude_origin(&1, Undo.key(um), origin))
 
   @doc false
   @spec undo_get_meta(t(), Yex.UndoManager.t(), term()) :: {:ok, term()} | {:error, :not_found}
   def undo_get_meta(%__MODULE__{store: s}, um, item_id) do
-    case Undo.find_item(s, um.reference, item_id) do
+    case Undo.find_item(s, Undo.key(um), item_id) do
       nil -> {:error, :not_found}
       item -> {:ok, item.meta}
     end
@@ -565,9 +565,9 @@ defmodule Yex.LocalDoc do
   @spec undo_put_meta(t(), Yex.UndoManager.t(), term(), term()) ::
           {:ok, t()} | {:error, :not_found}
   def undo_put_meta(%__MODULE__{store: s} = doc, um, item_id, meta) do
-    case Undo.find_item(s, um.reference, item_id) do
+    case Undo.find_item(s, Undo.key(um), item_id) do
       nil -> {:error, :not_found}
-      _ -> {:ok, undo_state(doc, &Undo.put_meta(&1, um.reference, item_id, meta))}
+      _ -> {:ok, undo_state(doc, &Undo.put_meta(&1, Undo.key(um), item_id, meta))}
     end
   end
 
