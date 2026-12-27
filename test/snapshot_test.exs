@@ -392,8 +392,8 @@ defmodule Yex.SnapshotTest do
     end
 
     test "works on a doc missing a client's first blocks" do
-      # yrs integrates an update whose first blocks for a client are missing behind a gap
-      # and reports clock 0 for that client; encoding from a snapshot must not underflow.
+      # blocks whose predecessors are missing wait outside the document, so nothing of the
+      # client can be encoded from a snapshot that knows it
       a = Yex.Doc.with_options(%Yex.Doc.Options{client_id: 1, skip_gc: true})
       Yex.Text.insert(Yex.Doc.get_text(a, "x"), 0, "hello")
       {:ok, sv} = Yex.encode_state_vector(a)
@@ -417,7 +417,6 @@ defmodule Yex.SnapshotTest do
         assert Yex.Text.to_string(Yex.Doc.get_text(target, "y")) == ""
       end
 
-      # the gapped client cannot be encoded from clock 0, so it is left out
       assert Yex.Text.to_string(Yex.Doc.get_text(restored, "y")) == ""
     end
 

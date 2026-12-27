@@ -618,41 +618,44 @@ defmodule YexXmlFragmentTest do
       %{doc: doc, frag: Doc.get_xml_fragment(doc, "xml")}
     end
 
-    # yrs TreeWalker and Siblings end at the first child that is not an XML node,
-    # so <b> is not returned; yjs returns all four nodes. If this starts failing,
-    # yrs fixed it: update the tree_walker/2 and children/1 docs.
-    test "tree_walker stops at the non-XML child", %{frag: frag} do
-      assert [%XmlElement{} = a, %XmlText{} = x] = XmlFragment.tree_walker(frag)
+    test "tree_walker and children go on past the non-XML child", %{frag: frag} do
+      assert [%XmlElement{} = a, %XmlText{} = x, %Yex.Map{} = map, %XmlElement{} = b] =
+               XmlFragment.tree_walker(frag)
+
       assert "a" == XmlElement.get_tag(a)
       assert "x" == XmlText.to_string(x)
+      assert %{"k" => "v"} == Yex.Map.to_map(map)
+      assert "b" == XmlElement.get_tag(b)
+
+      assert [%XmlElement{}, %Yex.Map{}, %XmlElement{}] =
+               frag |> XmlFragment.children() |> Enum.to_list()
+
+      assert %Yex.Map{} = XmlElement.next_sibling(a)
+      assert %Yex.Map{} = XmlElement.prev_sibling(b)
     end
 
-    test "children stops at the non-XML child", %{frag: frag} do
-      assert [%XmlElement{} = a] = Enum.to_list(XmlFragment.children(frag))
-      assert "a" == XmlElement.get_tag(a)
-      assert 3 == XmlFragment.length(frag)
+    test "as_prelim copies the non-XML child", %{frag: frag} do
+      prelim = XmlFragment.as_prelim(frag)
+
+      assert %Yex.XmlFragmentPrelim{
+               children: [%XmlElementPrelim{tag: "a"}, %Yex.MapPrelim{}, %XmlElementPrelim{}]
+             } = prelim
+
+      array = Doc.get_array(Doc.new(), "array")
+      :ok = Yex.Array.push(array, prelim)
+      {:ok, copy} = Yex.Array.fetch(array, 0)
+      assert to_string(copy) == to_string(frag)
+      assert [_, %Yex.Map{} = map, _] = copy |> XmlFragment.children() |> Enum.to_list()
+      assert %{"k" => "v"} == Yex.Map.to_map(map)
     end
 
-    test "insert_after and as_prelim stop at the non-XML child too", %{frag: frag} do
-      {:ok, a} = XmlFragment.fetch(frag, 0)
-
-      assert %Yex.XmlFragmentPrelim{children: [%XmlElementPrelim{tag: "a"}]} =
-               XmlFragment.as_prelim(frag)
-
-      :ok = XmlFragment.insert_after(frag, a, XmlElementPrelim.empty("after-a"))
-      {:ok, inserted} = XmlFragment.fetch(frag, 1)
-      assert "after-a" == XmlElement.get_tag(inserted)
-    end
-
-    test "insert_after does not find a node past the non-XML child", %{frag: frag} do
-      # <b> is the child at index 2, but children/1 stops at the Y.Map before it, so
-      # insert_after inserts at the beginning as for any node it does not find.
+    test "insert_after finds a node past the non-XML child", %{frag: frag} do
       {:ok, b} = XmlFragment.fetch(frag, 2)
-      assert nil == Yex.Nif.xml_fragment_child_index(frag, nil, b)
+      assert 2 == Yex.Nif.xml_fragment_child_index(frag, nil, b)
 
-      :ok = XmlFragment.insert_after(frag, b, XmlElementPrelim.empty("first"))
-      {:ok, first} = XmlFragment.fetch(frag, 0)
-      assert "first" == XmlElement.get_tag(first)
+      :ok = XmlFragment.insert_after(frag, b, XmlElementPrelim.empty("last"))
+      {:ok, last} = XmlFragment.fetch(frag, 3)
+      assert "last" == XmlElement.get_tag(last)
     end
 
     test "the non-XML child survives an update round trip", %{doc: doc} do
@@ -664,11 +667,23 @@ defmodule YexXmlFragmentTest do
       assert 3 == XmlFragment.length(Doc.get_xml_fragment(doc2, "xml"))
     end
 
-    # yrs 0.28 decodes the XmlHook type ref without the hook name that yjs writes
-    # after it, so the whole update is rejected. If this starts failing, yrs fixed it.
-    test "an update holding a yjs XmlHook is rejected by yrs" do
-      assert {:error, {:encoding_exception, _}} =
-               Yex.apply_update_v1(Doc.new(), @hook_child_update)
+    test "a yjs XmlHook survives an update round trip" do
+      doc = Doc.new()
+      :ok = Yex.apply_update_v1(doc, @hook_child_update)
+      assert 3 == XmlFragment.length(Doc.get_xml_fragment(doc, "xml"))
+      assert {:ok, @hook_child_update} == Yex.encode_state_as_update_v1(doc)
+
+      # (y_ex has no struct for it)
+      frag = Doc.get_xml_fragment(doc, "xml")
+      assert [%XmlElement{}, _hook, %XmlElement{}] = Enum.to_list(XmlFragment.children(frag))
+
+      assert %Yex.XmlFragmentPrelim{children: [%XmlElementPrelim{}, %XmlElementPrelim{}]} =
+               XmlFragment.as_prelim(frag)
+
+      {:ok, v2} = Yex.encode_state_as_update_v2(doc)
+      doc2 = Doc.new()
+      :ok = Yex.apply_update_v2(doc2, v2)
+      assert {:ok, @hook_child_update} == Yex.encode_state_as_update_v1(doc2)
     end
   end
 end

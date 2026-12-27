@@ -6,7 +6,6 @@ defmodule Yex.DocServer.Worker do
   alias Yex.DocServer.State
 
   alias Yex.{Doc, Awareness}
-  import Yex.Doc, only: [cur_txn: 1]
 
   # MSG_QUERY_AWARENESS (<<3>>) — bypass message_decode NIF
   @query_awareness_call :__yex_query_awareness
@@ -208,21 +207,10 @@ defmodule Yex.DocServer.Worker do
   end
 
   defp cast({@sync_update_raw_cast, update_payload, origin}, %{doc: doc} = state) do
-    Doc.transaction(doc, origin, fn ->
-      result =
-        if byte_size(update_payload) > Yex.Nif.dirty_cutoff(),
-          do: Yex.Nif.apply_sync_update_payload_v1_dirty(doc, cur_txn(doc), update_payload),
-          else: Yex.Nif.apply_sync_update_payload_v1(doc, cur_txn(doc), update_payload)
-
-      case result do
-        :ok ->
-          :ok
-
-        {:error, reason} ->
-          log_update_failure(reason, origin, state)
-          :ok
-      end
-    end)
+    case Yex.Nif.apply_sync_update_payload_v1_in_transaction(doc, update_payload, origin) do
+      :ok -> :ok
+      {:error, reason} -> log_update_failure(reason, origin, state)
+    end
 
     {:noreply, state}
   end

@@ -27,7 +27,7 @@ defmodule Yex.WeakLink do
   """
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: reference()
+          reference: term()
         }
 
   @spec to_string(Yex.WeakLink.t()) :: String.t()
@@ -89,6 +89,6 @@ defmodule Yex.WeakPrelim do
   ]
 
   @type t :: %__MODULE__{
-          reference: reference()
+          reference: term()
         }
 end

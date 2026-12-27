@@ -18,7 +18,7 @@ defmodule Yex.Array do
 
   @type t :: %__MODULE__{
           doc: Yex.Doc.t(),
-          reference: reference()
+          reference: term()
         }
 
   @type value :: term()
