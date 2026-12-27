@@ -7,7 +7,7 @@ defmodule Yex.Pure.Subdocs do
   # cache handed out a new resource). With the guard the parent keeps its subdocuments alive.
   #
   # Rule against deadlocks: a document process may call its subdocuments, never its parent.
-  # Ancestry is kept in a public ETS table (`Yex.Pure.EventBuffer` owns it).
+  # Ancestry is kept in a public ETS table (`Yex.Pure.Supervisor` owns it).
 
   import Yex.Pure.Item
   alias Yex.Pure.{DocProc, Store, Txn}
@@ -17,7 +17,7 @@ defmodule Yex.Pure.Subdocs do
   # ------------------------------------------------------------------ registry
 
   def parent_pid(pid) do
-    Yex.Pure.EventBuffer.ensure_started()
+    Yex.Pure.Supervisor.ensure_started()
 
     case :ets.lookup(@parents, pid) do
       [{^pid, parent}] -> parent
@@ -26,12 +26,12 @@ defmodule Yex.Pure.Subdocs do
   end
 
   def set_parent(pid, parent) do
-    Yex.Pure.EventBuffer.ensure_started()
+    Yex.Pure.Supervisor.ensure_started()
     :ets.insert(@parents, {pid, parent})
   end
 
   def clear_parent(pid) do
-    Yex.Pure.EventBuffer.ensure_started()
+    Yex.Pure.Supervisor.ensure_started()
     :ets.delete(@parents, pid)
   end
 

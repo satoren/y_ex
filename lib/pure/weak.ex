@@ -5,9 +5,9 @@ defmodule Yex.Pure.Weak do
   # range. The source is kept in its encoded form (the bytes that follow type
   # ref 7 in an update), which is also what `%Yex.WeakPrelim{reference}` holds.
   #
-  # Not ported: the `linked` item flag, `linked_by` bookkeeping and the item
-  # splits yrs makes when materializing a quote. Those only matter for weak
-  # link events and for GC of quoted items; reads here slice by clock instead.
+  # yrs splits the quoted items and marks them (`linked`, `linked_by`), to know which links
+  # to tell of a change. Here a link stays as it came: reads slice by clock, and a commit
+  # with observers looks up what the links refer to (referring/1).
 
   import Yex.Pure.Item
   alias Yex.Pure.{Lib0, Sticky, Store, Types, Content}
@@ -26,7 +26,7 @@ defmodule Yex.Pure.Weak do
   def prelim_content(_s, %Yex.WeakPrelim{reference: raw}) when is_binary(raw),
     do: {{:type, :weak_link, raw}, nil}
 
-  def prelim_content(_s, _), do: raise(ArgumentError, "invalid WeakPrelim")
+  def prelim_content(_s, _), do: :erlang.error(:invalid_variant)
 
   def fill(s, _bid, _p), do: s
 
@@ -113,7 +113,7 @@ defmodule Yex.Pure.Weak do
   def decode(<<>>), do: throw({:end_of_buffer, 1})
 
   defp read_unbounded(bin, true) do
-    {name, rest} = Lib0.read_var_string(bin)
+    {name, rest} = Lib0.read_text(bin)
     {{:root, name}, rest}
   end
 
@@ -219,10 +219,40 @@ defmodule Yex.Pure.Weak do
     end
   end
 
-  # Visible slices {item, from_unit, count} of the range, walking right from the
-  # item holding the start id. Bounds are clock positions, so a quote stays put
+  # ------------------------------------------------------------------ events
+
+  @doc "The weak links of the document as `{link, type, key, source}`; `key` is nil for a range."
+  def referring(%{extra: %{weak: links}} = s) do
+    for bid <- links,
+        Types.alive?(s, bid),
+        {{scope, _}, _} = src = source(s, bid),
+        {type, key} <- referred(s, scope),
+        do: {bid, type, key, src}
+  end
+
+  def referring(_s), do: []
+
+  defp referred(_s, {:root, _} = type), do: [{type, nil}]
+  defp referred(_s, {:nested, id}), do: [{{:item, id}, nil}]
+
+  defp referred(s, {:relative, id}) do
+    case Store.get_item(s, id) do
+      itm(parent: type, parent_sub: key) when type != nil -> [{type, key}]
+      _ -> []
+    end
+  end
+
+  @doc "Whether `fun.(item, from, to)` holds for some struct in the range, deleted ones included."
+  def any_in_range?(s, src, fun),
+    do: s |> slices(src) |> Enum.any?(fn {it, from, n} -> fun.(it, from, from + n) end)
+
+  # Visible slices {item, from_unit, count} of the range.
+  defp units(s, src),
+    do: for({it, _, _} = unit <- slices(s, src), not itm(it, :deleted), do: unit)
+
+  # The slices of the range, walking right from the item holding the start id. Bounds are clock positions, so a quote stays put
   # when items are split or inserted into.
-  defp units(s, {{s_scope, s_assoc}, {e_scope, e_assoc}}) do
+  defp slices(s, {{s_scope, s_assoc}, {e_scope, e_assoc}}) do
     first =
       case s_scope do
         {:relative, id} -> {Store.get_item(s, id), id, s_assoc}
@@ -251,7 +281,7 @@ defmodule Yex.Pure.Weak do
     from = bound(it, start_id, start_assoc) || 0
     last = stop && bound(it, elem(stop, 0), elem(stop, 1))
     to = last || itm(it, :len)
-    acc = if to > from and not itm(it, :deleted), do: [{it, from, to - from} | acc], else: acc
+    acc = if to > from, do: [{it, from, to - from} | acc], else: acc
     right = itm(it, :right)
 
     if last != nil or right == nil,

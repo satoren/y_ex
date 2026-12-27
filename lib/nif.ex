@@ -1,12 +1,9 @@
 defmodule Yex.Nif do
   @moduledoc false
-  # Pure Elixir replacement of the former Rust NIF. Same function names and arities, so
-  # the public modules keep calling `Yex.Nif.*`. Functions that are not implemented yet
-  # raise `Yex.Pure.NotImplementedError` (see the bottom of the module).
-
-  #
-  # What works on a document is in `Yex.LocalDoc` and `Yex.Pure.Ops`; the functions here run it inside the
-  # document's process and give nested types out as handles of the calling `%Yex.Doc{}`.
+  # What the public modules of `Yex.Doc` call: the names and arities are those of the former
+  # Rust NIF. The work on a document is in `Yex.LocalDoc` and `Yex.Pure.Ops`; the functions
+  # here run it inside the document's process and give nested types out as handles of the
+  # calling `%Yex.Doc{}`.
 
   import Yex.Pure.Item
   alias Yex.LocalDoc
@@ -457,7 +454,7 @@ defmodule Yex.Nif do
   end
 
   def awareness_set_local_state(a, map) do
-    json = Aw.encode_json(Types.to_any!(map))
+    json = Aw.encode_json(Types.to_plain!(map))
     aw(a, fn st -> {:ok, Aw.set_local(st, json)} end)
   end
 
@@ -485,32 +482,32 @@ defmodule Yex.Nif do
   end
 
   def awareness_encode_update_v1(a, clients) do
-    check_clients!(clients)
+    if clients != nil, do: check_clients!(clients)
 
     aw(a, fn st ->
       try do
         {{:ok, Aw.encode_update(st, clients)}, st}
       catch
-        :throw, {:client_not_found, id} -> raise ArgumentError, "client ID `#{id}` not found"
+        :throw, {:client_not_found, id} -> {{:error, "client ID `#{id}` not found"}, st}
       end
     end)
   end
 
   def awareness_apply_update_v1(a, update, origin) do
-    case Decode.guard(fn -> {:ok, Aw.decode_update(update)} end) do
+    case Decode.guard(update, fn -> {:ok, Aw.decode_update(update)} end) do
       {:ok, entries} -> aw(a, fn st -> {:ok, Aw.apply_update(st, entries, origin)} end)
       err -> err
     end
   end
 
-  defp check_clients!(clients) when not is_list(clients), do: :ok
+  defp check_clients!(clients) when is_list(clients) do
+    unless Enum.all?(clients, &is_integer/1), do: raise(ArgumentError, "argument error")
 
-  defp check_clients!(clients) do
-    Enum.each(clients, fn c ->
-      if is_integer(c) and (c < 0 or c > @max_client_id),
-        do: raise(ArgumentError, "client id must be in 0..9007199254740991")
-    end)
+    unless Enum.all?(clients, &(&1 in 0..@max_client_id)),
+      do: raise(ArgumentError, "client id must be in 0..#{@max_client_id}")
   end
+
+  defp check_clients!(_), do: raise(ArgumentError, "argument error")
 
   def awareness_remove_states(a, clients) do
     check_clients!(clients)
@@ -520,7 +517,7 @@ defmodule Yex.Nif do
   # ------------------------------------------------------------------ sync protocol (y-protocols)
 
   def sync_message_decode_v1(msg) do
-    Decode.guard(fn ->
+    Decode.guard(msg, fn ->
       {tag, rest} = Lib0.read_var_uint(msg)
       {:ok, decode_msg(tag, rest)}
     end)
@@ -540,7 +537,7 @@ defmodule Yex.Nif do
 
   defp decode_msg(2, rest) do
     {perm, rest} = Lib0.read_var_uint(rest)
-    {:auth, if(perm == 0, do: elem(Lib0.read_var_string(rest), 0))}
+    {:auth, if(perm == 0, do: elem(Lib0.read_text(rest), 0))}
   end
 
   defp decode_msg(3, _rest), do: :query_awareness
@@ -609,7 +606,8 @@ defmodule Yex.Nif do
       step1_response(sv_payload, awareness, &encode_diff_and_state_vector_v1_dirty(doc, txn, &1))
 
   defp step1_response(sv_payload, awareness, encode) do
-    with {:ok, sv} <- Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(sv_payload), 0)} end),
+    with {:ok, sv} <-
+           Decode.guard(sv_payload, fn -> {:ok, elem(Lib0.read_var_buf(sv_payload), 0)} end),
          {:ok, diff, local_sv} <- encode.(sv) do
       aw_update =
         if awareness do
@@ -622,7 +620,7 @@ defmodule Yex.Nif do
   end
 
   def apply_sync_update_payload_v1(doc, txn, payload) do
-    case Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
+    case Decode.guard(payload, fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
       {:ok, update} -> apply_update_v1(doc, txn, update)
       err -> err
     end
@@ -633,7 +631,7 @@ defmodule Yex.Nif do
   # call to the document's process instead of the three of Yex.Doc.transaction/3 around
   # apply_sync_update_payload_v1/3.
   def apply_sync_update_payload_v1_in_transaction(doc, payload, origin) do
-    case Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
+    case Decode.guard(payload, fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
       {:ok, update} ->
         write(doc, nil, &apply_in_transaction(&1, update, origin))
 
@@ -692,13 +690,13 @@ defmodule Yex.Nif do
   end
 
   def merge_updates_v1(updates) do
-    Decode.guard(fn -> {:ok, Update.merge_updates(updates)} end)
+    Decode.guard(updates, fn -> {:ok, Update.merge_updates(updates)} end)
   end
 
   def merge_updates_v1_dirty(updates), do: merge_updates_v1(updates)
 
   def diff_update_v1(update, sv) do
-    Decode.guard(fn ->
+    Decode.guard([update, sv], fn ->
       {sv, rest} = Update.decode_sv(sv)
       if rest != <<>>, do: throw("malformed state vector: trailing bytes")
       Update.decode_exact(update)
@@ -709,7 +707,7 @@ defmodule Yex.Nif do
   def diff_update_v1_dirty(update, sv), do: diff_update_v1(update, sv)
 
   def encode_state_vector_from_update_v1(update) do
-    Decode.guard(fn ->
+    Decode.guard(update, fn ->
       {structs, _, _} = Update.decode_exact(update)
       {:ok, Update.encode_sv(Update.state_vector_of_decoded(structs))}
     end)
@@ -719,7 +717,7 @@ defmodule Yex.Nif do
     do: encode_state_vector_from_update_v1(update)
 
   def parse_update_meta_v1(update) do
-    Decode.guard(fn ->
+    Decode.guard(update, fn ->
       {structs, _, rest} = Update.decode(update)
       if rest != <<>>, do: throw(:trailing_bytes)
 
@@ -742,7 +740,7 @@ defmodule Yex.Nif do
   def parse_update_meta_v1_dirty(update), do: parse_update_meta_v1(update)
 
   def decode_state_vector(sv) do
-    Decode.guard(fn ->
+    Decode.guard(sv, fn ->
       {map, rest} = Update.decode_sv(sv)
       if rest != <<>>, do: throw(:trailing_bytes)
       {:ok, map}
@@ -768,7 +766,7 @@ defmodule Yex.Nif do
   defp v2_to_v1!(update), do: UpdateV2.to_v1(update)
 
   defp with_v1(update, fun) do
-    case Decode.guard(fn -> {:ok, v2_to_v1!(update)} end) do
+    case Decode.guard(update, fn -> {:ok, v2_to_v1!(update)} end) do
       {:ok, v1} -> fun.(v1)
       err -> err
     end
@@ -778,7 +776,7 @@ defmodule Yex.Nif do
   defp to_v2_result(other), do: other
 
   def merge_updates_v2(updates) do
-    Decode.guard(fn ->
+    Decode.guard(updates, fn ->
       v1s = Enum.map(updates, &v2_to_v1!/1)
       {:ok, UpdateV2.from_v1(Update.merge_updates(v1s))}
     end)
@@ -796,11 +794,13 @@ defmodule Yex.Nif do
     do: encode_state_vector_from_update_v2(update)
 
   def convert_update_format_v1_to_v2(update),
-    do: Decode.guard(fn -> {:ok, UpdateV2.from_v1(update)} end)
+    do: Decode.guard(update, fn -> {:ok, UpdateV2.from_v1(update)} end)
 
   def convert_update_format_v1_to_v2_dirty(update), do: convert_update_format_v1_to_v2(update)
 
-  def convert_update_format_v2_to_v1(update), do: Decode.guard(fn -> {:ok, v2_to_v1!(update)} end)
+  def convert_update_format_v2_to_v1(update),
+    do: Decode.guard(update, fn -> {:ok, v2_to_v1!(update)} end)
+
   def convert_update_format_v2_to_v1_dirty(update), do: convert_update_format_v2_to_v1(update)
 
   def parse_update_meta_v2(update), do: with_v1(update, &parse_update_meta_v1/1)
@@ -816,7 +816,7 @@ defmodule Yex.Nif do
   end
 
   def sync_message_decode_v2(msg) do
-    Decode.guard(fn ->
+    Decode.guard(msg, fn ->
       {rest, d} = UpdateV2.unframe(msg)
 
       case rest do
@@ -831,14 +831,14 @@ defmodule Yex.Nif do
   end
 
   def update_debug_v1(update) do
-    Decode.guard(fn ->
+    Decode.guard(update, fn ->
       {structs, ds, _} = Update.decode(update)
       {:ok, debug_string(structs, ds)}
     end)
   end
 
   def update_debug_v2(update) do
-    Decode.guard(fn ->
+    Decode.guard(update, fn ->
       {structs, ds, _} = UpdateV2.decode(update)
       {:ok, debug_string(structs, ds)}
     end)
@@ -888,14 +888,14 @@ defmodule Yex.Nif do
   def sticky_index_encode_v2(si), do: {:ok, Sticky.encode_v2(Sticky.from_struct!(si))}
 
   def sticky_index_decode_v1(doc, bin) do
-    case Decode.guard(fn -> {:ok, Sticky.decode_v1(bin)} end) do
+    case Decode.guard(bin, fn -> {:ok, Sticky.decode_v1(bin)} end) do
       {:ok, sticky} -> sticky_struct(doc, sticky)
       err -> err
     end
   end
 
   def sticky_index_decode_v2(doc, bin) do
-    case Decode.guard(fn -> {:ok, Sticky.decode_v2(bin)} end) do
+    case Decode.guard(bin, fn -> {:ok, Sticky.decode_v2(bin)} end) do
       {:ok, sticky} -> sticky_struct(doc, sticky)
       err -> err
     end
@@ -927,7 +927,7 @@ defmodule Yex.Nif do
   def snapshot_decode_v2(bytes), do: snapshot_decode(bytes, true)
 
   defp snapshot_decode(bytes, v2) do
-    Decode.guard(fn ->
+    Decode.guard(bytes, fn ->
       snap = Snap.decode(bytes, v2)
       {:ok, Yex.Snapshot.new(nil, Snap.encode(snap))}
     end)
@@ -966,6 +966,8 @@ defmodule Yex.Nif do
 
   def undo_manager_new_with_options(%Yex.Doc{} = doc, scope, options) do
     same_doc!(doc, scope)
+
+    Ops.check_undo_options!(options)
 
     if Enum.any?(options.tracked_origins || [], &is_nil/1) do
       {:error, "Invalid origin term"}
@@ -1044,35 +1046,4 @@ defmodule Yex.Nif do
 
   def transaction_json_path_all(doc, txn, path),
     do: read(doc, txn, &LocalDoc.json_path(&1, path))
-
-  # ------------------------------------------------------------------ not implemented yet
-
-  @all_nifs File.read!(Path.join(__DIR__, "pure/nif_defs.txt"))
-            |> String.split(["\r\n", "\n"], trim: true)
-            |> Enum.map(fn line ->
-              [name, arity] = String.split(line, "/")
-              {String.to_atom(name), String.to_integer(arity)}
-            end)
-
-  @external_resource Path.join(__DIR__, "pure/nif_defs.txt")
-
-  for {name, arity} <- @all_nifs, not Module.defines?(__MODULE__, {name, arity}, :def) do
-    args = Macro.generate_arguments(arity, __MODULE__)
-
-    def unquote(name)(unquote_splicing(args)) do
-      _ = {unquote_splicing(args)}
-      Yex.Pure.NotImplementedError.raise!(unquote("#{name}/#{arity}"))
-    end
-  end
-end
-
-defmodule Yex.Pure.NotImplementedError do
-  defexception [:function]
-
-  @impl true
-  def message(%{function: f}),
-    do: "Yex.Nif.#{f} is not implemented in the pure Elixir backend yet"
-
-  @spec raise!(String.t()) :: no_return()
-  def raise!(f), do: raise(__MODULE__, function: f)
 end

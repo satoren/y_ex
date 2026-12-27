@@ -29,7 +29,7 @@ defmodule Yex.Pure.TypingExtendTest do
     # keep typing at the end of the last insert most of the time
     i = min(Map.get(s.extra, :cursor, 0), Text.length(s, @bid))
     s = Text.insert(s, @bid, i, str)
-    %{s | extra: Map.put(s.extra, :cursor, i + Text.str_len(s, Yex.Pure.Content.internal(str)))}
+    %{s | extra: Map.put(s.extra, :cursor, i + Text.str_len(s, str))}
   end
 
   defp op(s, {:jump, f}),

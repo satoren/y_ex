@@ -445,8 +445,8 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   defp dec_strings(bin) do
-    {str, rest} = Lib0.read_var_string(bin)
-    %{t: :str, u: Content.internal(str), lens: dec_uint(rest)}
+    {str, rest} = Lib0.read_text(bin)
+    %{t: :str, u: str, lens: dec_uint(rest)}
   end
 
   # takes the next string (its length is in UTF-16 units) off the column
@@ -666,7 +666,7 @@ defmodule Yex.Pure.UpdateV2 do
   defp read_content(d, 7) do
     {r, d} = rd(d, :type_ref)
 
-    case Map.get(@type_refs_rev, r, :undefined) do
+    case Map.get(@type_refs_rev, r) || throw(:unexpected_value) do
       k when k in [:xml_element, :xml_hook] ->
         {tag, d} = rd_key(d)
         {{:type, k, tag}, 1, d}
@@ -720,8 +720,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   def decode_sv_framed(bin) do
     d = new_dec(bin)
-    {sv, rest} = Update.decode_sv(d.rest)
-    if rest != <<>>, do: throw(:trailing_bytes)
+    {sv, _rest} = Update.decode_sv(d.rest)
     sv
   end
 

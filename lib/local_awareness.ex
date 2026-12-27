@@ -49,7 +49,7 @@ defmodule Yex.LocalAwareness do
   @doc "Sets the local client's state (a JSON-like map)."
   @spec set_local_state(t(), map()) :: t()
   def set_local_state(%__MODULE__{state: st} = aw, map) when is_map(map),
-    do: %{aw | state: Awareness.set_local(st, Awareness.encode_json(Types.to_any!(map)))}
+    do: %{aw | state: Awareness.set_local(st, Awareness.encode_json(Types.to_plain!(map)))}
 
   @doc "Marks the local client's state as removed, as when it disconnects."
   @spec clean_local_state(t()) :: t()
@@ -62,7 +62,7 @@ defmodule Yex.LocalAwareness do
   """
   @spec apply_update(t(), binary()) :: {:ok, t(), changes()} | {:error, term()}
   def apply_update(%__MODULE__{state: st} = aw, update) do
-    with {:ok, entries} <- Decode.guard(fn -> {:ok, Awareness.decode_update(update)} end) do
+    with {:ok, entries} <- Decode.guard(update, fn -> {:ok, Awareness.decode_update(update)} end) do
       {st, change, summary} = Awareness.apply_entries(st, entries)
       {:ok, %{aw | state: st}, %{change: change, update: summary}}
     end

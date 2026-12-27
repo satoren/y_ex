@@ -4,6 +4,12 @@ defmodule Yex.GuardTest do
   alias Yex.Pure.Guard
   alias Yex.Pure.Guard.Polling
 
+  # (it runs already where it is the one in use)
+  setup_all do
+    if Guard.implementation() != Polling, do: start_supervised!(Polling)
+    :ok
+  end
+
   test "is native where it is built" do
     native? = Application.get_env(:y_ex, :native_guard, true)
     assert Guard.implementation() == if(native?, do: Guard.Native, else: Polling)

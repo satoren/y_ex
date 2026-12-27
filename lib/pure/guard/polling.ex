@@ -49,13 +49,12 @@ defmodule Yex.Pure.Guard.Polling do
   @doc "Looks for guards that are gone now instead of at the next regular look (for tests)."
   def sweep, do: GenServer.call(server(), :sweep, :infinity)
 
+  def start_link(_),
+    do: GenServer.start_link(__MODULE__, [], name: __MODULE__, spawn_opt: [fullsweep_after: 10])
+
   defp server do
-    with nil <- Process.whereis(__MODULE__) do
-      case GenServer.start(__MODULE__, [], name: __MODULE__, spawn_opt: [fullsweep_after: 10]) do
-        {:ok, pid} -> pid
-        {:error, {:already_started, pid}} -> pid
-      end
-    end
+    Yex.Pure.Supervisor.ensure_started()
+    Process.whereis(__MODULE__)
   end
 
   # held: address => {guard, pid, message}; new: how many were not there at the last look

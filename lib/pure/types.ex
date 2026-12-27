@@ -13,7 +13,7 @@ defmodule Yex.Pure.Types do
   def to_input(%Yex.ArrayPrelim{list: l}), do: {:prelim, :array, l}
   def to_input(%Yex.TextPrelim{delta: d}), do: {:prelim, :text, d}
   def to_input(%Yex.XmlTextPrelim{} = p), do: {:prelim, :xml_text, p}
-  def to_input(%Yex.XmlElementPrelim{tag: tag} = p), do: {:prelim, {:xml_element, tag}, p}
+  def to_input(%Yex.XmlElementPrelim{} = p), do: Yex.Pure.Xml.xml_input(p)
   def to_input(%Yex.XmlFragmentPrelim{} = p), do: {:prelim, :xml_fragment, p}
   def to_input(%Yex.WeakPrelim{} = p), do: {:prelim, :weak, p}
   def to_input(%Yex.Doc{} = d), do: {:subdoc, d}
@@ -23,24 +23,48 @@ defmodule Yex.Pure.Types do
   defp nested_input(%Yex.Doc{}), do: :erlang.error(:invalid_variant)
   defp nested_input(v), do: to_input(v)
 
+  @doc "The internal form of a value; one that a document cannot hold raises ErlangError."
   def to_any!(v) do
     case to_any(v) do
-      {:ok, a} ->
-        a
-
-      :error ->
-        if has_struct?(v),
-          do: :erlang.error({:invalid_value, v}),
-          else: raise(ArgumentError, "argument error")
+      {:ok, a} -> a
+      :error -> :erlang.error(:invalid_variant)
     end
   end
 
-  # a struct other than a valid Yex.Buffer cannot be decoded (rustler raises ErlangError)
-  defp has_struct?(%Yex.Buffer{data: d}) when is_binary(d), do: false
-  defp has_struct?(%_{}), do: true
-  defp has_struct?(l) when is_list(l), do: Enum.any?(l, &has_struct?/1)
-  defp has_struct?(m) when is_map(m), do: Enum.any?(m, fn {_, v} -> has_struct?(v) end)
-  defp has_struct?(_), do: false
+  @doc "`to_any!/1` where only plain values can be (attributes, awareness): raises ArgumentError."
+  def to_plain!(v) do
+    case to_any(v) do
+      {:ok, a} -> a
+      :error -> raise ArgumentError, "argument error"
+    end
+  end
+
+  @doc "A name or text for the document, which has to be UTF-8 for other peers to read it."
+  def name!(b) do
+    if is_binary(b) and String.valid?(b), do: b, else: raise(ArgumentError, "argument error")
+  end
+
+  # `name!/1` inside a prelim
+  def prelim_name!(b) do
+    if is_binary(b) and String.valid?(b), do: b, else: :erlang.error(:invalid_variant)
+  end
+
+  # what of a prelim holds its contents has to be a list, a map ...
+  defp entries!(m) when is_map(m), do: m
+  defp entries!(_), do: :erlang.error(:invalid_variant)
+  defp elements!(l) when is_list(l), do: l
+  defp elements!(_), do: :erlang.error(:invalid_variant)
+
+  @u32 0xFFFFFFFF
+  @i64 0x7FFFFFFFFFFFFFFF
+
+  @doc "An index, which may count from the end."
+  def index!(n) when is_integer(n) and n >= -@i64 and n <= @i64, do: n
+  def index!(_), do: raise(ArgumentError, "argument error")
+
+  @doc "The length of a range."
+  def length!(n) when is_integer(n) and n >= 0 and n <= @u32, do: n
+  def length!(_), do: raise(ArgumentError, "argument error")
 
   def to_any(nil), do: {:ok, nil}
   def to_any(true), do: {:ok, true}
@@ -63,25 +87,16 @@ defmodule Yex.Pure.Types do
   def to_any(%Yex.Buffer{data: d}) when is_binary(d), do: {:ok, {:buffer, d}}
   def to_any(%_{}), do: :error
 
-  def to_any(l) when is_list(l) do
-    Enum.reduce_while(l, {:ok, []}, fn v, {:ok, acc} ->
-      case to_any(v) do
-        {:ok, a} -> {:cont, {:ok, [a | acc]}}
-        :error -> {:halt, :error}
-      end
-    end)
-    |> case do
-      {:ok, acc} -> {:ok, Enum.reverse(acc)}
-      e -> e
-    end
-  end
+  def to_any(l) when is_list(l), do: list_to_any(l, [])
 
   def to_any(m) when is_map(m) do
     Enum.reduce_while(m, {:ok, %{}}, fn
       {k, v}, {:ok, acc} when is_binary(k) ->
-        case to_any(v) do
-          {:ok, a} -> {:cont, {:ok, Map.put(acc, k, a)}}
-          :error -> {:halt, :error}
+        with true <- String.valid?(k),
+             {:ok, a} <- to_any(v) do
+          {:cont, {:ok, Map.put(acc, k, a)}}
+        else
+          _ -> {:halt, :error}
         end
 
       _, _ ->
@@ -90,6 +105,15 @@ defmodule Yex.Pure.Types do
   end
 
   def to_any(_), do: :error
+
+  defp list_to_any([], acc), do: {:ok, Enum.reverse(acc)}
+
+  defp list_to_any([v | rest], acc) do
+    with {:ok, a} <- to_any(v), do: list_to_any(rest, [a | acc])
+  end
+
+  # (an improper list)
+  defp list_to_any(_, _acc), do: :error
 
   # ------------------------------------------------------------------ outputs
 
@@ -199,14 +223,16 @@ defmodule Yex.Pure.Types do
   defp input_content(s, {:subdoc, d}), do: Yex.Pure.Subdocs.content(s, d)
 
   def fill_prelim(s, bid, {:map, m}) do
-    Enum.reduce(m, s, fn {k, v}, s -> map_set(s, bid, k, nested_input(v)) end)
+    Enum.reduce(entries!(m), s, fn {k, v}, s ->
+      map_set(s, bid, prelim_name!(k), nested_input(v))
+    end)
   end
 
   def fill_prelim(s, bid, {:array, l}) do
-    list_insert(s, bid, 0, Enum.map(l, &nested_input/1))
+    list_insert(s, bid, 0, Enum.map(elements!(l), &nested_input/1))
   end
 
-  def fill_prelim(s, bid, {:text, delta}), do: Yex.Pure.Text.apply_delta(s, bid, delta)
+  def fill_prelim(s, bid, {:text, delta}), do: Yex.Pure.Text.fill(s, bid, delta)
   def fill_prelim(s, bid, {:xml_text, p}), do: Yex.Pure.Xml.fill_text(s, bid, p)
   def fill_prelim(s, bid, {:xml_element, p}), do: Yex.Pure.Xml.fill_element(s, bid, p)
   def fill_prelim(s, bid, {:xml_fragment, p}), do: Yex.Pure.Xml.fill_fragment(s, bid, p)

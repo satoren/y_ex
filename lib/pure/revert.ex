@@ -170,6 +170,12 @@ defmodule Yex.Pure.Revert do
         do: Store.note_formats(s),
         else: s
 
+    s =
+      for {bid, %{kind: :weak_link}} <- saved.branches,
+          not is_map_key(s.branches, bid),
+          reduce: s,
+          do: (s -> Store.note_weak(s, :weak_link, bid))
+
     # a deleted type lost its branch to the garbage collection too
     %{s | branches: Map.merge(saved.branches, s.branches)}
   end

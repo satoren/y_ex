@@ -298,7 +298,8 @@ defmodule Yex.LocalDocServer do
   @impl true
   def handle_call({__MODULE__, :step1, payload}, _from, state) do
     reply =
-      with {:ok, sv} <- Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end),
+      with {:ok, sv} <-
+             Decode.guard(payload, fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end),
            {:ok, diff} <- LocalDoc.encode_state_as_update(state.doc, sv) do
         local_sv = LocalDoc.encode_state_vector(state.doc)
         aw = if state.awareness, do: LocalAwareness.encode_update(state.awareness)
@@ -322,7 +323,7 @@ defmodule Yex.LocalDocServer do
 
   @impl true
   def handle_cast({__MODULE__, :update, payload, origin}, state) do
-    case Decode.guard(fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
+    case Decode.guard(payload, fn -> {:ok, elem(Lib0.read_var_buf(payload), 0)} end) do
       {:ok, update} -> state |> apply_client_update(update, origin) |> noreply()
       {:error, reason} -> state |> log_failure(reason, origin) |> noreply()
     end

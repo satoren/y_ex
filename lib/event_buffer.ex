@@ -109,21 +109,7 @@ defmodule Yex.EventBuffer do
   Raises `ArgumentError` unless called by the process that created the buffer.
   """
   @spec take(t) :: [event]
-  def take(buffer) do
-    # The native take returns at most a batch at a time, so that one call holds the buffer
-    # for a bounded time: take until it returns none.
-    case Yex.Nif.event_buffer_take(buffer) do
-      [] -> []
-      events -> take_rest(buffer, [events])
-    end
-  end
-
-  defp take_rest(buffer, batches) do
-    case Yex.Nif.event_buffer_take(buffer) do
-      [] -> batches |> Enum.reverse() |> Enum.concat()
-      events -> take_rest(buffer, [events | batches])
-    end
-  end
+  def take(buffer), do: Yex.Nif.event_buffer_take(buffer)
 
   @doc """
   Drops the events in the buffer without taking them, and returns how many it dropped.

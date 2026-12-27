@@ -5,7 +5,7 @@ defmodule Yex.Pure.Guard do
   # or table that was. An Elixir term cannot tell, so a handle carries a guard, which sends
   # a message to the process behind it when its last copy is gone.
   #
-  # Native does this at once, but takes Rust to build. Without Rust, or with
+  # Native does this at once, but takes Rust to build. Without a recent Rust, or with
   # `config :y_ex, native_guard: false`, it is Polling, which notices within about a second.
 
   @impl_module (case Code.ensure_compiled(Yex.Pure.Guard.Native) do
@@ -25,6 +25,13 @@ defmodule Yex.Pure.Guard do
     defdelegate first(message), to: @impl_module
   else
     def first(message), do: new(self(), message)
+  end
+
+  @doc "What `Yex.Pure.Supervisor` runs for the guards."
+  if @impl_module == Yex.Pure.Guard.Polling do
+    def children, do: [@impl_module]
+  else
+    def children, do: []
   end
 
   @doc "The module that does the work."

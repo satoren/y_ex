@@ -148,6 +148,12 @@ defmodule Yex.Pure.Lib0 do
 
   def read_var_buf(bin), do: read_var_string(bin)
 
+  @doc "Like read_var_string/1 for what must be UTF-8, as text is for Yjs, which cannot read it otherwise."
+  def read_text(bin) do
+    {s, _rest} = read = read_var_string(bin)
+    if String.valid?(s), do: read, else: throw(:invalid_utf8)
+  end
+
   def read_any(bin), do: read_any(bin, 0)
 
   defp read_any(<<127, rest::binary>>, _), do: {:undefined, rest}
@@ -158,7 +164,7 @@ defmodule Yex.Pure.Lib0 do
   defp read_any(<<122, n::signed-64, rest::binary>>, _), do: {n, rest}
   defp read_any(<<121, rest::binary>>, _), do: {false, rest}
   defp read_any(<<120, rest::binary>>, _), do: {true, rest}
-  defp read_any(<<119, rest::binary>>, _), do: read_var_string(rest)
+  defp read_any(<<119, rest::binary>>, _), do: read_text(rest)
 
   defp read_any(<<tag, _::binary>>, depth) when tag in 117..118 and depth >= @max_depth,
     do: throw(:unexpected_value)
@@ -168,7 +174,7 @@ defmodule Yex.Pure.Lib0 do
 
     {pairs, rest} =
       read_n(rest, len, fn r ->
-        {k, r} = read_var_string(r)
+        {k, r} = read_text(r)
         {v, r} = read_any(r, depth + 1)
         {{k, v}, r}
       end)

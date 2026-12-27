@@ -3,7 +3,7 @@ defmodule Yex.Pure.Events do
   # Builds shared type events at commit (port of Yjs YEvent / YTextEvent) and posts
   # them for the observe / observe_deep subscriptions.
   import Yex.Pure.Item
-  alias Yex.Pure.{Store, Types, Text, Content, Txn}
+  alias Yex.Pure.{Store, Types, Text, Content, Txn, Weak}
 
   def emit(%{subs: subs} = s) when map_size(subs) == 0, do: s
 
@@ -18,18 +18,35 @@ defmodule Yex.Pure.Events do
   end
 
   defp do_emit(s, t, observers) do
-    changed =
-      t.changed
-      |> Enum.filter(fn {bid, _} -> Types.alive?(s, bid) end)
-
     {shallow, deep} = Enum.split_with(observers, &(&1.kind == :observe))
     s = %{s | txn: for_events(s, t)}
     t = s.txn
+    links = Weak.referring(s)
+    changed = changed(s, t, links)
 
     s
     |> emit_shallow(t, changed, shallow)
-    |> emit_deep(t, changed, deep)
+    |> emit_deep(t, changed, links, deep)
   end
+
+  # the types that changed, and the weak links to what did
+  defp changed(s, t, links) do
+    types = Enum.filter(t.changed, fn {bid, _} -> Types.alive?(s, bid) end)
+
+    linked =
+      for {link, type, key, source} <- links,
+          %{^type => keys} <- [t.changed],
+          key in keys,
+          not Store.created_here?(s, t.before_state, link),
+          key != nil or Weak.any_in_range?(s, source, &touched?(t, &1, &2, &3)),
+          do: {link, MapSet.new()}
+
+    types ++ linked
+  end
+
+  # whether the units from..to-1 of `it` hold something added or deleted
+  defp touched?(t, itm(id: {c, k}), from, to),
+    do: k + to > Map.get(t.before_state, c, 0) or Store.ds_covers?(t.deleted, {c, k + from})
 
   # only for building the events: which structs of which type this transaction touched, and
   # what it deleted
@@ -43,7 +60,8 @@ defmodule Yex.Pure.Events do
   def type_events(%{txn: t} = s, doc, bid) do
     s = %{s | txn: for_events(s, t)}
     t = s.txn
-    changed = Enum.filter(t.changed, fn {b, _} -> Types.alive?(s, b) end)
+    links = Weak.referring(s)
+    changed = changed(s, t, links)
 
     shallow =
       case List.keyfind(changed, bid, 0) do
@@ -52,7 +70,7 @@ defmodule Yex.Pure.Events do
       end
 
     # in the order Events.emit/1 gives them
-    entries = Enum.reverse(for {b, keys} <- changed, bid in ancestors(s, b), do: {b, keys})
+    entries = Enum.reverse(for {b, keys} <- changed, bid in ancestors(s, b, links), do: {b, keys})
 
     deep =
       if entries != [] and Types.alive?(s, bid) do
@@ -74,12 +92,13 @@ defmodule Yex.Pure.Events do
   end
 
   # every changed type notifies all its ancestors (including itself)
-  defp emit_deep(s, _t, _changed, []), do: s
+  defp emit_deep(s, _t, _changed, _links, []), do: s
 
-  defp emit_deep(s, t, changed, observers) do
+  defp emit_deep(s, t, changed, links, observers) do
     by_target =
       Enum.reduce(changed, %{}, fn {bid, keys}, acc ->
-        ancestors(s, bid)
+        s
+        |> ancestors(bid, links)
         |> Enum.reduce(acc, fn anc, acc ->
           Map.update(acc, anc, [{bid, keys}], &[{bid, keys} | &1])
         end)
@@ -106,16 +125,36 @@ defmodule Yex.Pure.Events do
     end
   end
 
-  defp ancestors(s, bid) do
-    case bid do
-      {:root, _} ->
-        [bid]
+  # `bid` and what it is in. That includes the weak links to one of these, and what they are in.
+  defp ancestors(s, bid, []), do: parents(s, bid)
+  defp ancestors(s, bid, links), do: s |> with_links([bid], links, []) |> Enum.reverse()
 
-      {:item, id} ->
-        case Store.get_item(s, id) do
-          itm(parent: p) when p != nil -> [bid | ancestors(s, p)]
-          _ -> [bid]
-        end
+  defp with_links(_s, [], _links, seen), do: seen
+
+  defp with_links(s, [bid | rest], links, seen) do
+    new = s |> parents(bid) |> Enum.take_while(&(&1 not in seen))
+    referring = for {link, _, _, _} = l <- links, Enum.any?(new, &refers?(s, l, &1)), do: link
+    with_links(s, referring ++ rest, links, Enum.reverse(new, seen))
+  end
+
+  defp refers?(_s, _link, {:root, _}), do: false
+
+  defp refers?(s, {_, type, key, source}, {:item, id}) do
+    case Store.get_item(s, id) do
+      itm(parent: ^type, parent_sub: ^key) ->
+        key != nil or Weak.any_in_range?(s, source, fn it, _, _ -> itm(it, :id) == id end)
+
+      _ ->
+        false
+    end
+  end
+
+  defp parents(_s, {:root, _} = bid), do: [bid]
+
+  defp parents(s, {:item, id} = bid) do
+    case Store.get_item(s, id) do
+      itm(parent: p) when p != nil -> [bid | parents(s, p)]
+      _ -> [bid]
     end
   end
 
@@ -371,6 +410,13 @@ defmodule Yex.Pure.Events do
     b = Store.branch(s, bid)
     target = Types.out_type(s, doc, bid)
     {p, s} = path(s, current_target, bid)
+
+    if b.kind == :weak_link,
+      do: {%Yex.WeakLinkEvent{path: p, target: target}, s},
+      else: type_event(s, t, doc, bid, b, keys, p, target)
+  end
+
+  defp type_event(s, t, doc, bid, b, keys, p, target) do
     key_set = keys |> MapSet.delete(nil)
 
     {delta, s} =

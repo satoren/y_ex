@@ -111,6 +111,7 @@ defmodule Yex.Pure.Ops do
 
   # The root `name` as a `kind`, whatever it was before.
   def root(%LocalDoc{store: s, handle: h} = doc, name, kind) do
+    Types.name!(name)
     {s, bid} = Store.get_or_create_root(s, name, kind)
     {%{doc | store: s}, Types.out_type(s, h, bid)}
   end
@@ -151,13 +152,17 @@ defmodule Yex.Pure.Ops do
 
   # The text functions also work on XML texts.
 
-  def text_insert(doc, type, index, content) when is_binary(content) do
+  def text_insert(doc, type, index, content) do
+    Types.name!(content)
+
     edit(doc, type, fn s, bid ->
       Text.insert(s, bid, insert_index(index, Text.length(s, bid)), content)
     end)
   end
 
   def text_insert(doc, type, index, content, attributes) do
+    Types.name!(content)
+
     edit(doc, type, fn s, bid ->
       index = insert_index(index, Text.length(s, bid))
       Text.insert(s, bid, index, content, Text.to_attrs(attributes))
@@ -183,13 +188,17 @@ defmodule Yex.Pure.Ops do
   end
 
   def text_format(doc, type, index, length, attributes) do
+    Types.index!(index)
+    Types.length!(length)
+    attributes = Text.to_attrs(attributes)
+
     edit(doc, type, fn s, bid ->
       len = Text.length(s, bid)
       index = if index < 0, do: len + index, else: index
 
       # (the length may go past the end)
       if index in 0..len//1 and length > 0,
-        do: Text.format(s, bid, index, length, Text.to_attrs(attributes)),
+        do: Text.format(s, bid, index, length, attributes),
         else: s
     end)
   end
@@ -241,8 +250,11 @@ defmodule Yex.Pure.Ops do
   def array_insert_and_get(doc, type, index, value),
     do: list_insert_and_get(doc, type, index, Types.to_input(value))
 
-  def array_insert_list(doc, type, index, values),
-    do: list_insert(doc, type, index, Enum.map(values, &{:any, Types.to_any!(&1)}))
+  def array_insert_list(doc, type, index, values) when is_list(values),
+    do: list_insert(doc, type, index, Enum.map(values, &{:any, Types.to_plain!(&1)}))
+
+  def array_insert_list(_doc, _type, _index, _values),
+    do: raise(ArgumentError, "argument error")
 
   def array_delete(doc, type, index, length), do: list_delete(doc, type, index, length)
 
@@ -277,11 +289,15 @@ defmodule Yex.Pure.Ops do
   # ------------------------------------------------------------------ map
 
   def map_set(doc, type, key, value) do
+    Types.name!(key)
     input = Types.to_input(value)
     edit(doc, type, &Types.map_set(&1, &2, key, input))
   end
 
-  def map_delete(doc, type, key), do: edit(doc, type, &Types.map_delete(&1, &2, key))
+  def map_delete(doc, type, key) do
+    Types.name!(key)
+    edit(doc, type, &Types.map_delete(&1, &2, key))
+  end
 
   def map_clear(doc, type), do: edit(doc, type, &Types.map_clear/2)
 
@@ -294,6 +310,8 @@ defmodule Yex.Pure.Ops do
   def map_size(doc, type), do: look(doc, type, &Types.map_size(&1, &2))
 
   def map_fetch(%LocalDoc{handle: h} = doc, type, key) do
+    Types.name!(key)
+
     look(doc, type, fn s, bid ->
       case Types.map_get_item(s, bid, key) do
         nil -> :error
@@ -302,10 +320,15 @@ defmodule Yex.Pure.Ops do
     end)
   end
 
-  def map_has_key?(doc, type, key),
-    do: look(doc, type, &(Types.map_get_item(&1, &2, key) != nil))
+  def map_has_key?(doc, type, key) do
+    Types.name!(key)
+    look(doc, type, &(Types.map_get_item(&1, &2, key) != nil))
+  end
 
-  def map_link(doc, type, key), do: look(doc, type, &Weak.link(&1, &2, key))
+  def map_link(doc, type, key) do
+    Types.name!(key)
+    look(doc, type, &Weak.link(&1, &2, key))
+  end
 
   # ------------------------------------------------------------------ xml
 
@@ -366,14 +389,16 @@ defmodule Yex.Pure.Ops do
   def xml_tag(doc, type), do: look(doc, type, &Store.branch(&1, &2).tag)
 
   def xml_set_attribute(doc, type, key, value) do
+    Types.name!(key)
     input = Types.to_input(value)
     edit(doc, type, &Types.map_set(&1, &2, key, input))
   end
 
-  def xml_delete_attribute(doc, type, key),
-    do: edit(doc, type, &Types.map_delete(&1, &2, key))
+  def xml_delete_attribute(doc, type, key), do: map_delete(doc, type, key)
 
   def xml_attribute(%LocalDoc{handle: h} = doc, type, key) do
+    Types.name!(key)
+
     look(doc, type, fn s, bid ->
       it = Types.map_get_item(s, bid, key)
       it && Types.item_value(s, h, it)
@@ -438,10 +463,10 @@ defmodule Yex.Pure.Ops do
     end)
   end
 
-  defp list_get(s, bid, index) when index < 0,
-    do: Types.list_get(s, bid, Types.list_length(s, bid) + index)
-
-  defp list_get(s, bid, index), do: Types.list_get(s, bid, index)
+  defp list_get(s, bid, index) do
+    index = if Types.index!(index) < 0, do: Types.list_length(s, bid) + index, else: index
+    Types.list_get(s, bid, index)
+  end
 
   defp nested(s, h, it),
     do: if(Types.nested?(it), do: {:ok, Types.out_value(s, h, it)}, else: :error)
@@ -456,13 +481,14 @@ defmodule Yex.Pure.Ops do
   end
 
   # insertion point: -1 is the end
-  defp insert_index(index, len) when index < 0, do: max(0, len + index + 1)
-  defp insert_index(index, len), do: min(index, len)
+  defp insert_index(index, len) do
+    if Types.index!(index) < 0, do: max(0, len + index + 1), else: min(index, len)
+  end
 
   # existing part of a range: -1 is the last unit; nil when empty
   defp range(index, length, len) do
-    index = if index < 0, do: len + index, else: index
-    length = min(length, len - index)
+    index = if Types.index!(index) < 0, do: len + index, else: index
+    length = min(Types.length!(length), len - index)
     if index < 0 or length <= 0, do: nil, else: {index, length}
   end
 
@@ -475,9 +501,18 @@ defmodule Yex.Pure.Ops do
 
   def undo_manager(%LocalDoc{store: s, handle: h} = doc, scope, opts) do
     LocalDoc.check_no_transaction!(doc)
+    check_undo_options!(opts)
     um = %Yex.UndoManager{reference: make_ref(), doc: h}
     {s, bid} = open(s, scope)
     {%{doc | store: Undo.new(s, um, bid, opts.capture_timeout, opts.tracked_origins || [])}, um}
+  end
+
+  def check_undo_options!(%{capture_timeout: timeout, tracked_origins: origins}) do
+    unless is_integer(timeout) and timeout >= 0,
+      do: raise(ArgumentError, "invalid value for :capture_timeout: #{inspect(timeout)}")
+
+    unless origins == nil or is_list(origins),
+      do: raise(ArgumentError, "invalid value for :tracked_origins: #{inspect(origins)}")
   end
 
   def undo_expand_scope(%LocalDoc{store: s} = doc, um, scope) do

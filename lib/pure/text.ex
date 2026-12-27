@@ -183,9 +183,8 @@ defmodule Yex.Pure.Text do
 
   # ------------------------------------------------------------------ operations
 
-  def insert(s, bid, index, str, attrs \\ nil) do
-    u = Content.internal(str)
-
+  # `u` is UTF-8 (Types.name!/1)
+  def insert(s, bid, index, u, attrs \\ nil) do
     if u == "" do
       s
     else
@@ -429,7 +428,7 @@ defmodule Yex.Pure.Text do
   # Yjs: a range that goes past the end makes the text longer. Quill takes every text to end
   # with a newline, which its deltas count, and which is not in the text.
   defp add_newlines(s, bid, %{right: nil} = pos, n) when n > 0 do
-    content = {:string, Content.internal(String.duplicate("\n", n))}
+    content = {:string, String.duplicate("\n", n)}
     {s, id} = Types.create_item(s, bid, pos.left, nil, content)
     {s, forward(s, %{pos | right: id})}
   end
@@ -502,21 +501,31 @@ defmodule Yex.Pure.Text do
 
   # ------------------------------------------------------------------ delta
 
-  def apply_delta(s, bid, delta) do
+  def apply_delta(s, bid, delta) when is_list(delta) do
     apply_ops(s, bid, Enum.map(delta, &(&1 |> normalize_delta() |> delta_op())))
   end
 
+  def apply_delta(_s, _bid, _delta), do: raise(ArgumentError, "argument error")
+
+  @doc "`apply_delta/3` for the delta of a prelim, which raises as its other contents do."
+  def fill(s, bid, delta) do
+    apply_delta(s, bid, delta)
+  rescue
+    ArgumentError -> :erlang.error(:invalid_variant)
+  end
+
   defp delta_op(%{insert: v} = d) do
-    input = if is_binary(v), do: {:string, Content.internal(v)}, else: embed_input(v)
+    # (a binary that is no text goes in as a Yex.Buffer)
+    input = if is_binary(v) and String.valid?(v), do: {:string, v}, else: embed_input(v)
     {:insert, input, to_attrs(Map.get(d, :attributes) || %{})}
   end
 
-  defp delta_op(%{delete: n}), do: {:delete, n}
+  defp delta_op(%{delete: n}), do: {:delete, Types.length!(n)}
 
   defp delta_op(%{retain: n} = d),
-    do: {:retain, n, to_attrs(Map.get(d, :attributes) || %{})}
+    do: {:retain, Types.length!(n), to_attrs(Map.get(d, :attributes) || %{})}
 
-  defp delta_op(_d), do: :noop
+  defp delta_op(_d), do: raise(ArgumentError, "argument error")
 
   def embed_input(v) do
     case Types.to_input(v) do
@@ -569,8 +578,15 @@ defmodule Yex.Pure.Text do
     end)
   end
 
-  def to_attrs(attrs) when is_map(attrs),
-    do: Map.new(attrs, fn {k, v} -> {Kernel.to_string(k), Types.to_any!(v)} end)
+  defp normalize_delta(_), do: raise(ArgumentError, "argument error")
+
+  def to_attrs(attrs) when is_map(attrs) and not is_struct(attrs),
+    do: Map.new(attrs, fn {k, v} -> {attr_name!(k), Types.to_plain!(v)} end)
+
+  def to_attrs(_), do: raise(ArgumentError, "argument error")
+
+  defp attr_name!(k) when is_atom(k), do: Atom.to_string(k)
+  defp attr_name!(k), do: Types.name!(k)
 
   @doc "Delta of the current content."
   def to_delta(s, doc, bid) do
