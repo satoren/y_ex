@@ -98,6 +98,13 @@ defmodule Yex.LocalDoc do
   @type xml_prelim ::
           Yex.XmlElementPrelim.t() | Yex.XmlTextPrelim.t() | Yex.XmlFragmentPrelim.t()
 
+  @type prelim ::
+          Yex.TextPrelim.t()
+          | Yex.ArrayPrelim.t()
+          | Yex.MapPrelim.t()
+          | Yex.WeakPrelim.t()
+          | xml_prelim()
+
   @typedoc """
   What reading an entry gives: a nested shared type as its struct, a sub document, or a
   plain value. Integers are read as floats, as in JavaScript.
@@ -286,6 +293,26 @@ defmodule Yex.LocalDoc do
   @doc "The content of the shared type, and of everything nested in it, as a JSON value."
   @spec to_json(t(), shared_type()) :: term()
   def to_json(%__MODULE__{} = doc, type) when is_shared_type(type), do: Ops.to_json(doc, type)
+
+  @doc """
+  The shared type, and everything nested in it, as a prelim: insert that to make a copy,
+  in this document or another. The copy has nothing to do with the original afterwards.
+
+      iex> alias Yex.LocalDoc
+      iex> tasks = LocalDoc.array("tasks")
+      iex> doc = LocalDoc.new()
+      iex> task = Yex.MapPrelim.from(%{"title" => "milk"})
+      iex> {doc, task} = LocalDoc.Array.insert_and_get(doc, tasks, 0, task)
+      iex> doc = LocalDoc.Array.push(doc, tasks, LocalDoc.as_prelim(doc, task))
+      iex> LocalDoc.to_json(doc, tasks)
+      [%{"title" => "milk"}, %{"title" => "milk"}]
+
+  A weak link is copied as a link to the same place, so it only works in the same
+  document. Values that are no shared types are returned as they are, so anything read
+  from a document can be given.
+  """
+  @spec as_prelim(t(), value()) :: prelim() | value()
+  def as_prelim(%__MODULE__{} = doc, value), do: Yex.Pure.Prelim.of(doc, value)
 
   @doc "Evaluates a JSONPath query, see `Yex.Doc.json_path/2`."
   @spec json_path(t(), String.t()) :: {:ok, [term()]} | {:error, term()}

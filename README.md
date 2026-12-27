@@ -40,7 +40,7 @@ doc = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "Hello")
 
 **The next major version removes `Yex.Doc` and everything else that runs on yrs, and keeps
 `Yex.LocalDoc`.** [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md) shows
-what to change, and what `Yex.LocalDoc` cannot do yet.
+what to change.
 
 ## Feature parity
 

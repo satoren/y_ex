@@ -59,6 +59,7 @@ The functions on updates without a document are in `Yex.LocalDoc.Update`, and th
 | `Yex.merge_updates(updates)`, `Yex.diff_update(update, sv)` | `LocalDoc.Update.merge(updates)`, `LocalDoc.Update.diff(update, sv)` |
 | `Yex.encode_state_vector_from_update(update)`, `Yex.parse_update_meta(update)` | `LocalDoc.Update.state_vector(update)`, `LocalDoc.Update.meta(update)` |
 | `Yex.convert_update_format_v1_to_v2(update)`, `..._v2_to_v1` | `LocalDoc.Update.to_v2(update)`, `LocalDoc.Update.to_v1(update)` |
+| `Yex.update_debug_v1(update)`, `..._v2` | `LocalDoc.Update.debug(update)`, `debug(update, :v2)`; the text looks different |
 | `Yex.decode_state_vector(sv)` | `LocalDoc.Update.decode_state_vector(sv)` |
 | `{:ok, bytes} = Yex.StickyIndex.encode(sticky)`, `decode(doc, bytes)` | `bytes = LocalDoc.StickyIndex.encode(sticky)`, `LocalDoc.StickyIndex.decode(bytes)` |
 | `Yex.StickyIndex.to_json(sticky)`, `from_json(json, doc)` | `LocalDoc.StickyIndex.to_json(sticky)`, `LocalDoc.StickyIndex.from_json(json)` |
@@ -87,6 +88,7 @@ the same prelims (`Yex.TextPrelim`, `Yex.MapPrelim`, ...). These have another na
 | `Yex.Array.slice(a, i, n)`, `member?(a, value)` | `Enum.slice/3`, `Enum.member?/2` on `LocalDoc.Array.to_list(doc, a)` |
 | `Yex.Text.quote(t, i, n)`, `Yex.Array.quote(a, i, n)` | `LocalDoc.Text.quote_range(doc, t, i, n)`, `LocalDoc.Array.quote_range(doc, a, i, n)` |
 | `Yex.Map.to_json(m)`, `Yex.Array.to_json(a)` | `LocalDoc.to_json(doc, m)` |
+| `Yex.Map.as_prelim(m)` and that of the other types | `LocalDoc.as_prelim(doc, m)` for all of them |
 | `Yex.XmlElement.get_attribute(e, k)`, `insert_attribute(e, k, v)` | `LocalDoc.XmlElement.attribute(doc, e, k)`, `set_attribute(doc, e, k, v)` |
 | `Yex.XmlElement.get_tag(e)` | `LocalDoc.XmlElement.tag(doc, e)` |
 | `Yex.XmlFragment.tree_walker(f)`, `query_selector_all(f, "p")` | `LocalDoc.XmlFragment.descendants(doc, f)`, `elements(doc, f, "p")` |
@@ -200,12 +202,7 @@ and `bind/3` returns the loaded document together with the state for the other c
 To handle protocol messages yourself, `Yex.LocalSync.encode/2` and `decode/2` take the place
 of `Yex.Sync.message_encode/1` and `message_decode/1`, with the same terms.
 
-## What Yex.LocalDoc does not do yet
+## What is slower
 
-These have no replacement in Elixir. If you need one of them, stay on `Yex.Doc` for now:
-
-- Copying a shared type as a prelim (`as_prelim`).
-- Printing an update for debugging (`Yex.update_debug_v1/1`).
-
-Some operations are also slower than on yrs, most of all encoding a large document as a
-whole, loading one, and reading a long text as a string.
+`Yex.LocalDoc` covers what `Yex.Doc` does. Some operations are slower than on yrs, most of
+all encoding a large document as a whole, loading one, and reading a long text as a string.
