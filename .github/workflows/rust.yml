@@ -57,20 +57,23 @@ jobs:
         RUSTFLAGS: -C target-feature=+crt-static -C link-arg=-Wl,--unresolved-symbols=ignore-all
 
   msrv:
-    name: Minimum supported Rust version
+    name: Minimum supported Rust version (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        crate: [yex, yex_guard, yex_pure]
 
     steps:
     - uses: actions/checkout@v7
     - name: Read rust-version from Cargo.toml
-      run: echo "MSRV=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' native/yex/Cargo.toml)" >> "$GITHUB_ENV"
+      run: echo "MSRV=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' native/${{ matrix.crate }}/Cargo.toml)" >> "$GITHUB_ENV"
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@master
       with:
         toolchain: ${{ env.MSRV }}
     - uses: Swatinem/rust-cache@v2
       with:
-        workspaces: native/yex
+        workspaces: native/${{ matrix.crate }}
     - name: Check
       run: cargo check --locked
-      working-directory: native/yex
+      working-directory: native/${{ matrix.crate }}

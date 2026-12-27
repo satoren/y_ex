@@ -3,6 +3,7 @@ name = "yex_pure"
 version = "0.1.0"
 authors = []
 edition = "2021"
+rust-version = "1.91"
 
 [lib]
 name = "yex_pure"
