@@ -173,6 +173,18 @@ defmodule Yex.FuzzFindingsTest do
     end
   end
 
+  test "the character after a dot in a JSONPath is a code point, as in yrs" do
+    # (the name starts with "e" and a combining accent)
+    name = "e\u0301"
+    doc = LocalDoc.Map.set(LocalDoc.new(), LocalDoc.map("m"), "e", 1)
+    yrs = Yex.Doc.new()
+    :ok = Yex.apply_update(yrs, LocalDoc.encode_state_as_update!(doc))
+
+    for path <- [".m." <> name, ".\r\n"] do
+      assert {path, LocalDoc.json_path(doc, path)} == {path, Yex.Doc.json_path(yrs, path)}
+    end
+  end
+
   test "floats in an XML string are written without an exponent, as in yrs" do
     x = LocalDoc.xml_fragment("x")
 
