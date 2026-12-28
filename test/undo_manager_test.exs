@@ -1399,15 +1399,28 @@ defmodule Yex.UndoManagerTest do
 
       # Keeping the managers alive makes the race far more frequent (measured), so they
       # are held until the end of a round. A busy machine can get through a round without
-      # hitting it.
-      round = fn ->
-        for _ <- 1..2_000 do
-          try do
-            {:ok, _} = UndoManager.new(doc, text)
-          rescue
-            Yex.TransactionAcqError -> :busy
-          end
+      # hitting it. A round ends once it was hit a few times: each hit is a caught panic of
+      # yrs, which writes to stderr on a scheduler thread, and hundreds of them in a row held
+      # up the tests running at the same time (seen on Windows).
+      create = fn ->
+        try do
+          {:ok, _} = UndoManager.new(doc, text)
+        rescue
+          Yex.TransactionAcqError -> :busy
         end
+      end
+
+      round = fn ->
+        {results, _} =
+          Enum.reduce_while(1..2_000, {[], 0}, fn _, {results, hits} ->
+            case create.() do
+              :busy when hits == 4 -> {:halt, {[:busy | results], 5}}
+              :busy -> {:cont, {[:busy | results], hits + 1}}
+              created -> {:cont, {[created | results], hits}}
+            end
+          end)
+
+        results
       end
 
       results =
