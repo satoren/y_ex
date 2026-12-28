@@ -1,5 +1,3 @@
-Code.require_file("support/fuzz_support.ex", __DIR__)
-
 defmodule Fuzz.Edits do
   # The bytes are edits of several documents that exchange updates, late and in any order.
   # In the end all hold the same.
@@ -66,6 +64,7 @@ defmodule Fuzz.Edits do
 
     case pop.(history, old) do
       {:ok, doc, history} ->
+        check_undone(st, doc, history)
         {st |> put(i, doc) |> put_in([:docs, i, :history], history) |> send_diff(old, doc), data}
 
       _ ->
@@ -86,6 +85,34 @@ defmodule Fuzz.Edits do
     check_revert(old, doc)
     st = st |> put(i, doc) |> put_in([:docs, i, :history], UndoHistory.record(history, old, doc))
     {send_diff(st, old, doc), data}
+  end
+
+  # An undo can leave a document that reads well, but that a later change trips over. Such
+  # changes are tried on copies: the updates sent so far, and undoing the rest after someone
+  # else has deleted everything.
+  defp check_undone(st, doc, history) do
+    for update <- st.sent, do: apply!(doc, update)
+    peer = sync(new(94, st.kind), doc, :v1)
+    undo_all(sync(doc, delete_all(peer), :v1), history, 20)
+  end
+
+  defp delete_all(doc) do
+    for type <- roots(), reduce: doc do
+      doc ->
+        case type do
+          %LocalDoc.Map{} -> LocalDoc.Map.clear(doc, type)
+          %mod{} -> mod.delete(doc, type, 0, mod.length(doc, type))
+        end
+    end
+  end
+
+  defp undo_all(_doc, _history, 0), do: :ok
+
+  defp undo_all(doc, history, n) do
+    case UndoHistory.undo(history, doc) do
+      {:ok, doc, history} -> undo_all(doc, history, n - 1)
+      _ -> :ok
+    end
   end
 
   # Taking in an update can delete formats that have become useless: the others get that too,

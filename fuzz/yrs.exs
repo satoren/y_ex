@@ -1,0 +1,236 @@
+defmodule Fuzz.Yrs do
+  # What a `Yex.LocalDoc` and a `Yex.Doc` (yrs) with the same content say about it: the
+  # matches of a JSONPath, and XML as a string. The first byte picks which.
+  use Kabeam.Target, instrument: Fuzz.Support.modules()
+
+  import Fuzz.Support
+  import Kabeam.Data
+  alias Yex.{Doc, LocalDoc}
+  alias Yex.Pure.JsonPath
+  require LocalDoc
+
+  @x LocalDoc.xml_fragment("x")
+
+  @impl true
+  def setup do
+    {:ok, _} = Application.ensure_all_started(:y_ex)
+    :ok
+  end
+
+  @impl true
+  def fuzz(<<pick, data::binary>>) do
+    case rem(pick, 3) do
+      0 -> data |> content() |> json_path()
+      1 -> json_path({path_doc(1), data})
+      2 -> xml(data)
+    end
+  end
+
+  def fuzz(<<>>), do: :ok
+
+  ## JSONPath
+
+  defp content(data) do
+    {value, data} = value(data, 3)
+    {path_doc(value), path(data, 8)}
+  end
+
+  @names ["m", "a", "x", "t", "k", "n", "é"]
+  @brackets ["[*]", "[0:2]", "[1:]", "[:1]", "[::2]", "[0,1]", "[1,-1]", "['m','a']", "['k','n']"]
+
+  defp path(data, n) when data == <<>> or n == 0, do: ""
+
+  defp path(data, n) do
+    {what, data} = integer(data, 0..9)
+
+    {part, data} =
+      case what do
+        0 -> member(data, ["$", "@"])
+        1 -> {"..", data}
+        2 -> member(data, [".*", "*"])
+        what when what in 3..5 -> name(data, ".", "")
+        6 -> name(data, "['", "']")
+        what when what in 7..8 -> index(data)
+        9 -> member(data, @brackets)
+      end
+
+    part <> path(data, n - 1)
+  end
+
+  defp name(data, before, behind) do
+    {name, data} = member(data, @names)
+    {before <> name <> behind, data}
+  end
+
+  defp index(data) do
+    {i, data} = integer(data, -3..3)
+    {"[#{i}]", data}
+  end
+
+  defp path_doc(value) do
+    element = Yex.XmlElementPrelim.new("p", [Yex.XmlTextPrelim.from("in")], %{"k" => "v"})
+
+    LocalDoc.new(client_id: 1)
+    |> LocalDoc.Array.insert_list(LocalDoc.array("a"), 0, [value, 1, %{"k" => [value, nil]}])
+    |> LocalDoc.Map.set(LocalDoc.map("m"), "k", value)
+    |> LocalDoc.Map.set(LocalDoc.map("m"), "n", Yex.ArrayPrelim.from([1, "s", 3]))
+    |> LocalDoc.Map.set(LocalDoc.map("m"), "é", Yex.MapPrelim.from(%{"k" => value}))
+    |> LocalDoc.XmlFragment.insert(@x, 0, element)
+    |> LocalDoc.Text.insert(LocalDoc.text("t"), 0, "txt")
+  end
+
+  defp json_path({doc, path}) do
+    ours = if few_matches?(path), do: LocalDoc.json_path(doc, path)
+
+    if ours && defined?(path) do
+      case remote_matches(doc, path) do
+        :panic -> :ok
+        theirs -> same!(theirs, matches(ours, &local(doc, &1)), "matches of #{inspect(path)}")
+      end
+    end
+  end
+
+  # (yrs panics on some malformed paths, such as "[',")
+  defp remote_matches(doc, path) do
+    doc |> yrs() |> Doc.json_path(path) |> matches(&remote/1)
+  rescue
+    e in ErlangError ->
+      if e.original == :nif_panicked, do: :panic, else: reraise(e, __STACKTRACE__)
+  end
+
+  # (each `..` and `*` multiplies the matches)
+  defp few_matches?(path), do: length(:binary.matches(path, ["..", "*"])) <= 4
+
+  # For a slice that ends before it starts and for a step of 0, yrs wraps around or panics.
+  defp defined?(path) do
+    case JsonPath.parse(path) do
+      {:ok, tokens} -> not Enum.any?(tokens, &odd_slice?/1)
+      # (the NIF takes strings only)
+      {:error, _} -> String.valid?(path)
+    end
+  end
+
+  defp odd_slice?({:slice, from, to, by}), do: by == 0 or to < from
+  defp odd_slice?(_token), do: false
+
+  # (the order of the entries of a map is not defined)
+  defp matches({:ok, values}, read), do: {:ok, values |> Enum.map(read) |> Enum.sort()}
+  defp matches(error, _read), do: error
+
+  defp local(doc, %mod{} = t) when LocalDoc.is_shared_type(t) do
+    if mod in [LocalDoc.Array, LocalDoc.Map],
+      do: {kind(mod), LocalDoc.to_json(doc, t)},
+      else: {kind(mod), mod.to_string(doc, t)}
+  end
+
+  defp local(_doc, value), do: value
+
+  defp remote(%mod{} = t) when mod in [Yex.Array, Yex.Map], do: {kind(mod), mod.to_json(t)}
+
+  defp remote(%mod{} = t) when mod in [Yex.Text, Yex.XmlFragment, Yex.XmlElement, Yex.XmlText],
+    do: {kind(mod), mod.to_string(t)}
+
+  defp remote(value), do: value
+
+  defp kind(mod), do: mod |> Module.split() |> List.last()
+
+  ## XML
+
+  defp xml(data) do
+    doc = xml_steps(LocalDoc.new(client_id: 1), data, 12)
+    yrs = Doc.get_xml_fragment(yrs(doc), "x")
+    ours = LocalDoc.XmlFragment.to_string(doc, @x)
+    same!(Yex.XmlFragment.to_string(yrs), ours, "XML string")
+  end
+
+  defp xml_steps(doc, data, n) when data == <<>> or n == 0, do: doc
+
+  defp xml_steps(doc, data, n) do
+    {node, data} = member(data, [@x | LocalDoc.XmlFragment.descendants(doc, @x)])
+    {doc, data} = xml_step(doc, node, data)
+    xml_steps(doc, data, n - 1)
+  end
+
+  defp xml_step(doc, %LocalDoc.XmlText{} = t, data) do
+    {i, data} = integer(data, 0..LocalDoc.XmlText.length(doc, t))
+    {op, data} = integer(data, 0..3)
+
+    case op do
+      0 ->
+        {LocalDoc.XmlText.insert(doc, t, i, "<é&"), data}
+
+      1 ->
+        # (bytes in an embed or a format become a list for others: they are JSON there)
+        {value, data} = value(data, 2, [])
+        {LocalDoc.XmlText.insert_embed(doc, t, i, value), data}
+
+      2 ->
+        {value, data} = value(data, 2, [])
+        n = LocalDoc.XmlText.length(doc, t) - i
+        {LocalDoc.XmlText.format(doc, t, i, n, %{"b" => value}), data}
+
+      3 ->
+        n = LocalDoc.XmlText.length(doc, t) - i
+        {LocalDoc.XmlText.delete(doc, t, i, min(n, 1)), data}
+    end
+  end
+
+  defp xml_step(doc, %mod{} = t, data) do
+    {i, data} = integer(data, 0..mod.length(doc, t))
+    {op, data} = integer(data, 0..4)
+
+    case op do
+      0 ->
+        {mod.insert(doc, t, i, Yex.XmlTextPrelim.from("hey")), data}
+
+      1 ->
+        {value, data} = value(data, 2)
+        {mod.insert(doc, t, i, Yex.XmlElementPrelim.new("p", [], %{"at" => value})), data}
+
+      2 when mod == LocalDoc.XmlElement ->
+        # (one key only: the order of attributes is not defined in yrs)
+        {value, data} = value(data, 2)
+        {mod.set_attribute(doc, t, "at", value), data}
+
+      3 when mod == LocalDoc.XmlElement ->
+        {mod.delete_attribute(doc, t, "at"), data}
+
+      _ ->
+        {mod.delete(doc, t, i, min(mod.length(doc, t) - i, 1)), data}
+    end
+  end
+
+  ## Both
+
+  @buffers [Yex.Buffer.from(<<1, 200>>), Yex.Buffer.from("RIFF"), Yex.Buffer.from("")]
+
+  # (a map has one key at most: the order of more in a string is not defined)
+  defp value(data, depth, buffers \\ @buffers) do
+    simple = [nil, true, false, 0, -7, 1.5, 2.0, 1.0e21, "", "s", "é\"<"] ++ buffers
+    nested = if depth > 0, do: [:list, :map], else: []
+    {value, data} = member(data, simple ++ nested)
+
+    case value do
+      :list ->
+        list(data, 3, &value(&1, depth - 1, buffers))
+
+      :map ->
+        {value, data} = value(data, depth - 1, buffers)
+        {%{"k" => value}, data}
+
+      value ->
+        {value, data}
+    end
+  end
+
+  defp yrs(doc) do
+    yrs = Doc.new()
+    :ok = Yex.apply_update(yrs, LocalDoc.encode_state_as_update!(doc))
+    # what the roots are is not in an update
+    _ = Doc.get_array(yrs, "a")
+    _ = Doc.get_map(yrs, "m")
+    _ = Doc.get_text(yrs, "t")
+    _ = Doc.get_xml_fragment(yrs, "x")
+    yrs
+  end
+end

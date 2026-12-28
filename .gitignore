@@ -46,4 +46,5 @@ test_output_file
 
 # mix fuzz.run (kabeam)
 /fuzz/corpus/
+/fuzz/seeds/
 /fuzz/artifacts/

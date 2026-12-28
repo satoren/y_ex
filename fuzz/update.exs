@@ -1,5 +1,3 @@
-Code.require_file("support/fuzz_support.ex", __DIR__)
-
 defmodule Fuzz.Update do
   # An update from anyone: it is refused with an error, or gives a document that can be
   # read and that survives being encoded. The first byte holds the options.

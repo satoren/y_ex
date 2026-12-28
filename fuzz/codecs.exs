@@ -1,5 +1,3 @@
-Code.require_file("support/fuzz_support.ex", __DIR__)
-
 defmodule Fuzz.Codecs do
   # The smaller formats: what is read must be written the same way again. The first byte
   # picks the format.
