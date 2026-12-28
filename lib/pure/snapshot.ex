@@ -5,8 +5,6 @@ defmodule Yex.Pure.Snapshot do
 
   alias Yex.Pure.{Lib0, Store, Update}
 
-  @max_client 9_007_199_254_740_991
-
   def take(%Store{} = s), do: {s.sv, Store.ds_from_store(s)}
 
   @doc "Canonical bytes (clients descending, ranges merged)."
@@ -47,7 +45,7 @@ defmodule Yex.Pure.Snapshot do
 
     {ds, rest} =
       Enum.reduce(1..n//1, {%{}, rest}, fn _, {ds, r} ->
-        {client, r} = read_client(r)
+        {client, r} = Lib0.read_client(r)
         {m, r} = Lib0.read_var_uint(r)
 
         {ranges, r} = read_ranges(r, m, version, 0, [])
@@ -64,7 +62,7 @@ defmodule Yex.Pure.Snapshot do
 
     {sv, _rest} =
       Enum.reduce(1..m//1, {%{}, rest}, fn _, {sv, r} ->
-        {client, r} = read_client(r)
+        {client, r} = Lib0.read_client(r)
         {clock, r} = Lib0.read_var_uint(r)
         sv = if clock > 0, do: Map.update(sv, client, clock, &max(&1, clock)), else: sv
         {sv, r}
@@ -82,12 +80,6 @@ defmodule Yex.Pure.Snapshot do
     acc = if len > 0, do: [{start, len} | acc], else: acc
     # (clock_end throws past the last clock)
     read_ranges(r, m - 1, version, Lib0.clock_end(start, len), acc)
-  end
-
-  defp read_client(r) do
-    {c, r} = Lib0.read_var_uint(r)
-    if c > @max_client, do: throw(:unexpected_value)
-    {c, r}
   end
 
   @doc "Decodes the bytes held in a `Yex.LocalDoc.Snapshot`; ArgumentError when invalid."

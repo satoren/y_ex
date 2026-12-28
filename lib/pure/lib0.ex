@@ -94,6 +94,8 @@ defmodule Yex.Pure.Lib0 do
   #
   # Clocks are u32 in yrs: a struct or delete range must not reach past this.
   @max_clock 0xFFFFFFFF
+  # Client ids, and integers in an `Any`: the largest that JavaScript counts exactly.
+  @max_safe_integer 9_007_199_254_740_991
   # Arrays and maps may nest this deep in an `Any` (or JSON) value.
   @max_depth 512
 
@@ -127,6 +129,16 @@ defmodule Yex.Pure.Lib0 do
 
   defp read_var_uint(<<0::1, v::7, rest::binary>>, acc, shift), do: {acc ||| v <<< shift, rest}
   defp read_var_uint(<<>>, _, _), do: throw(:invalid_var_int)
+
+  @doc "A client id. Yjs cannot read an update that names one past the limit anywhere."
+  def read_client(bin) do
+    {client, _rest} = read = read_var_uint(bin)
+    check_client!(client)
+    read
+  end
+
+  def check_client!(client) when client <= @max_safe_integer, do: client
+  def check_client!(_client), do: throw(:unexpected_value)
 
   def read_var_int(<<cont::1, sign::1, v::6, rest::binary>>) do
     {n, rest} =
@@ -165,7 +177,13 @@ defmodule Yex.Pure.Lib0 do
 
   defp read_any(<<127, rest::binary>>, _), do: {:undefined, rest}
   defp read_any(<<126, rest::binary>>, _), do: {nil, rest}
-  defp read_any(<<125, rest::binary>>, _), do: read_var_int(rest)
+
+  # past what JavaScript counts exactly, as in lib0 (larger ones are written with tag 122)
+  defp read_any(<<125, rest::binary>>, _) do
+    {n, _rest} = read = read_var_int(rest)
+    if abs(n) <= @max_safe_integer, do: read, else: throw(:invalid_var_int)
+  end
+
   defp read_any(<<124, f::float-32, rest::binary>>, _), do: {f, rest}
   defp read_any(<<123, f::float-64, rest::binary>>, _), do: {f, rest}
   defp read_any(<<124, sign::1, 0xFF::8, m::23, rest::binary>>, _), do: {no_float(sign, m), rest}

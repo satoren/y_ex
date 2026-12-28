@@ -23,7 +23,7 @@ defmodule Yex.Pure.Update do
     {clients, rest} =
       Enum.reduce(1..n//1, {%{}, rest}, fn _, {acc, r} ->
         {num, r} = Lib0.read_var_uint(r)
-        {client, r} = Lib0.read_var_uint(r)
+        {client, r} = Lib0.read_client(r)
         {clock, r} = Lib0.read_var_uint(r)
         {structs, r, _} = read_structs(r, num, client, clock, [])
         {Map.update(acc, client, structs, &(&1 ++ structs)), r}
@@ -97,7 +97,7 @@ defmodule Yex.Pure.Update do
   """
   def apply_direct(%Store{pending: nil, pending_ds: nil} = s, <<1, r::binary>>) do
     {num, r} = Lib0.read_var_uint(r)
-    {client, r} = Lib0.read_var_uint(r)
+    {client, r} = Lib0.read_client(r)
     {clock, r} = Lib0.read_var_uint(r)
 
     case direct_structs(s, r, num, client, clock) do
@@ -135,6 +135,8 @@ defmodule Yex.Pure.Update do
         [k, c] when (info &&& 0x80) != 0 -> {{c, k}, nil}
         [k, c] -> {nil, {c, k}}
       end
+
+    for {c, _} <- [origin, right_origin], do: Lib0.check_client!(c)
 
     if slen > byte_size(r), do: throw({:end_of_buffer, slen})
 
@@ -214,7 +216,7 @@ defmodule Yex.Pure.Update do
   end
 
   defp read_id(r) do
-    {c, r} = Lib0.read_var_uint(r)
+    {c, r} = Lib0.read_client(r)
     {k, r} = Lib0.read_var_uint(r)
     {{c, k}, r}
   end
@@ -223,7 +225,7 @@ defmodule Yex.Pure.Update do
     {n, rest} = Lib0.read_var_uint(bin)
 
     Enum.reduce(1..n//1, {%{}, rest}, fn _, {acc, r} ->
-      {client, r} = Lib0.read_var_uint(r)
+      {client, r} = Lib0.read_client(r)
       {m, r} = Lib0.read_var_uint(r)
 
       {ranges, r} =
@@ -295,7 +297,9 @@ defmodule Yex.Pure.Update do
   def encode_state_as_update(%Store{} = s, remote_sv) do
     known = encode_state_as_update(%{s | pending: nil, pending_ds: nil}, remote_sv)
     {structs, ds, _} = decode(known)
-    waiting = structs_after(s.pending || %{}, remote_sv)
+    # (a waiting struct can also cover clocks that the document has: those stay as they are)
+    held = Map.merge(s.sv, remote_sv, fn _, a, b -> max(a, b) end)
+    waiting = structs_after(s.pending || %{}, held)
     {structs, ds} = merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
     encode_decoded(structs, ds)
   end
@@ -502,36 +506,39 @@ defmodule Yex.Pure.Update do
   def encode_decoded(structs_by_client, ds) do
     clients =
       structs_by_client
+      |> tile()
       |> Enum.reject(fn {_, l} -> l == [] end)
       |> Enum.sort_by(fn {c, _} -> -c end)
 
     IO.iodata_to_binary([
       Lib0.var_uint(length(clients)),
       Enum.map(clients, fn {c, structs} ->
-        structs = Enum.sort_by(structs, fn %{id: {_, k}} -> k end)
         [%{id: {_, k0}} | _] = structs
-        {written, _} = fill_gaps(structs, k0)
 
         [
-          Lib0.var_uint(length(written)),
+          Lib0.var_uint(length(structs)),
           Lib0.var_uint(c),
           Lib0.var_uint(k0),
-          Enum.map(written, &write_decoded/1)
+          Enum.map(structs, &write_decoded/1)
         ]
       end),
       encode_ds(ds)
     ])
   end
 
-  defp fill_gaps(structs, k0) do
-    Enum.flat_map_reduce(structs, k0, fn %{id: {c, k}, len: len} = st, next ->
-      cond do
-        k > next -> {[%{kind: :skip, id: {c, next}, len: k - next}, st], k + len}
-        k < next -> {[], next}
-        true -> {[st], k + len}
-      end
-    end)
-  end
+  @doc """
+  The structs of each client as an update holds them, each starting where the one before
+  ends: in clock order, without overlaps, and with a skip wherever clocks are missing.
+  """
+  def tile(structs_by_client),
+    do: Map.new(structs_by_client, fn {c, l} -> {c, l |> dedupe_structs() |> fill_gaps()} end)
+
+  defp fill_gaps([%{id: {c, k}, len: len} = st | [%{id: {_, next}} | _] = rest])
+       when k + len < next,
+       do: [st, %{kind: :skip, id: {c, k + len}, len: next - k - len} | fill_gaps(rest)]
+
+  defp fill_gaps([st | rest]), do: [st | fill_gaps(rest)]
+  defp fill_gaps([]), do: []
 
   def write_decoded(%{kind: :gc, len: len}), do: [<<0>>, Lib0.var_uint(len)]
   def write_decoded(%{kind: :skip, len: len}), do: [<<10>>, Lib0.var_uint(len)]

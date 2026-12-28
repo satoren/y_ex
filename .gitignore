@@ -43,3 +43,7 @@ target/
 test_output_file
 # npm packages of the Yjs compatibility tests
 /test/support/yjs/node_modules/
+
+# mix fuzz.run (kabeam)
+/fuzz/corpus/
+/fuzz/artifacts/

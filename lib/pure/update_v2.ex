@@ -249,6 +249,9 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   def encode_decoded(clients, ds, sorted \\ false) do
+    # (the store has no gaps or overlaps)
+    clients = if sorted, do: clients, else: Update.tile(clients)
+
     clients =
       clients
       |> Enum.reject(fn {_, l} -> l == [] end)
@@ -258,7 +261,6 @@ defmodule Yex.Pure.UpdateV2 do
 
     e =
       Enum.reduce(clients, e, fn {c, structs}, e ->
-        structs = if sorted, do: structs, else: Enum.sort_by(structs, & &1.id)
         k0 = first_clock(hd(structs))
 
         e =
@@ -522,15 +524,20 @@ defmodule Yex.Pure.UpdateV2 do
     {v, %{d | rest: r}}
   end
 
-  defp rd_left(d) do
+  defp rd_client(d) do
     {c, d} = rd(d, :client)
+    {Lib0.check_client!(c), d}
+  end
+
+  defp rd_left(d) do
+    {c, d} = rd_client(d)
     {k, d} = rd(d, :left)
     if k < 0, do: throw(:unexpected_value)
     {{c, k}, d}
   end
 
   defp rd_right(d) do
-    {c, d} = rd(d, :client)
+    {c, d} = rd_client(d)
     {k, d} = rd(d, :right)
     if k < 0, do: throw(:unexpected_value)
     {{c, k}, d}
@@ -559,7 +566,7 @@ defmodule Yex.Pure.UpdateV2 do
         {num, d} = rd_rest(d, &Lib0.read_var_uint/1)
         # each struct takes at least one element: reject an impossible count before building any
         _ = consume(d, num)
-        {client, d} = rd(d, :client)
+        {client, d} = rd_client(d)
         {clock, d} = rd_rest(d, &Lib0.read_var_uint/1)
         {structs, d, _} = read_structs(d, num, client, clock, [])
         {Map.update(acc, client, structs, &(&1 ++ structs)), d}
@@ -701,7 +708,7 @@ defmodule Yex.Pure.UpdateV2 do
     {n, rest} = Lib0.read_var_uint(bin)
 
     Enum.reduce(1..n//1, {%{}, rest}, fn _, {acc, r} ->
-      {client, r} = Lib0.read_var_uint(r)
+      {client, r} = Lib0.read_client(r)
       {m, r} = Lib0.read_var_uint(r)
 
       {ranges, r, _} =

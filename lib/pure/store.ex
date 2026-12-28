@@ -425,9 +425,17 @@ defmodule Yex.Pure.Store do
   def split_item(s, itm(len: len) = left, diff) when diff >= len,
     do: {s, itm(left, :id), itm(left, :right)}
 
+  # a collected struct is in no list: links between its parts would lead from one collected
+  # type into another
+  def split_item(s, itm(id: {c, k} = id, len: len, content: {:gc}) = it, diff) do
+    rid = {c, k + diff}
+    right = itm(it, id: rid, len: len - diff)
+    {s |> put_item(itm(it, len: diff)) |> add_struct_raw(right) |> add_merge(rid), id, rid}
+  end
+
   def split_item(s, itm(id: {c, k}, len: len) = left, diff) do
     {lc, rc} = Content.split(itm(left, :content), diff, len)
-    s = if broken?(itm(left, :content), lc, rc), do: broke(s, itm(left, :parent)), else: s
+    s = if broken?(itm(left, :content), lc, rc), do: broke(s, left, lc, rc), else: s
     lu = Content.ulen(lc)
     ru = Content.ulen(rc)
 
@@ -478,7 +486,15 @@ defmodule Yex.Pure.Store do
 
   defp broken?(_, _, _), do: false
 
-  defp broke(s, bid) do
+  # a character cut in two became two U+FFFD, which are longer in bytes
+  defp broke(s, itm(parent: bid, content: {:string, u}) = it, {:string, a}, {:string, b}) do
+    grown = Yex.Pure.Text.str_len(s, a <> b) - Yex.Pure.Text.str_len(s, u)
+
+    s =
+      if grown == 0 or itm(it, :deleted) or itm(it, :parent_sub) != nil,
+        do: s,
+        else: update_branch(s, bid, &%{&1 | ilen: &1.ilen + grown})
+
     s = put_marks(%{s | breaks: s.breaks + 1}, bid, [])
     if s.txn, do: put_in(s.txn.marks0, Map.delete(s.txn.marks0, bid)), else: s
   end
@@ -1497,6 +1513,8 @@ defmodule Yex.Pure.Store do
     it = item(s, itm(it, :id))
 
     if parent_gcd do
+      # (what was redone is in extra :redone: on the struct, the link would spread to the
+      # others that the struct merges with)
       put_item(
         s,
         itm(it,
@@ -1506,7 +1524,8 @@ defmodule Yex.Pure.Store do
           left: nil,
           right: nil,
           origin: nil,
-          right_origin: nil
+          right_origin: nil,
+          redone: nil
         )
       )
     else
