@@ -72,4 +72,49 @@ defmodule Yex.ApplyOrderTest do
       end
     end
   end
+
+  describe "an update in which every client builds on the next one" do
+    # client 1 writes "x" into the root "a", client i puts an "x" behind that of client i - 1
+    defp chain(n), do: <<uint(n)::binary, links(n)::binary, 1, first()::binary, 0>>
+    defp first, do: <<1, 0, 4, 1, 1, "a", 1, "x">>
+
+    defp links(n) do
+      for i <- n..2//-1, into: <<>> do
+        <<1, uint(i)::binary, 0, 0x84, uint(i - 1)::binary, 0, 1, "x">>
+      end
+    end
+
+    defp uint(n), do: n |> Yex.Pure.Lib0.var_uint() |> IO.iodata_to_binary()
+
+    defp reductions(fun) do
+      {:reductions, before} = Process.info(self(), :reductions)
+      fun.()
+      {:reductions, now} = Process.info(self(), :reductions)
+      now - before
+    end
+
+    test "is taken in whole, also when the first struct comes last" do
+      a = LocalDoc.text("a")
+      doc = Text.insert(LocalDoc.new(), LocalDoc.text("t"), 0, "t")
+      {:ok, whole} = LocalDoc.apply_update(doc, chain(300))
+      assert Text.to_string(whole, a) == String.duplicate("x", 300)
+
+      {:ok, waits} = LocalDoc.apply_update(doc, <<uint(299)::binary, links(300)::binary, 0>>)
+      assert Text.to_string(waits, a) == ""
+      {:ok, late} = LocalDoc.apply_update(waits, <<1, 1, first()::binary, 0>>)
+      assert Text.to_string(late, a) == String.duplicate("x", 300)
+      assert LocalDoc.encode_state_as_update(late) == LocalDoc.encode_state_as_update(whole)
+    end
+
+    test "costs in proportion to its size" do
+      [small, large] =
+        for n <- [500, 4000] do
+          update = chain(n)
+          reductions(fn -> {:ok, _} = LocalDoc.apply_update(LocalDoc.new(), update) end)
+        end
+
+      # 8 times the clients: 8 to 10 times the work, and 64 times it if it were quadratic
+      assert large < 20 * small
+    end
+  end
 end
