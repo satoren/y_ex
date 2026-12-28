@@ -158,6 +158,53 @@ defmodule Yex.UndoHistoryTest do
     assert LocalDoc.to_json(again, @a) == ["other"]
   end
 
+  # (the update of the other document raised)
+  test "a change from elsewhere beside an element deleted before its type, after an undo" do
+    a = LocalDoc.array("a")
+    prelim = %Yex.ArrayPrelim{list: [%Yex.MapPrelim{map: %{"k" => 1}}, 2]}
+    doc = LocalDoc.new(client_id: 1) |> LocalDoc.Array.push(a, prelim)
+    [inner] = LocalDoc.Array.to_list(doc, a)
+    state = LocalDoc.encode_state_as_update!(doc)
+    {:ok, peer} = LocalDoc.apply_update(LocalDoc.new(client_id: 2), state)
+    update = LocalDoc.diff(peer, LocalDoc.Array.push(peer, inner, "x"))
+
+    history = UndoHistory.new(capture_timeout: 0)
+    less = LocalDoc.Array.delete(doc, inner, 0, 1)
+    history = UndoHistory.record(history, doc, less)
+    gone = LocalDoc.Array.delete(less, a, 0, 1)
+    history = UndoHistory.record(history, less, gone)
+
+    assert {:ok, doc, _} = UndoHistory.undo(history, gone)
+    assert LocalDoc.to_json(doc, a) == [[2.0]]
+    assert {:ok, doc} = LocalDoc.apply_update(doc, update)
+    assert LocalDoc.to_json(doc, a) == [[2.0]]
+  end
+
+  # (the second undo raised)
+  test "a nested type that lost an element, deleted again outside the history" do
+    a = LocalDoc.array("a")
+    doc = LocalDoc.new(client_id: 1)
+    history = UndoHistory.new(capture_timeout: 0)
+
+    step = fn {doc, history}, fun ->
+      new = fun.(doc)
+      {new, UndoHistory.record(history, doc, new)}
+    end
+
+    prelim = %Yex.ArrayPrelim{list: [%Yex.MapPrelim{map: %{"k" => 1}}, 2]}
+
+    {doc, history} =
+      {doc, history}
+      |> step.(&LocalDoc.Array.push(&1, a, prelim))
+      |> step.(&LocalDoc.Array.delete(&1, hd(LocalDoc.Array.to_list(&1, a)), 1, 1))
+      |> step.(&LocalDoc.Array.delete(&1, a, 0, 1))
+
+    assert {:ok, doc, history} = UndoHistory.undo(history, doc)
+    assert LocalDoc.to_json(doc, a) == [[%{"k" => 1.0}]]
+    doc = LocalDoc.Array.delete(doc, a, 0, 1)
+    assert {:empty, _} = UndoHistory.undo(history, doc)
+  end
+
   test "scope, capturing, sizes and metadata" do
     h = UndoHistory.new(scope: [@t], capture_timeout: 60_000)
     d0 = LocalDoc.new()

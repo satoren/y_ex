@@ -207,10 +207,6 @@ defmodule Yex.LocalDoc do
     for {_, {guid, opts}} <- Yex.Pure.Subdocs.active(s), do: Yex.Pure.Subdocs.value(guid, opts)
   end
 
-  @doc false
-  # A cheap measure of the document's size: the units ever inserted.
-  def clock_sum(%__MODULE__{store: s}), do: Enum.reduce(s.sv, 0, fn {_, k}, acc -> acc + k end)
-
   # ------------------------------------------------------------------ transactions
 
   @doc """

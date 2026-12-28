@@ -43,7 +43,6 @@ defmodule Yex.Pure.Debug do
   defp content({:json, l}), do: ["json ", value(l)]
   defp content({:json_chunks, _, _} = c), do: content({:json, Content.values(c)})
   defp content({:doc, guid, opts}), do: ["doc ", value(guid), ?\s, value(opts)]
-  defp content({:move, bytes}), do: ["move ", value({:buffer, bytes})]
 
   defp content({:type, :weak_link, source}) do
     {{from, to}, _rest} = Weak.decode(source)

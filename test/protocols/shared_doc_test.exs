@@ -688,6 +688,58 @@ defmodule Yex.Sync.SharedDocTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
     end
 
+    test "with auto_exit_delay, no exit is scheduled while another process observes" do
+      {:ok, pid} = SharedDoc.start(doc_name: random_docname(), auto_exit_delay: @never)
+      :ok = SharedDoc.observe(pid)
+      Task.async(fn -> SharedDoc.observe(pid) && SharedDoc.unobserve(pid) end) |> Task.await()
+      assert delayed_auto_exit(pid) == nil
+
+      :ok = SharedDoc.unobserve(pid)
+      assert delayed_auto_exit(pid) != nil
+      GenServer.stop(pid)
+    end
+
+    test "with auto_exit_delay, an observer that leaves and goes down at once leaves once" do
+      {:ok, pid} = SharedDoc.start(doc_name: random_docname(), auto_exit_delay: @never)
+      test = self()
+
+      client =
+        spawn(fn ->
+          :ok = SharedDoc.observe(pid)
+          send(test, :observing)
+          assert_receive :leave, 1_000
+          SharedDoc.unobserve(pid)
+        end)
+
+      assert_receive :observing, 1_000
+
+      # Both messages wait in the server: it hears of the exit after it stopped monitoring.
+      :sys.suspend(pid)
+      send(client, :leave)
+      wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 1} end)
+      Process.exit(client, :kill)
+      wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 2} end)
+
+      # The exit that is pending after each of them.
+      report = fn
+        test, event, _ when elem(event, 0) in [:out, :noreply] ->
+          state = elem(event, tuple_size(event) - 1)
+          send(test, {:pending, state.assigns.delayed_auto_exit})
+          test
+
+        test, _event, _ ->
+          test
+      end
+
+      :sys.install(pid, {report, test})
+      :sys.resume(pid)
+
+      assert_receive {:pending, pending_exit} when pending_exit != nil, 1_000
+      assert_receive {:pending, ^pending_exit}, 1_000
+      assert delayed_auto_exit(pid) == pending_exit
+      GenServer.stop(pid)
+    end
+
     test "with auto_exit_delay, a duplicate departure does not restart the delay" do
       {:ok, pid} = SharedDoc.start(doc_name: random_docname(), auto_exit_delay: @never)
       :ok = SharedDoc.observe(pid)

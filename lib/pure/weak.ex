@@ -28,8 +28,6 @@ defmodule Yex.Pure.Weak do
 
   def prelim_content(_s, _), do: :erlang.error(:invalid_variant)
 
-  def fill(s, _bid, _p), do: s
-
   @doc "yrs Quotable::quote for index..index+len (end exclusive). {:ok, prelim} | :error"
   def quote(s, bid, index, len) do
     with start when start != nil <- Sticky.id_at(s, bid, index),

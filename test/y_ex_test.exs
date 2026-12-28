@@ -33,6 +33,20 @@ defmodule YexTest do
       :ok = Yex.apply_update_v2(doc2, state1)
     end
 
+    test "merge_updates above dirty_cutoff" do
+      updates =
+        for client <- 1..2 do
+          doc = Yex.Doc.with_options(%Yex.Doc.Options{client_id: client})
+          Yex.Array.push(Yex.Doc.get_array(doc, "a"), String.duplicate("a", 20_000))
+          Yex.encode_state_as_update!(doc)
+        end
+
+      assert {:ok, merged} = Yex.merge_updates(updates)
+      doc = Yex.Doc.new()
+      assert :ok = Yex.apply_update(doc, merged)
+      assert Yex.Array.length(Yex.Doc.get_array(doc, "a")) == 2
+    end
+
     test "apply_update above dirty_cutoff" do
       doc1 = Yex.Doc.new()
       map1 = Yex.Doc.get_map(doc1, "m")
