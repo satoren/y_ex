@@ -100,6 +100,12 @@ defmodule Yex.LocalDocServer do
   each client. When the server stops, `terminate/2` gets it in `state.doc` again, unless the
   module has `accept_update/4`, which was not asked about it.
 
+  So while it waits, it is not in the replies to other clients, nor in a copy of the document
+  (`Yex.LocalSharedDoc.get_doc/1`). When it takes too many steps once it can go in, all that
+  waited for that client is dropped. A stored document does not say who sent what waits in it:
+  that counts and is dropped as one. Clients that still have those edits send them again when
+  they sync anew.
+
   The module changes the document with `update_doc/3`, and drops the awareness states of a
   client that left with `remove_awareness_states/3`: both run the callbacks as a client's
   message would. A callback returning `{:stop, reason, state}` stops the server once the
