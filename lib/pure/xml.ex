@@ -165,8 +165,8 @@ defmodule Yex.Pure.Xml do
   end
 
   def any_string(s) when is_binary(s), do: s
-  def any_string(%Yex.Buffer{data: d}), do: inspect(:binary.bin_to_list(d))
-  def any_string({:buffer, d}), do: inspect(:binary.bin_to_list(d))
+  def any_string(%Yex.Buffer{data: d}), do: any_string({:buffer, d})
+  def any_string({:buffer, d}), do: "0x" <> Base.encode16(d, case: :lower)
   def any_string(l) when is_list(l), do: "[" <> Enum.map_join(l, ", ", &any_string/1) <> "]"
 
   def any_string(m) when is_map(m),

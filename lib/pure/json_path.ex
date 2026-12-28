@@ -150,6 +150,8 @@ defmodule Yex.Pure.JsonPath do
   def eval(_s, []), do: []
   def eval(s, tokens), do: run(s, List.to_tuple(tokens), 0, :root, false)
 
+  # (the document itself is no value, so a path that ends there has no match, as in yrs)
+  defp run(_s, toks, i, :root, _desc) when i == tuple_size(toks), do: []
   defp run(_s, toks, i, cur, _desc) when i == tuple_size(toks), do: [cur]
 
   defp run(s, toks, i, cur, desc) do
