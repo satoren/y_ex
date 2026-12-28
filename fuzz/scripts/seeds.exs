@@ -19,11 +19,28 @@ updates =
       uniq: true,
       do: {flag, update}
 
+# The document that the option 2 starts with (see `fill/1` in fuzz/update.exs) sent again, as
+# it is and with more behind it
+alias Yex.LocalDoc
+text = LocalDoc.text("t")
+
+filled =
+  LocalDoc.new(client_id: 9)
+  |> LocalDoc.Text.insert(text, 0, "abc")
+  |> LocalDoc.Text.delete(text, 1, 1)
+  |> LocalDoc.Array.insert(LocalDoc.array("a"), 0, 1)
+  |> LocalDoc.Map.set(LocalDoc.map("m"), "k", Yex.TextPrelim.from("x"))
+
+resent =
+  for doc <- [filled, LocalDoc.Text.insert(filled, text, 1, "de")],
+      {flag, version} <- [{2, :v1}, {3, :v2}],
+      do: <<flag, LocalDoc.encode_state_as_update!(doc, nil, version)::binary>>
+
 updates
 |> Enum.sort_by(fn {_, update} -> byte_size(update) end)
 |> Enum.take_every(6)
 |> Enum.with_index(fn {flag, update}, i -> <<flag ||| rem(i, 8) <<< 1, update::binary>> end)
-|> then(&write.("update", &1))
+|> then(&write.("update", &1 ++ resent))
 
 write.("codecs", [
   <<0, 0, 0, 1, 0>>,

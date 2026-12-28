@@ -22,7 +22,8 @@ defmodule Fuzz.Update do
 
     case LocalDoc.apply_update(doc, update, version) do
       {:ok, new} ->
-        if one_meaning?(doc, update, version) and neighbours?(new) do
+        if one_meaning?(doc, update, version) and neighbours?(new) and
+             not large_integer?(update, version) do
           check_doc(new)
           check_utils(doc, new, utils, version)
         else
@@ -38,18 +39,42 @@ defmodule Fuzz.Update do
 
   # Yjs writes the structs of a client in one run, and no two clients have the same id. What
   # a clock means that is there twice is not defined: parts of the one struct can end up
-  # beside those of the other, in a type that does not count them.
+  # beside those of the other, in a type that does not count them. So what the document has
+  # already must be sent as the document itself sends it.
   defp one_meaning?(doc, update, version) do
-    decoder = if version == :v1, do: Yex.Pure.Update, else: Yex.Pure.UpdateV2
-    {structs, _ds, _rest} = decoder.decode(update)
     known = state_vector(doc)
+    own = doc |> LocalDoc.encode_state_as_update!(nil, version) |> structs(version)
 
-    Enum.all?(structs, fn {client, list} ->
-      Enum.all?(list, fn %{id: {_, k}} -> k >= Map.get(known, client, 0) end) and
+    Enum.all?(structs(update, version), fn {client, list} ->
+      state = Map.get(known, client, 0)
+
+      Enum.all?(list, &(clock(&1) >= state or &1 in Map.get(own, client, []))) and
         Enum.zip(list, Enum.drop(list, 1))
-        |> Enum.all?(fn {%{id: {_, k}, len: len}, %{id: {_, next}}} -> k + len == next end)
+        |> Enum.all?(fn {%{len: len} = struct, next} -> clock(struct) + len == clock(next) end)
     end)
   end
+
+  defp structs(update, version) do
+    decoder = if version == :v1, do: Yex.Pure.Update, else: Yex.Pure.UpdateV2
+    {structs, _ds, _rest} = decoder.decode(update)
+    structs
+  end
+
+  defp clock(%{id: {_, clock}}), do: clock
+
+  # An integer past 2^53 can come back as an equal float, but XML shows them differently
+  # (as Yjs does).
+  defp large_integer?(update, version) do
+    for {_client, list} <- structs(update, version), %{content: content} <- list, reduce: false do
+      found? -> found? or large?(content)
+    end
+  end
+
+  defp large?(i) when is_integer(i), do: abs(i) > 0x20000000000000
+  defp large?(l) when is_list(l), do: Enum.any?(l, &large?/1)
+  defp large?(t) when is_tuple(t), do: t |> Tuple.to_list() |> large?()
+  defp large?(m) when is_map(m) and not is_struct(m), do: m |> Map.values() |> large?()
+  defp large?(_value), do: false
 
   # A client writes a struct between its two neighbours, in the same list. An update can name
   # any others, and then a copy of the document can have another order, or drop the struct
