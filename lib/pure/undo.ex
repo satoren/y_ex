@@ -305,8 +305,7 @@ defmodule Yex.Pure.Undo do
         s = Txn.begin(s, handle, make_ref())
         {performed, s} = try_process(s, um, item, rest, Map.fetch!(um, to))
         s = Txn.commit(s)
-        # what was put back and stayed deleted goes again
-        s = if s.skip_gc, do: s, else: Store.gc_ds(s, item.deletions)
+        s = Yex.Pure.Revert.collect(s, item.deletions)
 
         if performed,
           do: {true, notify(s, ref, item_event(:popped, from, item, handle), handle)},
@@ -444,7 +443,12 @@ defmodule Yex.Pure.Undo do
 
     if itm(p, :deleted) do
       # follow the redone chain of the parent
-      with {:ok, s} <- bring_back(s, p, step), do: follow_parent(s, pid)
+      with {:ok, s} <- bring_back(s, p, step),
+           {s, pid} = follow_parent(s, pid),
+           # (what came back may have been deleted since, and collected)
+           true <- Store.branch(s, {:item, pid}) != nil,
+           do: {s, pid},
+           else: (_ -> nil)
     else
       {s, pid}
     end

@@ -135,9 +135,31 @@ defmodule Yex.Pure.Revert do
 
     s = Txn.commit(s)
 
-    # what was put back and stayed deleted goes again
-    s = if s.skip_gc, do: s, else: Store.gc_ds(s, item.deletions)
-    {performed, s}
+    {performed, collect(s, item.deletions)}
+  end
+
+  @doc "What restore/3 put back and stayed deleted goes again."
+  def collect(%{skip_gc: true} = s, ds), do: collect_orphans(s, ds)
+  def collect(s, ds), do: s |> Store.gc_ds(ds) |> collect_orphans(ds)
+
+  # A type is collected with what its links lead to, but these can miss a struct put back
+  # beside one that was not (deleted earlier, it was not saved): without its type it goes too.
+  defp collect_orphans(s, ds) do
+    orphans =
+      for {c, ranges} <- ds,
+          {k, l} <- ranges,
+          id <- Store.client_structs_between(s, c, k, k + l),
+          itm(parent: {:item, _} = parent, deleted: true) <- [Store.item(s, id)],
+          not is_map_key(s.branches, parent),
+          do: id
+
+    # (each may be a type with others in it)
+    if orphans == [],
+      do: s,
+      else:
+        orphans
+        |> Enum.reduce(s, &Store.gc_item(&2, Store.item(&2, &1), true))
+        |> collect_orphans(ds)
   end
 
   def revert(current, old, new, origin) do
