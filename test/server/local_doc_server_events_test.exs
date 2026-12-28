@@ -295,6 +295,9 @@ defmodule Yex.LocalDocServerEventsTest do
 
   describe "a callback that fails" do
     @describetag :capture_log
+    # A failing server writes its crash report before it exits. The first one also loads the
+    # code for that, which can take over a second on a busy machine.
+    @crash_timeout 10_000
 
     test "stops the server, and terminate/2 gets the document with the change" do
       test = self()
@@ -312,7 +315,7 @@ defmodule Yex.LocalDocServerEventsTest do
         pid = start(Plain, update: fn _, _, _ -> fail.() end, terminate: terminate)
         ref = Process.monitor(pid)
         send_update(Plain, pid, hd(typed(["hi"])))
-        assert_receive {:DOWN, ^ref, :process, ^pid, reason}
+        assert_receive {:DOWN, ^ref, :process, ^pid, reason}, @crash_timeout
         assert check.(reason)
         assert_received {:terminated, ^reason, "hi"}
         stop_supervised(Plain)
@@ -334,7 +337,10 @@ defmodule Yex.LocalDocServerEventsTest do
 
       ref = Process.monitor(pid)
       assert LocalSharedDoc.update_doc(pid, &insert(&1, "hi")) == :ok
-      assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: "disk full"}, _}}
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: "disk full"}, _}},
+                     @crash_timeout
+
       assert_received {:unbind, "hi"}
     end
   end
