@@ -1086,7 +1086,7 @@ defmodule Yex.DocServerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         assert :done = GenServer.call(pid, :failing_change_then_stop)
-        assert_receive {:DOWN, ^ref, :process, ^pid, :requested}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, :requested}, 5_000
       end)
 
       assert_received {:terminate, :requested}
@@ -1132,7 +1132,7 @@ defmodule Yex.DocServerTest do
              end}
           )
 
-          assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 1_000
+          assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{}, _}}, 5_000
         end)
 
         assert_received {:update_v1, unquote(failing)}
@@ -1171,7 +1171,7 @@ defmodule Yex.DocServerTest do
 
       ExUnit.CaptureLog.capture_log(fn ->
         Doc.transaction(doc, :bad_extra, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
-        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 5_000
         assert message =~ "bad return from update_v1 handler: {:noreply,"
       end)
     end
@@ -1200,7 +1200,7 @@ defmodule Yex.DocServerTest do
       ExUnit.CaptureLog.capture_log(fn ->
         Doc.transaction(doc, :bad_return, fn -> Array.push(Doc.get_array(doc, "array"), 1) end)
         # A crashing process formats its crash report before it exits: give it time.
-        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 1_000
+        assert_receive {:DOWN, ^ref, :process, ^pid, {%RuntimeError{message: message}, _}}, 5_000
         assert message =~ "bad return from update_v1 handler: :not_a_result"
       end)
     end

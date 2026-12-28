@@ -364,27 +364,56 @@ defmodule Yex.LocalDoc do
   defp decode_sv(bin, :v1), do: Decode.guard(bin, fn -> {:ok, elem(Update.decode_sv(bin), 0)} end)
   defp decode_sv(bin, :v2), do: Decode.guard(bin, fn -> {:ok, UpdateV2.decode_sv_framed(bin)} end)
 
-  @doc "Applies an update. The document is unchanged when this returns an error."
-  @spec apply_update(t(), binary(), version()) :: {:ok, t()} | {:error, term()}
-  def apply_update(%__MODULE__{} = doc, update, version \\ :v1) do
+  @doc """
+  Applies an update. The document is unchanged when this returns an error.
+
+  With the option `:max_steps`, an update that is out of proportion expensive for its size
+  returns `{:error, :too_many_steps}`. Some updates are made that way, to keep a server busy:
+  a few hundred kilobytes can take seconds. The size of an update does not count, so that
+  loading a large document stays possible, and neither do its plain insertions and deletions.
+  Counted are the edits by others that its own have to be sorted into, beyond the first few
+  each, and searching long contents for the places where it splits them. Updates that users
+  make take next to none of these steps; 1,000,000 of them, which take less than a
+  second, are a limit with much room.
+
+  Whoever sent a refused update still has it, and does not get in sync with this document.
+  What waits in the document (see `pending_update/1`) counts for the update that brings
+  what it waited for. Do not limit what you stored yourself: in one update, a document can
+  take more steps than in the many that made it.
+  """
+  @spec apply_update(t(), binary(), version(), max_steps: pos_integer() | :infinity) ::
+          {:ok, t()} | {:error, term()}
+  def apply_update(%__MODULE__{} = doc, update, version \\ :v1, opts \\ []) do
+    max_steps = max_steps!(Keyword.get(opts, :max_steps))
     decode = if version == :v2, do: &UpdateV2.decode/1, else: &Update.decode/1
 
     Decode.guard(update, fn ->
       {:ok,
        Ops.write(doc, fn s ->
-         s = %{s | txn: %{s.txn | local: false}}
+         Store.limited(%{s | txn: %{s.txn | local: false}}, max_steps, fn s ->
+           # a v1 sync message usually goes in as it is read
+           case if(version == :v2, do: :fallback, else: Update.apply_direct(s, update)) do
+             {:ok, s} ->
+               s
 
-         # a v1 sync message usually goes in as it is read
-         case if(version == :v2, do: :fallback, else: Update.apply_direct(s, update)) do
-           {:ok, s} ->
-             s
-
-           :fallback ->
-             {structs, ds, _rest} = Weak.check_update!(decode.(update))
-             Update.apply(s, structs, ds)
-         end
+             :fallback ->
+               {structs, ds, _rest} = Weak.check_update!(decode.(update))
+               Update.apply(s, structs, ds)
+           end
+         end)
        end)}
     end)
+  end
+
+  @doc false
+  # the option as given to a server or to apply_update/4, nil for none
+  def max_steps!(nil), do: :infinity
+  def max_steps!(:infinity), do: :infinity
+  def max_steps!(n) when is_integer(n) and n > 0, do: n
+
+  def max_steps!(other) do
+    raise ArgumentError,
+          "the limit of steps must be a positive integer or :infinity, got: #{inspect(other)}"
   end
 
   @doc "The received structs still waiting for others they depend on, as a v1 update, or nil."
@@ -427,8 +456,14 @@ defmodule Yex.LocalDoc do
 
   @doc false
   # Applies what take_waiting/1 returned as an update.
-  def apply_waiting(%__MODULE__{} = doc, {structs, ds}) do
-    Ops.write(doc, fn s -> Update.apply(%{s | txn: %{s.txn | local: false}}, structs, ds) end)
+  def apply_waiting(%__MODULE__{} = doc, {structs, ds}, max_steps \\ :infinity) do
+    {:ok,
+     Ops.write(doc, fn s ->
+       s = %{s | txn: %{s.txn | local: false}}
+       Store.limited(s, max_steps, &Update.apply(&1, structs, ds))
+     end)}
+  catch
+    {:plain, :too_many_steps} -> {:error, :too_many_steps}
   end
 
   @doc false

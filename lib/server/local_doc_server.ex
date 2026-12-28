@@ -4,15 +4,23 @@ defmodule Yex.LocalDocServer.State do
 
   `waiting` is the server's own: what waits outside of the document until `accept_update/4`
   can be asked about it.
+
+  `max_update_steps` is the start option of that name.
   """
-  defstruct doc: nil, awareness: nil, assigns: %{}, module: nil, waiting: %{}
+  defstruct doc: nil,
+            awareness: nil,
+            assigns: %{},
+            module: nil,
+            waiting: %{},
+            max_update_steps: :infinity
 
   @type t :: %__MODULE__{
           doc: Yex.LocalDoc.t(),
           awareness: Yex.LocalAwareness.t() | nil,
           assigns: map(),
           module: module(),
-          waiting: %{(origin :: term()) => term()}
+          waiting: %{(origin :: term()) => term()},
+          max_update_steps: pos_integer() | :infinity
         }
 
   @doc "Assigns `key` to `value` in `assigns`."
@@ -78,13 +86,34 @@ defmodule Yex.LocalDocServer do
   for it. In a server with `accept_update/4` they wait outside of `state.doc`, and are asked
   about with the origin that sent them once they would change the document.
 
+  ## Updates made to be slow
+
+  An update of a few hundred kilobytes can be made so that it takes seconds to apply. With
+  the start option `:max_update_steps`, a client's update that takes more steps than that is
+  dropped with a warning in the log, like one that cannot be read. See
+  `Yex.LocalDoc.apply_update/4` for what counts as a step; `1_000_000` is a good value. The
+  limit is for each update, so limit the size and the number of messages too when anyone can
+  send them. It does not hold for what the module applies itself, such as a stored document.
+
+  What waits for something does so outside of `state.doc` then too, by origin, and counts
+  for the one who sent it, all of it together: give `process_message_v1/3` an origin for
+  each client. When the server stops, `terminate/2` gets it in `state.doc` again, unless the
+  module has `accept_update/4`, which was not asked about it.
+
+  So while it waits, it is not in the replies to other clients, nor in a copy of the document
+  (`Yex.LocalSharedDoc.get_doc/1`). When it takes too many steps once it can go in, all that
+  waited for that client is dropped. A stored document does not say who sent what waits in it:
+  that counts and is dropped as one. Clients that still have those edits send them again when
+  they sync anew.
+
   The module changes the document with `update_doc/3`, and drops the awareness states of a
   client that left with `remove_awareness_states/3`: both run the callbacks as a client's
   message would. A callback returning `{:stop, reason, state}` stops the server once the
   current message is handled; the callbacks after it for that message are skipped.
 
   Options of `start_link/2` and `start/2`: `:doc_option`, a `Yex.Doc.Options` or a keyword
-  list for `Yex.LocalDoc.new/1`, and `:assigns`.
+  list for `Yex.LocalDoc.new/1`, `:assigns`, and `:max_update_steps` (see above, no limit by
+  default).
   """
 
   alias Yex.{LocalAwareness, LocalDoc}
@@ -94,7 +123,10 @@ defmodule Yex.LocalDocServer do
   require Logger
 
   @type summary :: %{added: [integer()], updated: [integer()], removed: [integer()]}
-  @type option :: {:doc_option, Yex.Doc.Options.t() | keyword()} | {:assigns, map()}
+  @type option ::
+          {:doc_option, Yex.Doc.Options.t() | keyword()}
+          | {:assigns, map()}
+          | {:max_update_steps, pos_integer() | :infinity}
   @type callback_result ::
           {:noreply, State.t()}
           | {:noreply, State.t(), timeout() | :hibernate}
@@ -304,7 +336,8 @@ defmodule Yex.LocalDocServer do
       doc: doc,
       awareness: awareness,
       assigns: Map.new(Keyword.get(opts, :assigns, %{})),
-      module: module
+      module: module,
+      max_update_steps: LocalDoc.max_steps!(Keyword.get(opts, :max_update_steps))
     }
 
     result =
@@ -387,21 +420,44 @@ defmodule Yex.LocalDocServer do
 
   @impl true
   def terminate(reason, %{module: m} = state) do
-    if function_exported?(m, :terminate, 2), do: m.terminate(reason, state), else: :ok
+    if function_exported?(m, :terminate, 2),
+      do: m.terminate(reason, with_waiting(state)),
+      else: :ok
+  end
+
+  # What only waits apart to count its steps belongs to the document that is saved.
+  defp with_waiting(%{module: m, waiting: waiting, doc: doc} = state) do
+    if waiting == %{} or function_exported?(m, :accept_update, 4) do
+      state
+    else
+      {doc, own} = LocalDoc.take_waiting(doc)
+      all = Enum.reduce(Map.values(waiting), own || {%{}, %{}}, &Update.join_waiting(&2, &1))
+      %{state | doc: LocalDoc.put_waiting(doc, all), waiting: %{}}
+    end
   end
 
   # ------------------------------------------------------------------ helpers
 
   defp client_update(state, update, origin) do
-    case apply_client(state, origin, &LocalDoc.apply_update(&1, update)) do
+    limit = [max_steps: state.max_update_steps]
+    apply_client(state, origin, &LocalDoc.apply_update(&1, update, :v1, limit))
+  end
+
+  # Applies what came from a client: `fun` returns `{:ok, doc}` or `{:error, reason}`.
+  defp apply_client(state, origin, fun) do
+    case try_client(state, origin, fun) do
       {:error, reason} -> log_failure(state, reason, origin)
       state -> state
     end
   end
 
-  # Applies what came from a client: `fun` returns `{:ok, doc}` or `{:error, reason}`.
-  defp apply_client(%{module: m} = state, origin, fun) do
-    if function_exported?(m, :accept_update, 4) do
+  # Whether what waits is kept apart from the document: to ask the module about it, or to
+  # count the steps it takes for the client that sent it.
+  defp waits_apart?(%{module: m, max_update_steps: max}),
+    do: max != :infinity or function_exported?(m, :accept_update, 4)
+
+  defp try_client(state, origin, fun) do
+    if waits_apart?(state) do
       # What waits must not go in unseen with a later update, by whomever that is: what this
       # one leaves waiting is taken out of the document. (What waited there before is the
       # module's own, e.g. from the document it loaded.)
@@ -431,7 +487,12 @@ defmodule Yex.LocalDocServer do
   defp accept(state, _doc, nil, origin, waiting), do: wait(state, origin, waiting)
 
   defp accept(%{module: m, doc: old} = state, doc, update, origin, waiting) do
-    case m.accept_update(old, doc, origin, state) do
+    answer =
+      if function_exported?(m, :accept_update, 4),
+        do: m.accept_update(old, doc, origin, state),
+        else: {:accept, state}
+
+    case answer do
       {:accept, %{doc: ^old} = state} ->
         state |> wait(origin, waiting) |> changed(doc, update, origin)
 
@@ -468,19 +529,23 @@ defmodule Yex.LocalDocServer do
 
       {origin, ready} ->
         %{state | waiting: Map.delete(waiting, origin)}
-        |> apply_client(origin, &{:ok, LocalDoc.apply_waiting(&1, ready)})
+        |> apply_client(origin, &LocalDoc.apply_waiting(&1, ready, state.max_update_steps))
         |> continue_retry()
     end
   end
 
-  # what waits in the document of a server that asks, see apply_client/3
-  defp retry_own(%{module: m, doc: doc} = state) do
-    with true <- function_exported?(m, :accept_update, 4),
+  # what waits in the document of a server that keeps it apart, see try_client/3
+  defp retry_own(%{doc: doc} = state) do
+    with true <- waits_apart?(state),
          {doc, own} when own != nil <- LocalDoc.take_waiting(doc),
          true <- LocalDoc.waiting_ready?(doc, own) do
-      %{state | doc: doc}
-      |> update_doc(&LocalDoc.apply_waiting(&1, own))
-      |> continue_retry()
+      state = %{state | doc: doc}
+
+      # (a client may have sent it, before the document was stored)
+      case run_client(doc, nil, &LocalDoc.apply_waiting(&1, own, state.max_update_steps)) do
+        {:error, reason} -> state |> log_failure(reason, nil) |> continue_retry()
+        {doc, update} -> state |> changed(doc, update, nil) |> continue_retry()
+      end
     else
       _ -> state
     end

@@ -57,6 +57,7 @@ defmodule Yex.LocalSharedDoc do
     * `:awareness_throttle` - Window (in milliseconds) in which awareness updates are batched. The first update is broadcast immediately; the clients updated during the following window are then broadcast together in a single message. Defaults to 0: every update is broadcast immediately.
     * `:trap_exit` - Trap exit signals, so that the persistence's `unbind/3` also runs when the process is shut down by its supervisor, for example when the application stops. Exits of linked processes keep their usual effect: a normal exit is ignored, any other stops the process with the same reason. However, a process started with `start_link` then also stops when its parent process exits normally. Defaults to `false`.
     * `:doc_option` - Options for the document: a keyword list for `Yex.LocalDoc.new/1`, or a `Yex.Doc.Options`.
+    * `:max_update_steps` - Drops a client's update that takes more steps than this to apply, see "Updates made to be slow" in `Yex.LocalDocServer`. `1_000_000` is a good value. Defaults to `:infinity`.
 
   """
   @type launch_param ::
@@ -68,6 +69,7 @@ defmodule Yex.LocalSharedDoc do
           | {:awareness_throttle, non_neg_integer()}
           | {:trap_exit, boolean()}
           | {:doc_option, keyword() | Yex.Doc.Options.t()}
+          | {:max_update_steps, pos_integer() | :infinity}
 
   # ------------------------------------------------------------------ client side
 
