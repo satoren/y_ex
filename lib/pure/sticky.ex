@@ -152,10 +152,10 @@ defmodule Yex.Pure.Sticky do
     end
   end
 
+  # (a root that nothing was written to yet is empty)
   def get_offset(s, {{:root, _} = bid, assoc}) do
-    if Store.branch(s, bid) == nil,
-      do: :error,
-      else: {:ok, %{index: branch_index(s, bid, assoc), assoc: assoc}}
+    index = if Store.branch(s, bid), do: branch_index(s, bid, assoc), else: 0
+    {:ok, %{index: index, assoc: assoc}}
   end
 
   defp known_item(s, {c, k} = id) do

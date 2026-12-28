@@ -151,6 +151,9 @@ defmodule Yex.Pure.Xml do
 
   def any_string(nil), do: "null"
   def any_string(:undefined), do: "undefined"
+  def any_string(:nan), do: "NaN"
+  def any_string(:infinity), do: "Infinity"
+  def any_string(:neg_infinity), do: "-Infinity"
   def any_string(true), do: "true"
   def any_string(false), do: "false"
   def any_string(n) when is_integer(n), do: Integer.to_string(n)

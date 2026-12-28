@@ -194,4 +194,14 @@ defmodule Yex.LocalCodecsTest do
     assert LocalSync.decode(<<0, 9, 0>>) == Sync.message_decode(<<0, 9, 0>>)
     assert_raise ArgumentError, fn -> LocalSync.encode!({:sync, nil}) end
   end
+
+  test "a sticky index in a root that nothing was written to is at its start" do
+    text = Yex.LocalDoc.text("new")
+    doc = Yex.LocalDoc.new()
+
+    for assoc <- [:before, :after] do
+      sticky = Yex.LocalDoc.sticky_index(doc, text, 0, assoc)
+      assert Yex.LocalDoc.sticky_index_offset(doc, sticky) == {:ok, %{index: 0, assoc: assoc}}
+    end
+  end
 end

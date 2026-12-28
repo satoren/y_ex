@@ -107,7 +107,10 @@ defmodule Yex.LocalDoc do
 
   @typedoc """
   What reading an entry gives: a nested shared type as its struct, a sub document, or a
-  plain value. Integers are read as floats, as in JavaScript.
+  plain value. Integers are read as floats, as in JavaScript. Its `NaN`, `Infinity` and
+  `-Infinity`, which are no floats in Elixir, are `:nan`, `:infinity` and `:neg_infinity`,
+  to read and to write. (In an embed, a format or an awareness state they become nil, as in
+  JSON.)
   """
   @type value ::
           shared_type()
@@ -115,6 +118,9 @@ defmodule Yex.LocalDoc do
           | nil
           | boolean()
           | :undefined
+          | :nan
+          | :infinity
+          | :neg_infinity
           | number()
           | String.t()
           | Yex.Buffer.t()
@@ -420,6 +426,35 @@ defmodule Yex.LocalDoc do
     update = Update.encode_decoded(s.pending || %{}, s.pending_ds || %{})
     {%{doc | store: %{s | pending: nil, pending_ds: nil}}, update}
   end
+
+  @doc false
+  # What waits (structs and deletions), taken out of the document as it is held, nil when
+  # nothing does. For Yex.LocalDocServer, which keeps it apart from the document.
+  def take_waiting(%__MODULE__{store: %{pending: nil, pending_ds: nil}} = doc), do: {doc, nil}
+
+  def take_waiting(%__MODULE__{store: s} = doc) do
+    {%{doc | store: %{s | pending: nil, pending_ds: nil}},
+     {s.pending || %{}, s.pending_ds || %{}}}
+  end
+
+  @doc false
+  # Puts back what take_waiting/1 returned, into a document where nothing waits.
+  def put_waiting(doc, nil), do: doc
+
+  def put_waiting(%__MODULE__{store: s} = doc, {structs, ds}) do
+    {pending, pending_ds} = {if(structs != %{}, do: structs), if(ds != %{}, do: ds)}
+    %{doc | store: %{s | pending: pending, pending_ds: pending_ds}}
+  end
+
+  @doc false
+  # Applies what take_waiting/1 returned as an update.
+  def apply_waiting(%__MODULE__{} = doc, {structs, ds}) do
+    Ops.write(doc, fn s -> Update.apply(%{s | txn: %{s.txn | local: false}}, structs, ds) end)
+  end
+
+  @doc false
+  # Whether some of it can go into the document now.
+  def waiting_ready?(%__MODULE__{store: s}, {structs, ds}), do: Update.ready?(s, structs, ds)
 
   @doc "Drops the content of deleted items, also in a `:skip_gc` document."
   @spec force_gc(t()) :: t()

@@ -132,7 +132,7 @@ defmodule Yex.Pure.Awareness do
 
   def encode_json(v), do: Json.encode!(to_json(v))
   defp to_json({:buffer, b}), do: :binary.bin_to_list(b)
-  defp to_json(:undefined), do: nil
+  defp to_json(v) when v in [:undefined, :nan, :infinity, :neg_infinity], do: nil
   defp to_json(l) when is_list(l), do: Enum.map(l, &to_json/1)
   defp to_json(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, to_json(v)} end)
   defp to_json(v), do: v
