@@ -136,26 +136,23 @@ defmodule Yex.Pure.Update do
         [k, c] -> {nil, {c, k}}
       end
 
-    case r do
-      <<str::binary-size(slen), r::binary>> ->
-        {content, len} = Content.string_content(str)
+    if slen > byte_size(r), do: throw({:end_of_buffer, slen})
 
-        st = %{
-          kind: :item,
-          id: {client, clock},
-          len: len,
-          origin: origin,
-          right_origin: right_origin,
-          parent: nil,
-          parent_sub: nil,
-          content: content
-        }
+    {str, r} = :erlang.split_binary(r, slen)
+    {content, len} = Content.string_content(str)
 
-        direct_struct(s, st, r, n, client, clock)
+    st = %{
+      kind: :item,
+      id: {client, clock},
+      len: len,
+      origin: origin,
+      right_origin: right_origin,
+      parent: nil,
+      parent_sub: nil,
+      content: content
+    }
 
-      _ ->
-        throw({:end_of_buffer, slen})
-    end
+    direct_struct(s, st, r, n, client, clock)
   end
 
   defp direct_structs(s, <<info, r::binary>>, n, client, clock) do

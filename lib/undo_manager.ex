@@ -174,7 +174,7 @@ defmodule Yex.UndoManager do
 
   @type t :: %__MODULE__{
           reference: reference(),
-          doc: Yex.Doc.t() | nil
+          doc: Yex.Doc.t()
         }
 
   @doc """
