@@ -86,7 +86,7 @@ defmodule Fuzz.Yrs do
           :ok
 
         theirs ->
-          ours = doc |> LocalDoc.json_path(path) |> matches(&local(doc, &1))
+          ours = doc |> LocalDoc.json_path(path) |> matches(path, &local(doc, &1))
           same!(theirs, ours, "matches of #{inspect(path)}")
       end
     end
@@ -94,7 +94,7 @@ defmodule Fuzz.Yrs do
 
   # (yrs panics on some malformed paths, such as "[',")
   defp remote_matches(doc, path) do
-    doc |> yrs() |> Doc.json_path(path) |> matches(&remote/1)
+    doc |> yrs() |> Doc.json_path(path) |> matches(path, &remote/1)
   rescue
     e in ErlangError ->
       if e.original == :nif_panicked, do: :panic, else: reraise(e, __STACKTRACE__)
@@ -113,8 +113,12 @@ defmodule Fuzz.Yrs do
   # after it starts again from the top.
   defp few_matches?(tokens) do
     {_, rest} = Enum.split_while(tokens, &(not many?(&1)))
-    Enum.count(rest, &many?/1) <= 3 and :root not in rest
+    many = Enum.filter(rest, &many?/1)
+    length(many) <= 3 and Enum.all?(many, &(entries(&1) <= 4)) and :root not in rest
   end
+
+  defp entries({union, list}) when union in [:member_union, :index_union], do: length(list)
+  defp entries(_token), do: 1
 
   defp many?(token) when token in [:wildcard, :descend], do: true
   defp many?(token) when is_tuple(token), do: elem(token, 0) not in [:member, :index]
@@ -129,10 +133,17 @@ defmodule Fuzz.Yrs do
 
   defp large?(list), do: Enum.any?(list, &(is_integer(&1) and &1 not in -0x80000000..0x7FFFFFFF))
 
-  # (the order of the entries of a map is not defined)
-  defp matches({:ok, values}, read), do: {:ok, values |> Enum.map(read) |> Enum.sort()}
+  # The order of the entries of a map, and of the roots, is not defined. Only these tokens go
+  # through them.
+  defp matches({:ok, values}, path, read) do
+    {:ok, tokens} = JsonPath.parse(path)
+    values = Enum.map(values, read)
+    any_order? = :wildcard in tokens or :descend in tokens
+    {:ok, if(any_order?, do: Enum.sort(values), else: values)}
+  end
+
   # (the messages quote those of Rust, which are not all the same here)
-  defp matches({:error, {:invalid_json_path, _}}, _read), do: :error
+  defp matches({:error, {:invalid_json_path, _}}, _path, _read), do: :error
 
   defp local(doc, %mod{} = t) when LocalDoc.is_shared_type(t) do
     if mod in [LocalDoc.Array, LocalDoc.Map],

@@ -45,7 +45,7 @@ defmodule Fuzz.Update do
     known = state_vector(doc)
 
     Enum.all?(structs, fn {client, list} ->
-      not is_map_key(known, client) and
+      Enum.all?(list, fn %{id: {_, k}} -> k >= Map.get(known, client, 0) end) and
         Enum.zip(list, Enum.drop(list, 1))
         |> Enum.all?(fn {%{id: {_, k}, len: len}, %{id: {_, next}}} -> k + len == next end)
     end)
