@@ -172,4 +172,63 @@ defmodule Yex.FuzzFindingsTest do
       assert {:ok, _} = LocalDoc.apply_update(LocalDoc.new(), v2, :v2), "#{name}"
     end
   end
+
+  test "the character after a dot in a JSONPath is a code point, as in yrs" do
+    # (the name starts with "e" and a combining accent)
+    name = "e\u0301"
+    doc = LocalDoc.Map.set(LocalDoc.new(), LocalDoc.map("m"), "e", 1)
+    yrs = Yex.Doc.new()
+    :ok = Yex.apply_update(yrs, LocalDoc.encode_state_as_update!(doc))
+
+    for path <- [".m." <> name, ".\r\n"] do
+      assert {path, LocalDoc.json_path(doc, path)} == {path, Yex.Doc.json_path(yrs, path)}
+    end
+  end
+
+  test "floats in an XML string are written without an exponent, as in yrs" do
+    x = LocalDoc.xml_fragment("x")
+
+    known = [
+      {1.0e16, "10000000000000000"},
+      {1.0e23, "100000000000000000000000"},
+      {-1.234e20, "-123400000000000000000"},
+      {1.5e-5, "0.000015"},
+      {-1.0e-7, "-0.0000001"},
+      {123_456.789, "123456.789"},
+      {0.1, "0.1"},
+      {2.0, "2"}
+    ]
+
+    :rand.seed(:exsss, 1)
+
+    # (any bits but those of infinities and NaN)
+    random =
+      for _ <- 1..500, <<f::float>> <- [<<:rand.uniform(2 ** 64) - 1::64>>], do: {f, nil}
+
+    exponents = for e <- -30..30, do: {:rand.uniform() * 10.0 ** e, nil}
+
+    for {float, string} <- known ++ random ++ exponents do
+      element = Yex.XmlElementPrelim.new("p", [], %{"at" => float})
+      doc = LocalDoc.XmlFragment.insert(LocalDoc.new(), x, 0, element)
+      ours = LocalDoc.XmlFragment.to_string(doc, x)
+      if string, do: assert(ours == ~s(<p at="#{string}"></p>))
+
+      yrs = Yex.Doc.new()
+      :ok = Yex.apply_update(yrs, LocalDoc.encode_state_as_update!(doc))
+      theirs = Yex.XmlFragment.to_string(Yex.Doc.get_xml_fragment(yrs, "x"))
+
+      # Halfway between two shortest forms, such as 963004796436012.2 and .3, Rust takes the
+      # other one than Erlang and JavaScript. Both read back as the same float.
+      if ours != theirs do
+        assert String.length(ours) == String.length(theirs)
+        assert read_float(ours) == float
+        assert read_float(theirs) == float
+      end
+    end
+  end
+
+  defp read_float(~s(<p at=") <> rest) do
+    {float, ~s("></p>)} = Float.parse(rest)
+    float
+  end
 end

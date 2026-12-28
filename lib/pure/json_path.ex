@@ -23,7 +23,7 @@ defmodule Yex.Pure.JsonPath do
   defp parse("*" <> rest, path, acc), do: parse(rest, path, [:wildcard | acc])
 
   defp parse("." <> rest, path, acc) do
-    case String.next_grapheme(rest) do
+    case String.next_codepoint(rest) do
       nil ->
         {:error, "Path cannot end with '.': `#{path}`"}
 

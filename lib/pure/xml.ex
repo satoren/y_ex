@@ -158,10 +158,22 @@ defmodule Yex.Pure.Xml do
   def any_string(false), do: "false"
   def any_string(n) when is_integer(n), do: Integer.to_string(n)
 
+  # Rust writes the shortest digits that read back as the same float, never an exponent.
   def any_string(f) when is_float(f) do
-    if f == Float.round(f) and abs(f) < 1.0e16,
-      do: Integer.to_string(trunc(f)),
-      else: Float.to_string(f)
+    {sign, digits} =
+      case :erlang.float_to_binary(f, [:short]) do
+        "-" <> digits -> {"-", digits}
+        digits -> {"", digits}
+      end
+
+    {mantissa, exponent} =
+      case String.split(digits, "e") do
+        [mantissa, exponent] -> {mantissa, String.to_integer(exponent)}
+        [mantissa] -> {mantissa, 0}
+      end
+
+    [whole, fraction] = String.split(mantissa, ".")
+    sign <> move_point(whole, String.trim_trailing(fraction, "0"), exponent)
   end
 
   def any_string(s) when is_binary(s), do: s
@@ -171,6 +183,20 @@ defmodule Yex.Pure.Xml do
 
   def any_string(m) when is_map(m),
     do: "{" <> Enum.map_join(m, ", ", fn {k, v} -> "#{k}: #{any_string(v)}" end) <> "}"
+
+  defp move_point(whole, fraction, n) when n < 0 do
+    whole = String.pad_leading(whole, 1 - n, "0")
+    {whole, moved} = String.split_at(whole, n)
+    move_point(whole, String.trim_trailing(moved <> fraction, "0"), 0)
+  end
+
+  defp move_point(whole, "", n), do: whole <> String.duplicate("0", n)
+  defp move_point(whole, fraction, 0), do: whole <> "." <> fraction
+
+  defp move_point(whole, fraction, n) do
+    {moved, fraction} = fraction |> String.pad_trailing(n, "0") |> String.split_at(n)
+    move_point(whole <> moved, fraction, 0)
+  end
 
   # yrs XmlTextRef::get_string_fragment
   defp text_string(s, bid) do
