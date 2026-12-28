@@ -80,12 +80,14 @@ defmodule Fuzz.Yrs do
   end
 
   defp json_path({doc, path}) do
-    ours = if few_matches?(path), do: LocalDoc.json_path(doc, path)
-
-    if ours && defined?(path) do
+    if comparable?(path) do
       case remote_matches(doc, path) do
-        :panic -> :ok
-        theirs -> same!(theirs, matches(ours, &local(doc, &1)), "matches of #{inspect(path)}")
+        :panic ->
+          :ok
+
+        theirs ->
+          ours = doc |> LocalDoc.json_path(path) |> matches(&local(doc, &1))
+          same!(theirs, ours, "matches of #{inspect(path)}")
       end
     end
   end
@@ -98,18 +100,27 @@ defmodule Fuzz.Yrs do
       if e.original == :nif_panicked, do: :panic, else: reraise(e, __STACKTRACE__)
   end
 
-  # (each `..` and `*` multiplies the matches)
-  defp few_matches?(path), do: length(:binary.matches(path, ["..", "*"])) <= 4
-
-  # For a slice that ends before it starts and for a step of 0, yrs wraps around or panics.
-  defp defined?(path) do
+  defp comparable?(path) do
     case JsonPath.parse(path) do
-      {:ok, tokens} -> not Enum.any?(tokens, &odd_slice?/1)
+      {:ok, tokens} -> few_matches?(tokens) and not Enum.any?(tokens, &odd_slice?/1)
       # (the NIF takes strings only)
       {:error, _} -> String.valid?(path)
     end
   end
 
+  # yrs calls itself again for every value that does not match, so many of them overflow the
+  # stack, which kills the VM. Each of these tokens multiplies them, most of all when a "$"
+  # after it starts again from the top.
+  defp few_matches?(tokens) do
+    {_, rest} = Enum.split_while(tokens, &(not many?(&1)))
+    Enum.count(rest, &many?/1) <= 3 and :root not in rest
+  end
+
+  defp many?(token) when token in [:wildcard, :descend], do: true
+  defp many?(token) when is_tuple(token), do: elem(token, 0) not in [:member, :index]
+  defp many?(_token), do: false
+
+  # For a slice that ends before it starts and for a step of 0, yrs wraps around or panics.
   defp odd_slice?({:slice, from, to, by}), do: by == 0 or to < from
   defp odd_slice?(_token), do: false
 
