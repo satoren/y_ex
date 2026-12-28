@@ -4,7 +4,7 @@ defmodule Yex.Pure.Types do
   import Yex.Pure.Item
   @compile {:inline, input_content: 2}
   alias Yex.LocalDoc
-  alias Yex.Pure.{Store, Content}
+  alias Yex.Pure.{Content, Store, Subdocs}
 
   # ------------------------------------------------------------------ inputs
 
@@ -17,8 +17,12 @@ defmodule Yex.Pure.Types do
   def to_input(%Yex.XmlFragmentPrelim{} = p), do: {:prelim, :xml_fragment, p}
   def to_input(%Yex.WeakPrelim{} = p), do: {:prelim, :weak, p}
 
-  def to_input(%Yex.Doc{}) do
-    raise ArgumentError, "a Yex.Doc can only be inserted into another Yex.Doc"
+  def to_input(%LocalDoc.Subdoc{} = d), do: Subdocs.content(d)
+
+  def to_input(%module{}) when module in [Yex.Doc, LocalDoc] do
+    raise ArgumentError,
+          "a #{inspect(module)} cannot go in a Yex.LocalDoc, which only refers to its sub " <>
+            "documents: put in a %Yex.LocalDoc.Subdoc{} with its guid"
   end
 
   def to_input(v), do: {:any, to_any!(v)}
@@ -134,7 +138,7 @@ defmodule Yex.Pure.Types do
   def out_value(s, it, i \\ 0) do
     case itm(it, :content) do
       {:type, _, _} -> out_type(s, {:item, itm(it, :id)})
-      {:doc, _, _} -> Yex.Pure.Subdocs.out(s, it)
+      {:doc, guid, opts} -> Subdocs.value(guid, opts)
       {:string, _} -> Enum.at(Content.values(itm(it, :content)), i)
       c -> c |> Content.values() |> Enum.at(i) |> out_any()
     end
@@ -197,6 +201,7 @@ defmodule Yex.Pure.Types do
   defp input_content(_s, {:any, v}), do: {{:any, [v]}, nil}
   defp input_content(_s, {:any_list, vs}), do: {{:any, vs}, nil}
   defp input_content(_s, {:embed, _} = content), do: {content, nil}
+  defp input_content(_s, {:doc, _, _} = content), do: {content, nil}
   defp input_content(_s, {:format, _, _} = content), do: {content, nil}
   defp input_content(s, {:prelim, :weak, p}), do: Yex.Pure.Weak.prelim_content(s, p)
 

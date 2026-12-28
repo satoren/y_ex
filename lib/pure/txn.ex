@@ -24,7 +24,6 @@ defmodule Yex.Pure.Txn do
           format_cleanup: [],
           subdocs_added: [],
           subdocs_removed: [],
-          subdocs_loaded: [],
           local: true
         }
     }

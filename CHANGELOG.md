@@ -22,9 +22,10 @@ the commit history.
 
 ### Added
 
-- `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalSync` and `Yex.LocalDocServer`
-  (experimental): documents and awareness as plain values, written in Elixir, with a small
-  Rust library (`native/yex_pure`, no yrs) that reads and writes updates. They exchange
+- `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalSync`, `Yex.LocalDocServer` and
+  `Yex.LocalSharedDoc` (experimental): documents and awareness as plain values, and servers
+  that hold them, written in Elixir, with a small Rust library (`native/yex_pure`, no yrs)
+  that reads and writes updates. They exchange
   updates with `Yex.Doc`, which stays on yrs. Where yrs and Yjs differ, they behave as
   Yjs does. ([#397])
 

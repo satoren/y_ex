@@ -6,6 +6,7 @@ defmodule Yex.Pure.Protocol do
 
   def sync_step1(state_vector), do: message(<<0, 0>>, state_vector)
   def sync_step2(update), do: message(<<0, 1>>, update)
+  def sync_update(update), do: message(<<0, 2>>, update)
   def awareness(update), do: message(<<1>>, update)
 
   defp message(head, bytes), do: IO.iodata_to_binary([head | Lib0.var_buf(bytes)])
@@ -28,9 +29,7 @@ defmodule Yex.Pure.Protocol do
   defp write({:sync, {:sync_step1, bytes}}) when is_binary(bytes), do: {:ok, sync_step1(bytes)}
   defp write({:sync, {:sync_step2, bytes}}) when is_binary(bytes), do: {:ok, sync_step2(bytes)}
 
-  defp write({:sync, {:sync_update, bytes}}) when is_binary(bytes),
-    do: {:ok, message(<<0, 2>>, bytes)}
-
+  defp write({:sync, {:sync_update, bytes}}) when is_binary(bytes), do: {:ok, sync_update(bytes)}
   defp write({:awareness, bytes}) when is_binary(bytes), do: {:ok, awareness(bytes)}
   defp write({:auth, nil}), do: {:ok, <<2, 1>>}
 

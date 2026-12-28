@@ -138,6 +138,45 @@ defmodule Yex.Pure.NativeTest do
     end
   end
 
+  test "sub documents written by LocalDoc, with every option" do
+    alias Yex.LocalDoc
+    alias Yex.LocalDoc.Subdoc
+
+    map = LocalDoc.map("map")
+    array = LocalDoc.array("array")
+
+    all = %Subdoc{
+      guid: "é-2",
+      auto_load: true,
+      skip_gc: true,
+      collection_id: "c",
+      meta: %{"a" => [1, nil, "x"]}
+    }
+
+    doc =
+      LocalDoc.new(client_id: 1)
+      |> LocalDoc.Map.set(map, "plain", %Subdoc{guid: "1"})
+      |> LocalDoc.Array.push(array, all)
+      |> LocalDoc.Array.push(array, %Subdoc{guid: "gone"})
+      |> LocalDoc.Array.delete(array, 1, 1)
+
+    s = doc.store
+    specs = Update.client_specs(s, %{})
+    native = Update.native_specs(s, specs)
+    expected = IO.iodata_to_binary(Update.encode_structs_elixir(s, specs))
+    assert {:ok, ^expected} = Native.encode_structs(s.items, s.index, native, {0, true})
+
+    {:ok, v1} = LocalDoc.encode_state_as_update(doc)
+    assert_same_decoding(v1)
+    assert_same_v2(v1)
+
+    # the documents are registered in Elixir
+    assert Update.load_into_empty(LocalDoc.new().store, v1) == :fallback
+    {:ok, loaded} = LocalDoc.apply_update(LocalDoc.new(), v1)
+    assert Enum.sort(LocalDoc.subdocs(loaded)) == Enum.sort(LocalDoc.subdocs(doc))
+    assert LocalDoc.Array.to_list(loaded, array) == LocalDoc.Array.to_list(doc, array)
+  end
+
   test "text with multi byte and astral characters, deletes and formats" do
     doc = Doc.new()
     t = Doc.get_text(doc, "t")

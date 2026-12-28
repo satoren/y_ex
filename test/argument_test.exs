@@ -159,9 +159,12 @@ defmodule Yex.ArgumentTest do
     end
   end
 
-  test "a Yex.Doc cannot go in", %{doc: doc, map: map} do
-    for value <- [Yex.Doc.new(), Yex.MapPrelim.from(%{"doc" => Yex.Doc.new()})] do
-      assert_raises(doc, ArgumentError, "Yex.Doc", [fn -> Map.set(map, "k", value) end])
+  test "a document cannot go in, only a Subdoc", %{doc: doc, map: map} do
+    for other <- [Yex.Doc.new(), Yex.LocalDoc.new()],
+        value <- [other, Yex.MapPrelim.from(%{"doc" => other})] do
+      assert_raises(doc, ArgumentError, "Yex.LocalDoc.Subdoc", [
+        fn -> Map.set(map, "k", value) end
+      ])
     end
   end
 

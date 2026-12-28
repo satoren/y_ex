@@ -19,7 +19,7 @@ defmodule Yex.LocalDoc.Update do
   """
 
   alias Yex.LocalDoc
-  alias Yex.Pure.{Decode, Update, UpdateV2}
+  alias Yex.Pure.{Debug, Decode, Update, UpdateV2}
 
   @type version :: LocalDoc.version()
   @type result :: {:ok, binary()} | {:error, term()}
@@ -78,6 +78,34 @@ defmodule Yex.LocalDoc.Update do
       {:ok, Update.clock_ranges(structs)}
     end)
   end
+
+  @doc """
+  Shows what is in `update` as text, to look at when something goes wrong. The format is
+  for people and may change.
+
+      iex> alias Yex.LocalDoc
+      iex> text = LocalDoc.text("text")
+      iex> doc = LocalDoc.Text.insert(LocalDoc.new(client_id: 1), text, 0, "Hello")
+      iex> doc = LocalDoc.Text.insert(doc, text, 1, "?")
+      iex> doc = LocalDoc.Text.delete(doc, text, 3, 2)
+      iex> {:ok, debug} = LocalDoc.Update.debug(LocalDoc.encode_state_as_update!(doc))
+      iex> String.split(debug, "\\n", trim: true)
+      [
+        ~s(1:0 string "H" in "text"),
+        ~s(1:1 string "e" after 1:0),
+        ~s(1:2-3 deleted after 1:1),
+        ~s(1:4 string "o" after 1:3),
+        ~s(1:5 string "?" after 1:0 before 1:1),
+        "delete 1:2-3"
+      ]
+
+  Each struct is on a line of its own: its id (`client:clock`, or `client:first-last` for
+  several clocks), its content, and where it goes: `after` and `before` which ids, or `in`
+  which root or id, for a map entry with its `key`. Ranges of deleted ids follow.
+  """
+  @spec debug(binary(), version()) :: {:ok, String.t()} | {:error, term()}
+  def debug(update, version \\ :v1) when version in [:v1, :v2],
+    do: Decode.guard(update, fn -> {:ok, update |> decode(version) |> Debug.update()} end)
 
   @doc "Writes a v1 update in the v2 format."
   @spec to_v2(binary()) :: result()

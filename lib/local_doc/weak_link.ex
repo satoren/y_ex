@@ -25,8 +25,4 @@ defmodule Yex.LocalDoc.WeakLink do
   @doc "The current value of the map entry it points to."
   @spec deref(LocalDoc.t(), t()) :: LocalDoc.value()
   def deref(%LocalDoc{} = doc, %__MODULE__{} = link), do: Ops.weak_deref(doc, link)
-
-  @doc "A prelim to insert the same link elsewhere."
-  @spec as_prelim(LocalDoc.t(), t()) :: Yex.WeakPrelim.t()
-  def as_prelim(%LocalDoc{} = doc, %__MODULE__{} = link), do: Ops.weak_as_prelim(doc, link)
 end

@@ -372,7 +372,7 @@ defmodule Yex.LocalDocTest do
     assert {_, [{:sub, %{removed: [%LocalDoc.Subdoc{guid: "sub-1"}]}, _}]} =
              Events.take_events(doc)
 
-    assert_raise ArgumentError, ~r/only be inserted into another Yex.Doc/, fn ->
+    assert_raise ArgumentError, ~r/put in a %Yex.LocalDoc.Subdoc/, fn ->
       LocalDoc.Map.set(doc, @m, "sub", Yex.Doc.new())
     end
   end
