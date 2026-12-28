@@ -243,9 +243,6 @@ defmodule Yex.Pure.Ops do
   def array_insert_list(doc, type, index, values) when is_list(values),
     do: list_insert(doc, type, index, Enum.map(values, &{:any, Types.to_plain!(&1)}))
 
-  def array_insert_list(_doc, _type, _index, _values),
-    do: raise(ArgumentError, "argument error")
-
   def array_delete(doc, type, index, length), do: list_delete(doc, type, index, length)
 
   def array_to_list(doc, type),

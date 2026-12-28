@@ -17,7 +17,6 @@ defmodule Yex.Pure.Content do
   #                              collect chunks instead, and long lists are cut that way
   #   {:json_chunks, chunks, n}  ContentJSON, the same
   #   {:doc, guid, opts}         ContentDoc
-  #   {:move, bin}               ContentMove (opaque)
 
   import Bitwise
   alias Yex.Pure.Lib0
@@ -34,7 +33,6 @@ defmodule Yex.Pure.Content do
   def ref({:any, _}), do: 8
   def ref({:any_chunks, _, _}), do: 8
   def ref({:doc, _, _}), do: 9
-  def ref({:move, _}), do: 11
 
   def countable?({:deleted}), do: false
   def countable?({:format, _, _}), do: false
@@ -371,7 +369,6 @@ defmodule Yex.Pure.Content do
   def encode({:any, l}), do: [Lib0.var_uint(length(l)), Enum.map(l, &Lib0.any/1)]
   def encode({:any_chunks, _, n} = c), do: [Lib0.var_uint(n), Enum.map(values(c), &Lib0.any/1)]
   def encode({:doc, guid, opts}), do: [Lib0.var_string(guid), Lib0.any(opts)]
-  def encode({:move, bin}), do: bin
 
   @type_refs %{
     array: 0,

@@ -224,7 +224,6 @@ defmodule Yex.Pure.Types do
   def fill_prelim(s, bid, {:xml_text, p}), do: Yex.Pure.Xml.fill_text(s, bid, p)
   def fill_prelim(s, bid, {:xml_element, p}), do: Yex.Pure.Xml.fill_element(s, bid, p)
   def fill_prelim(s, bid, {:xml_fragment, p}), do: Yex.Pure.Xml.fill_fragment(s, bid, p)
-  def fill_prelim(s, bid, {:weak, p}), do: Yex.Pure.Weak.fill(s, bid, p)
 
   # ------------------------------------------------------------------ lists
 
