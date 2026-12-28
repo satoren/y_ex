@@ -86,15 +86,16 @@ defmodule Fuzz.Yrs do
           :ok
 
         theirs ->
-          ours = doc |> LocalDoc.json_path(path) |> matches(path, &local(doc, &1))
-          same!(theirs, ours, "matches of #{inspect(path)}")
+          ours = doc |> LocalDoc.json_path(path) |> matches(&local(doc, &1))
+          order = if any_order?(doc, path), do: &sort/1, else: & &1
+          same!(order.(theirs), order.(ours), "matches of #{inspect(path)}")
       end
     end
   end
 
   # (yrs panics on some malformed paths, such as "[',")
   defp remote_matches(doc, path) do
-    doc |> yrs() |> Doc.json_path(path) |> matches(path, &remote/1)
+    doc |> yrs() |> Doc.json_path(path) |> matches(&remote/1)
   rescue
     e in ErlangError ->
       if e.original == :nif_panicked, do: :panic, else: reraise(e, __STACKTRACE__)
@@ -133,17 +134,39 @@ defmodule Fuzz.Yrs do
 
   defp large?(list), do: Enum.any?(list, &(is_integer(&1) and &1 not in -0x80000000..0x7FFFFFFF))
 
-  # The order of the entries of a map, and of the roots, is not defined. Only these tokens go
-  # through them.
-  defp matches({:ok, values}, path, read) do
-    {:ok, tokens} = JsonPath.parse(path)
-    values = Enum.map(values, read)
-    any_order? = :wildcard in tokens or :descend in tokens
-    {:ok, if(any_order?, do: Enum.sort(values), else: values)}
+  # The order of the entries of a map, and of the roots, is not defined. That of an array is.
+  # So the order of the matches counts, unless the path goes through all entries of a map.
+  defp any_order?(doc, path) do
+    case JsonPath.parse(path) do
+      {:ok, tokens} -> Enum.any?(0..length(tokens), &any_order?(doc, Enum.split(tokens, &1), []))
+      {:error, _} -> false
+    end
   end
 
+  defp any_order?(doc, {before, [token | _]} = split, deeper)
+       when token in [:wildcard, :descend] do
+    # (a path that stops at the document has no match, and "$" goes back there)
+    at_root? = before |> Enum.reject(&(&1 == :current)) |> List.last(:root) == :root
+    values = JsonPath.eval(doc.store, before ++ deeper)
+
+    # what comes after a ".." is looked for at any depth
+    at_root? or Enum.any?(values, &(entries_of(doc, &1) > 1)) or
+      (token == :descend and values != [] and any_order?(doc, split, [:wildcard | deeper]))
+  end
+
+  defp any_order?(_doc, _split, _deeper), do: false
+
+  defp entries_of(doc, %LocalDoc.Map{} = m), do: LocalDoc.Map.size(doc, m)
+  defp entries_of(_doc, m) when is_map(m) and not is_struct(m), do: map_size(m)
+  defp entries_of(_doc, _value), do: 0
+
+  defp sort({:ok, values}), do: {:ok, Enum.sort(values)}
+  defp sort(:error), do: :error
+
+  defp matches({:ok, values}, read), do: {:ok, Enum.map(values, read)}
+
   # (the messages quote those of Rust, which are not all the same here)
-  defp matches({:error, {:invalid_json_path, _}}, _path, _read), do: :error
+  defp matches({:error, {:invalid_json_path, _}}, _read), do: :error
 
   defp local(doc, %mod{} = t) when LocalDoc.is_shared_type(t) do
     if mod in [LocalDoc.Array, LocalDoc.Map],

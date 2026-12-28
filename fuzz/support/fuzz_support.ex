@@ -61,7 +61,7 @@ defmodule Fuzz.Support do
   end
 
   defp read(doc, %LocalDoc.Text{} = t) do
-    delta = doc |> LocalDoc.Text.to_delta(t) |> join()
+    delta = doc |> LocalDoc.Text.to_delta(t) |> delta()
 
     {LocalDoc.Text.to_string(doc, t), LocalDoc.Text.length(doc, t), plain(doc, delta)}
     |> or_empty({"", 0, []})
@@ -87,6 +87,28 @@ defmodule Fuzz.Support do
     or_empty({LocalDoc.XmlFragment.to_string(doc, x), plain(doc, children)}, {"", []})
   end
 
+  defp delta(list), do: list |> Enum.map(&part/1) |> join()
+
+  # (a format of null is none)
+  defp part(%{attributes: formats} = part) do
+    case for({k, v} <- formats, (v = json(v)) != nil, into: %{}, do: {k, v}) do
+      formats when formats == %{} -> part |> Map.delete(:attributes) |> part()
+      formats -> %{part | attributes: formats, insert: json(part.insert)}
+    end
+  end
+
+  defp part(part), do: %{part | insert: json(part.insert)}
+
+  # An update in v1 has formats and embeds as JSON, where bytes are a list of numbers, and
+  # which has no NaN, infinity or undefined (as in yrs). One in v2 keeps them.
+  defp json(v) when LocalDoc.is_shared_type(v), do: v
+  defp json(%Yex.Buffer{data: data}), do: :binary.bin_to_list(data)
+  defp json(v) when is_struct(v), do: v
+  defp json(v) when is_map(v), do: Map.new(v, fn {k, x} -> {k, json(x)} end)
+  defp json(v) when is_list(v), do: Enum.map(v, &json/1)
+  defp json(v) when is_atom(v) and not is_boolean(v), do: nil
+  defp json(v), do: v
+
   # A format that changes nothing can be left between two texts, and cuts the delta there
   # (as in Yjs). Which documents have one depends on the order of the updates.
   defp join([%{insert: a} = x, %{insert: b} = y | rest]) when is_binary(a) and is_binary(b) do
@@ -111,7 +133,7 @@ defmodule Fuzz.Support do
   defp plain(doc, v) when is_list(v), do: Enum.map(v, &plain(doc, &1))
   defp plain(_doc, v), do: v
 
-  defp nested(doc, %LocalDoc.Text{} = t), do: plain(doc, join(LocalDoc.Text.to_delta(doc, t)))
+  defp nested(doc, %LocalDoc.Text{} = t), do: plain(doc, delta(LocalDoc.Text.to_delta(doc, t)))
   defp nested(doc, %LocalDoc.Array{} = a), do: plain(doc, LocalDoc.Array.to_list(doc, a))
   defp nested(doc, %LocalDoc.Map{} = m), do: plain(doc, LocalDoc.Map.to_map(doc, m))
 
@@ -125,7 +147,7 @@ defmodule Fuzz.Support do
 
   defp nested(doc, %LocalDoc.XmlText{} = x) do
     {plain(doc, LocalDoc.XmlText.attributes(doc, x)),
-     plain(doc, join(LocalDoc.XmlText.to_delta(doc, x)))}
+     plain(doc, delta(LocalDoc.XmlText.to_delta(doc, x)))}
   end
 
   # (what a link points to can contain the link)

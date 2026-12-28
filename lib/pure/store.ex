@@ -1512,8 +1512,9 @@ defmodule Yex.Pure.Store do
     if parent_gcd do
       # (what was redone is in extra :redone: on the struct, the link would spread to the
       # others that the struct merges with)
-      put_item(
-        s,
+      s
+      |> forget_entry(it)
+      |> put_item(
         itm(it,
           content: {:gc},
           parent: nil,
@@ -1530,6 +1531,20 @@ defmodule Yex.Pure.Store do
     end
   end
 
+  # A malformed update can put an entry of one map into the list of another type. When that
+  # type is collected, the map must not name the entry any more.
+  defp forget_entry(s, itm(parent_sub: nil)), do: s
+
+  defp forget_entry(s, itm(id: id, parent: parent, parent_sub: key)) do
+    case s.branches do
+      %{^parent => %{map: %{^key => ^id}}} ->
+        update_branch(s, parent, &%{&1 | map: Map.delete(&1.map, key)})
+
+      _ ->
+        s
+    end
+  end
+
   defp gc_content(s, itm(content: {:type, _, _}, id: id)) do
     bid = {:item, id}
 
@@ -1538,14 +1553,8 @@ defmodule Yex.Pure.Store do
         s
 
       b ->
-        s = gc_chain(s, b.start)
-
-        s =
-          Enum.reduce(b.map, s, fn {_k, iid}, s ->
-            gc_chain(s, iid, :left)
-          end)
-
-        %{s | branches: Map.delete(s.branches, bid)}
+        s = gc_chain(%{s | branches: Map.delete(s.branches, bid)}, b.start)
+        Enum.reduce(b.map, s, fn {_k, iid}, s -> gc_chain(s, iid, :left) end)
     end
   end
 

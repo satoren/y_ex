@@ -46,6 +46,21 @@ defmodule Yex.FuzzFindingsTest do
     assert delete_and_revert(doc) == expected
   end
 
+  test "a map can be read after an entry that an update put into another type is collected" do
+    doc = LocalDoc.Map.set(LocalDoc.new(client_id: 9), @m, "k", Yex.TextPrelim.from("x"))
+
+    # A deleted struct over the clocks 1 and 2, after the text (clock 0). The "x" has clock 1
+    # already, so only the rest goes in: behind the "x", but as an entry of the map. Then
+    # everything is deleted.
+    update = <<1, 1, 9, 1, 0x81, 9, 0, 2, 1, 9, 1, 0, 3>>
+    {:ok, doc} = LocalDoc.apply_update(doc, update)
+
+    # as in Yjs (this raised a KeyError)
+    assert LocalDoc.to_json(doc, @m) == %{}
+    assert LocalDoc.Map.size(doc, @m) == 0
+    assert LocalDoc.to_json(LocalDoc.Map.set(doc, @m, "k", "v"), @m) == %{"k" => "v"}
+  end
+
   test "merging v2 updates with one missing in between keeps the clocks" do
     one = LocalDoc.Text.insert(LocalDoc.new(client_id: 1), @t, 0, "a")
     two = LocalDoc.Text.insert(one, @t, 1, "b")
