@@ -9,7 +9,11 @@ defmodule Yex.Pure.JsonPath do
 
   # ------------------------------------------------------------------ parsing
 
-  def parse(path), do: parse(path, path, [])
+  def parse(path) do
+    if String.valid?(path),
+      do: parse(path, path, []),
+      else: {:error, "Path is not valid UTF-8"}
+  end
 
   defp parse(<<>>, _path, acc), do: {:ok, Enum.reverse(acc)}
   defp parse("$" <> rest, path, acc), do: parse(rest, path, [:root | acc])

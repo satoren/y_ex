@@ -258,7 +258,10 @@ defmodule Yex.Pure.UpdateV2 do
 
     e =
       Enum.reduce(clients, e, fn {c, structs}, e ->
-        structs = if sorted, do: structs, else: Enum.sort_by(structs, & &1.id)
+        # (the store has no gaps)
+        structs =
+          if sorted, do: structs, else: structs |> Enum.sort_by(& &1.id) |> Update.fill_gaps()
+
         k0 = first_clock(hd(structs))
 
         e =
@@ -463,6 +466,7 @@ defmodule Yex.Pure.UpdateV2 do
   # The columns are run-length encoded, so a few bytes can describe billions of structs.
   # A payload may decode to this many elements (structs and JSON values), the default
   # limit of yrs.
+  @max_client 9_007_199_254_740_991
   @element_limit 100_000
   @elements_per_byte 16
 
@@ -560,6 +564,7 @@ defmodule Yex.Pure.UpdateV2 do
         # each struct takes at least one element: reject an impossible count before building any
         _ = consume(d, num)
         {client, d} = rd(d, :client)
+        if client > @max_client, do: throw(:unexpected_value)
         {clock, d} = rd_rest(d, &Lib0.read_var_uint/1)
         {structs, d, _} = read_structs(d, num, client, clock, [])
         {Map.update(acc, client, structs, &(&1 ++ structs)), d}

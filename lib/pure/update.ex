@@ -23,7 +23,7 @@ defmodule Yex.Pure.Update do
     {clients, rest} =
       Enum.reduce(1..n//1, {%{}, rest}, fn _, {acc, r} ->
         {num, r} = Lib0.read_var_uint(r)
-        {client, r} = Lib0.read_var_uint(r)
+        {client, r} = Lib0.read_client(r)
         {clock, r} = Lib0.read_var_uint(r)
         {structs, r, _} = read_structs(r, num, client, clock, [])
         {Map.update(acc, client, structs, &(&1 ++ structs)), r}
@@ -97,7 +97,7 @@ defmodule Yex.Pure.Update do
   """
   def apply_direct(%Store{pending: nil, pending_ds: nil} = s, <<1, r::binary>>) do
     {num, r} = Lib0.read_var_uint(r)
-    {client, r} = Lib0.read_var_uint(r)
+    {client, r} = Lib0.read_client(r)
     {clock, r} = Lib0.read_var_uint(r)
 
     case direct_structs(s, r, num, client, clock) do
@@ -510,7 +510,7 @@ defmodule Yex.Pure.Update do
       Enum.map(clients, fn {c, structs} ->
         structs = Enum.sort_by(structs, fn %{id: {_, k}} -> k end)
         [%{id: {_, k0}} | _] = structs
-        {written, _} = fill_gaps(structs, k0)
+        written = fill_gaps(structs)
 
         [
           Lib0.var_uint(length(written)),
@@ -523,14 +523,17 @@ defmodule Yex.Pure.Update do
     ])
   end
 
-  defp fill_gaps(structs, k0) do
-    Enum.flat_map_reduce(structs, k0, fn %{id: {c, k}, len: len} = st, next ->
+  @doc "Structs of one client in clock order, with a skip wherever clocks are missing."
+  def fill_gaps([%{id: {_, k0}} | _] = structs) do
+    structs
+    |> Enum.flat_map_reduce(k0, fn %{id: {c, k}, len: len} = st, next ->
       cond do
         k > next -> {[%{kind: :skip, id: {c, next}, len: k - next}, st], k + len}
         k < next -> {[], next}
         true -> {[st], k + len}
       end
     end)
+    |> elem(0)
   end
 
   def write_decoded(%{kind: :gc, len: len}), do: [<<0>>, Lib0.var_uint(len)]
