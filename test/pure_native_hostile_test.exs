@@ -125,6 +125,7 @@ defmodule Yex.Pure.NativeHostileTest do
       end
     end
 
+    @tag skip: not Native.enabled?()
     test "many clients: empty, in the delete set, with ids that share their low bits" do
       empty = bin([uint(@n), for(i <- 1..@n, do: [0, uint(i), 0]), 0])
       in_ds = bin([1, 1, 1, 0, 0, 1, uint(@n), for(i <- 1..@n, do: [uint(i), 0])])
