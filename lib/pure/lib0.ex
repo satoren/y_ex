@@ -54,6 +54,11 @@ defmodule Yex.Pure.Lib0 do
     if f32_exact?(f), do: <<124, f::float-32>>, else: <<123, f::float-64>>
   end
 
+  # numbers of JavaScript that no float of Erlang holds, written as lib0 does
+  def any(:nan), do: <<123, 0x7FF8000000000000::64>>
+  def any(:infinity), do: <<124, 0x7F800000::32>>
+  def any(:neg_infinity), do: <<124, 0xFF800000::32>>
+
   def any(s) when is_binary(s) do
     if String.valid?(s), do: [<<119>>, var_string(s)], else: [<<116>>, var_buf(s)]
   end
@@ -161,6 +166,8 @@ defmodule Yex.Pure.Lib0 do
   defp read_any(<<125, rest::binary>>, _), do: read_var_int(rest)
   defp read_any(<<124, f::float-32, rest::binary>>, _), do: {f, rest}
   defp read_any(<<123, f::float-64, rest::binary>>, _), do: {f, rest}
+  defp read_any(<<124, sign::1, 0xFF::8, m::23, rest::binary>>, _), do: {no_float(sign, m), rest}
+  defp read_any(<<123, sign::1, 0x7FF::11, m::52, r::binary>>, _), do: {no_float(sign, m), r}
   defp read_any(<<122, n::signed-64, rest::binary>>, _), do: {n, rest}
   defp read_any(<<121, rest::binary>>, _), do: {false, rest}
   defp read_any(<<120, rest::binary>>, _), do: {true, rest}
@@ -194,6 +201,10 @@ defmodule Yex.Pure.Lib0 do
 
   defp read_any(<<>>, _), do: throw({:end_of_buffer, 1})
   defp read_any(_, _), do: throw(:unexpected_value)
+
+  defp no_float(0, 0), do: :infinity
+  defp no_float(1, 0), do: :neg_infinity
+  defp no_float(_sign, _mantissa), do: :nan
 
   def read_n(bin, n, fun), do: read_n(bin, n, fun, [])
   defp read_n(bin, 0, _fun, acc), do: {Enum.reverse(acc), bin}

@@ -73,7 +73,7 @@ defmodule Yex.Pure.Types do
   def to_any(nil), do: {:ok, nil}
   def to_any(true), do: {:ok, true}
   def to_any(false), do: {:ok, false}
-  def to_any(:undefined), do: {:ok, :undefined}
+  def to_any(v) when v in [:undefined, :nan, :infinity, :neg_infinity], do: {:ok, v}
 
   def to_any(n) when is_integer(n),
     do:

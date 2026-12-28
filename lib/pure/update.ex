@@ -598,7 +598,7 @@ defmodule Yex.Pure.Update do
     queues =
       case s.pending do
         nil -> queues
-        pend -> Map.merge(pend, queues, fn _, a, b -> join_in_order(a, b) end)
+        pend -> join_structs(pend, queues)
       end
 
     {s, rest} = integrate_loop(s, queues)
@@ -609,11 +609,33 @@ defmodule Yex.Pure.Update do
     all_ds =
       case s.pending_ds do
         nil -> ds
-        pds -> Map.merge(pds, ds, fn _, a, b -> a ++ b end)
+        pds -> join_ds(pds, ds)
       end
 
     {s, unapplied} = apply_ds(s, all_ds)
     %{s | pending_ds: if(unapplied == %{}, do: nil, else: unapplied)}
+  end
+
+  @doc "What waits after `b` came in too, both as an apply left them: `{structs, ds}`."
+  def join_waiting({structs_a, ds_a}, {structs_b, ds_b}),
+    do: {join_structs(structs_a, structs_b), join_ds(ds_a, ds_b)}
+
+  defp join_structs(a, b), do: Map.merge(a, b, fn _, a, b -> join_in_order(a, b) end)
+  defp join_ds(a, b), do: Map.merge(a, b, fn _, a, b -> Store.merge_ranges(a ++ b) end)
+
+  @doc "Whether an apply would take some of what waits: the first struct of a client, or a deletion."
+  def ready?(s, structs, ds) do
+    Enum.any?(structs, fn
+      {client, [%{id: {_, clock}} = st | _]} ->
+        clock <= Store.get_state(s, client) and missing(s, st) == nil
+
+      {_client, []} ->
+        false
+    end) or
+      Enum.any?(ds, fn {client, ranges} ->
+        state = Store.get_state(s, client)
+        Enum.any?(ranges, fn {clock, _} -> clock < state end)
+      end)
   end
 
   defp in_order(l) do
@@ -637,9 +659,16 @@ defmodule Yex.Pure.Update do
         a ++ b
 
       true ->
-        :lists.merge(fn %{id: {_, x}}, %{id: {_, y}} -> x <= y end, a, b)
+        fn %{id: {_, x}}, %{id: {_, y}} -> x <= y end |> :lists.merge(a, b) |> drop_repeated()
     end
   end
+
+  # a client that syncs again sends what already waits once more
+  defp drop_repeated([%{id: id, len: len} = st, %{id: id, len: len} | rest]),
+    do: drop_repeated([st | rest])
+
+  defp drop_repeated([st | rest]), do: [st | drop_repeated(rest)]
+  defp drop_repeated([]), do: []
 
   defp last_clock(a) do
     %{id: {_, k}} = List.last(a)

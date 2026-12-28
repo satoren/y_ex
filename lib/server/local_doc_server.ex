@@ -1,12 +1,18 @@
 defmodule Yex.LocalDocServer.State do
-  @moduledoc "The state of a `Yex.LocalDocServer`: the document is the `Yex.LocalDoc` in `doc`."
-  defstruct doc: nil, awareness: nil, assigns: %{}, module: nil
+  @moduledoc """
+  The state of a `Yex.LocalDocServer`: the document is the `Yex.LocalDoc` in `doc`.
+
+  `waiting` is the server's own: what waits outside of the document until `accept_update/4`
+  can be asked about it.
+  """
+  defstruct doc: nil, awareness: nil, assigns: %{}, module: nil, waiting: %{}
 
   @type t :: %__MODULE__{
           doc: Yex.LocalDoc.t(),
           awareness: Yex.LocalAwareness.t() | nil,
           assigns: map(),
-          module: module()
+          module: module(),
+          waiting: %{(origin :: term()) => term()}
         }
 
   @doc "Assigns `key` to `value` in `assigns`."
@@ -68,6 +74,10 @@ defmodule Yex.LocalDocServer do
   that sent it still has it, and its later updates that build on it wait on the server
   for what it lacks: close or resync that client.
 
+  An update can also hold edits and deletions of what the server does not have yet. They wait
+  for it. In a server with `accept_update/4` they wait outside of `state.doc`, and are asked
+  about with the origin that sent them once they would change the document.
+
   The module changes the document with `update_doc/3`, and drops the awareness states of a
   client that left with `remove_awareness_states/3`: both run the callbacks as a client's
   message would. A callback returning `{:stop, reason, state}` stops the server once the
@@ -79,7 +89,7 @@ defmodule Yex.LocalDocServer do
 
   alias Yex.{LocalAwareness, LocalDoc}
   alias Yex.LocalDocServer.State
-  alias Yex.Pure.Protocol
+  alias Yex.Pure.{Protocol, Update}
 
   require Logger
 
@@ -100,7 +110,9 @@ defmodule Yex.LocalDocServer do
 
   @doc """
   A transaction changed the document: `old` is the document before it, `state.doc` after.
-  Runs after `handle_update_v1/3` for the same transaction.
+  Runs after `handle_update_v1/3` for the same transaction. When that changes the document
+  again with `update_doc/3`, this runs once, after `handle_update_v1/3` ran for all of the
+  changes: `old` is the document before the first of them, and `origin` that of the first.
   """
   @callback handle_doc_change(old :: LocalDoc.t(), origin :: term(), state :: State.t()) ::
               callback_result()
@@ -152,12 +164,19 @@ defmodule Yex.LocalDocServer do
                       handle_info: 2,
                       terminate: 2
 
-  defmacro __using__(_opts) do
+  @doc """
+  Defines `start_link/2`, `start/2`, `process_message_v1/3` and `child_spec/1`, which the
+  options (`:id`, `:restart`, `:shutdown`) change as those of `use GenServer` do.
+  """
+  defmacro __using__(opts) do
     quote do
       @behaviour Yex.LocalDocServer
 
       def child_spec(arg) do
-        %{id: __MODULE__, start: {__MODULE__, :start_link, [arg]}}
+        Supervisor.child_spec(
+          %{id: __MODULE__, start: {__MODULE__, :start_link, [arg]}},
+          unquote(opts)
+        )
       end
 
       def start_link(arg \\ [], opts \\ []),
@@ -216,12 +235,19 @@ defmodule Yex.LocalDocServer do
   # Takes the document of a transaction the module ran itself with
   # `LocalDoc.transaction_with_update/3` on `state.doc`, as `update_doc/3` does.
   def changed(state, doc, update, origin)
-  def changed(state, _doc, nil, _origin), do: state
+  # (what was received may still have to wait in the document)
+  def changed(state, doc, nil, _origin), do: %{state | doc: doc}
 
   def changed(%{doc: old} = state, doc, update, origin) do
-    %{state | doc: doc}
-    |> run_callback(:handle_update_v1, update, origin)
-    |> run_callback(:handle_doc_change, old, origin)
+    note_change(state.module, old, origin)
+    run_callback(%{state | doc: doc}, :handle_update_v1, update, origin)
+  end
+
+  # handle_doc_change/3 is owed the change from `old`, which others made before it runs join
+  defp note_change(module, old, origin) do
+    if function_exported?(module, :handle_doc_change, 3) and
+         Process.get({__MODULE__, :change}) == nil,
+       do: Process.put({__MODULE__, :change}, {old, origin})
   end
 
   @doc "The awareness states by client id, as `Yex.Awareness.get_states/1`."
@@ -328,7 +354,7 @@ defmodule Yex.LocalDocServer do
   @impl true
   def handle_cast({__MODULE__, :update, payload, origin}, state) do
     case Protocol.payload(payload) do
-      {:ok, update} -> state |> apply_client_update(update, origin) |> noreply()
+      {:ok, update} -> state |> client_update(update, origin) |> noreply()
       {:error, reason} -> state |> log_failure(reason, origin) |> noreply()
     end
   end
@@ -366,47 +392,109 @@ defmodule Yex.LocalDocServer do
 
   # ------------------------------------------------------------------ helpers
 
-  defp apply_client_update(state, update, origin) do
-    {doc, applied} =
-      LocalDoc.transaction_with_update(state.doc, origin, fn doc ->
-        case LocalDoc.apply_update(doc, update) do
-          {:ok, doc} ->
-            doc
-
-          {:error, reason} ->
-            Process.put({__MODULE__, :error}, reason)
-            doc
-        end
-      end)
-
-    state =
-      case Process.delete({__MODULE__, :error}) do
-        nil -> state
-        reason -> log_failure(state, reason, origin)
-      end
-
-    accept(state, doc, applied, origin)
-  end
-
-  defp accept(state, doc, nil, origin), do: changed(state, doc, nil, origin)
-
-  defp accept(%{module: m} = state, doc, update, origin) do
-    if function_exported?(m, :accept_update, 4) do
-      case m.accept_update(state.doc, doc, origin, state) do
-        {:accept, state} -> changed(state, doc, update, origin)
-        {:reject, _reason, state} -> state
-        other -> raise "#{inspect(m)}: bad return from accept_update/4: #{inspect(other)}"
-      end
-    else
-      changed(state, doc, update, origin)
+  defp client_update(state, update, origin) do
+    case apply_client(state, origin, &LocalDoc.apply_update(&1, update)) do
+      {:error, reason} -> log_failure(state, reason, origin)
+      state -> state
     end
   end
+
+  # Applies what came from a client: `fun` returns `{:ok, doc}` or `{:error, reason}`.
+  defp apply_client(%{module: m} = state, origin, fun) do
+    if function_exported?(m, :accept_update, 4) do
+      # What waits must not go in unseen with a later update, by whomever that is: what this
+      # one leaves waiting is taken out of the document. (What waited there before is the
+      # module's own, e.g. from the document it loaded.)
+      {base, own} = LocalDoc.take_waiting(state.doc)
+
+      with {%LocalDoc{} = doc, applied} <- run_client(base, origin, fun) do
+        {doc, waiting} = LocalDoc.take_waiting(doc)
+        accept(state, LocalDoc.put_waiting(doc, own), applied, origin, waiting)
+      end
+    else
+      with {%LocalDoc{} = doc, applied} <- run_client(state.doc, origin, fun),
+           do: changed(state, doc, applied, origin)
+    end
+  end
+
+  defp run_client(doc, origin, fun) do
+    LocalDoc.transaction_with_update(doc, origin, fn doc ->
+      case fun.(doc) do
+        {:ok, doc} -> doc
+        {:error, reason} -> throw({__MODULE__, :error, reason})
+      end
+    end)
+  catch
+    {__MODULE__, :error, reason} -> {:error, reason}
+  end
+
+  defp accept(state, _doc, nil, origin, waiting), do: wait(state, origin, waiting)
+
+  defp accept(%{module: m, doc: old} = state, doc, update, origin, waiting) do
+    case m.accept_update(old, doc, origin, state) do
+      {:accept, %{doc: ^old} = state} ->
+        state |> wait(origin, waiting) |> changed(doc, update, origin)
+
+      # the callback changed the document itself: the update goes on top of that
+      {:accept, state} ->
+        {doc, update} =
+          LocalDoc.transaction_with_update(state.doc, origin, fn doc ->
+            {:ok, doc} = LocalDoc.apply_update(doc, update)
+            doc
+          end)
+
+        state |> wait(origin, waiting) |> changed(doc, update, origin)
+
+      {:reject, _reason, state} ->
+        state
+
+      other ->
+        raise "#{inspect(m)}: bad return from accept_update/4: #{inspect(other)}"
+    end
+  end
+
+  defp wait(state, _origin, nil), do: state
+
+  defp wait(%{waiting: all} = state, origin, waiting),
+    do: %{state | waiting: Map.update(all, origin, waiting, &Update.join_waiting(&1, waiting))}
+
+  # Applies what waited for what the document has now, until nothing more can go in.
+  defp retry_waiting(%{waiting: waiting} = state) when waiting == %{}, do: retry_own(state)
+
+  defp retry_waiting(%{waiting: waiting, doc: doc} = state) do
+    case Enum.find(waiting, fn {_, waiting} -> LocalDoc.waiting_ready?(doc, waiting) end) do
+      nil ->
+        retry_own(state)
+
+      {origin, ready} ->
+        %{state | waiting: Map.delete(waiting, origin)}
+        |> apply_client(origin, &{:ok, LocalDoc.apply_waiting(&1, ready)})
+        |> continue_retry()
+    end
+  end
+
+  # what waits in the document of a server that asks, see apply_client/3
+  defp retry_own(%{module: m, doc: doc} = state) do
+    with true <- function_exported?(m, :accept_update, 4),
+         {doc, own} when own != nil <- LocalDoc.take_waiting(doc),
+         true <- LocalDoc.waiting_ready?(doc, own) do
+      %{state | doc: doc}
+      |> update_doc(&LocalDoc.apply_waiting(&1, own))
+      |> continue_retry()
+    else
+      _ -> state
+    end
+  end
+
+  defp continue_retry(state),
+    do: if(Process.get({__MODULE__, :stop}), do: state, else: retry_waiting(state))
 
   # Runs a callback of the module, when it has it, in the order the events happened: an
   # event raised inside a callback (a callback changing the document with update_doc/3) is
   # queued and handled after the running callback returns, not inside it. Once a callback
   # asks to stop, the events left are dropped and the server stops when the current
-  # message is handled (see settle/1).
+  # message is handled (see settle/1). A callback that fails stops it like that too, so that
+  # terminate/2 gets the document with the change, which clients may have been told of.
   defp run_callback(state, _fun, nil, _origin), do: state
 
   defp run_callback(state, fun, arg, origin) do
@@ -419,19 +507,18 @@ defmodule Yex.LocalDocServer do
   defp drain(state) do
     case :queue.out(Process.get({__MODULE__, :queue})) do
       {:empty, _} ->
-        Process.delete({__MODULE__, :queue})
-        state
+        case Process.delete({__MODULE__, :change}) do
+          nil ->
+            Process.delete({__MODULE__, :queue})
+            state
+
+          {old, origin} ->
+            state |> call_back(:handle_doc_change, old, origin) |> drain()
+        end
 
       {{:value, {fun, arg, origin}}, rest} ->
         Process.put({__MODULE__, :queue}, rest)
-
-        try do
-          state |> call_back(fun, arg, origin) |> drain()
-        catch
-          kind, reason ->
-            Process.delete({__MODULE__, :queue})
-            :erlang.raise(kind, reason, __STACKTRACE__)
-        end
+        state |> call_back(fun, arg, origin) |> drain()
     end
   end
 
@@ -441,26 +528,39 @@ defmodule Yex.LocalDocServer do
         state
 
       function_exported?(m, fun, 3) ->
-        case apply(m, fun, [arg, origin, state]) do
-          {:noreply, state} ->
-            state
-
-          {:noreply, state, extra} ->
-            Process.put({__MODULE__, :extra}, extra)
-            state
-
-          {:stop, reason, state} ->
-            Process.put({__MODULE__, :stop}, {reason, state})
-            state
-
-          other ->
-            raise "#{inspect(m)}: bad return from #{fun}/3: #{inspect(other)}"
-        end
+        guarded_call(m, fun, arg, origin, state)
 
       true ->
         state
     end
   end
+
+  defp guarded_call(m, fun, arg, origin, state) do
+    case apply(m, fun, [arg, origin, state]) do
+      {:noreply, state} ->
+        state
+
+      {:noreply, state, extra} ->
+        Process.put({__MODULE__, :extra}, extra)
+        state
+
+      {:stop, reason, state} ->
+        Process.put({__MODULE__, :stop}, {reason, state})
+        state
+
+      other ->
+        raise "#{inspect(m)}: bad return from #{fun}/3: #{inspect(other)}"
+    end
+  catch
+    kind, reason ->
+      Process.put({__MODULE__, :stop}, {failure(kind, reason, __STACKTRACE__), state})
+      state
+  end
+
+  # the reason a GenServer exits with
+  defp failure(:exit, reason, _stacktrace), do: reason
+  defp failure(:error, reason, stacktrace), do: {reason, stacktrace}
+  defp failure(:throw, value, stacktrace), do: {{:nocatch, value}, stacktrace}
 
   defp take_stop do
     Process.delete({__MODULE__, :extra})
@@ -470,7 +570,11 @@ defmodule Yex.LocalDocServer do
   defp noreply(state), do: settle({:noreply, state})
 
   # A stop asked by a callback wins; else the last timeout or :hibernate given.
-  defp settle(result) do
+  defp settle({:noreply, state}), do: finish({:noreply, continue_retry(state)})
+  defp settle({:noreply, state, extra}), do: finish({:noreply, continue_retry(state), extra})
+  defp settle(result), do: finish(result)
+
+  defp finish(result) do
     extra = Process.delete({__MODULE__, :extra})
 
     case {Process.delete({__MODULE__, :stop}), result} do
