@@ -115,7 +115,8 @@ defmodule Fuzz.Yrs do
 
   # (the order of the entries of a map is not defined)
   defp matches({:ok, values}, read), do: {:ok, values |> Enum.map(read) |> Enum.sort()}
-  defp matches(error, _read), do: error
+  # (the messages quote those of Rust, which are not all the same here)
+  defp matches({:error, {:invalid_json_path, _}}, _read), do: :error
 
   defp local(doc, %mod{} = t) when LocalDoc.is_shared_type(t) do
     if mod in [LocalDoc.Array, LocalDoc.Map],
