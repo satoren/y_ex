@@ -186,7 +186,8 @@ defmodule Yex.Pure.Json do
       case ws(r) do
         <<?:, r::binary>> ->
           {v, r} = value(ws(r))
-          acc = Map.put(acc, k, v)
+          # (of a repeated key the first one stays, as in JSON)
+          acc = Map.put_new(acc, k, v)
 
           case ws(r) do
             <<?,, r::binary>> -> object(ws(r), acc)

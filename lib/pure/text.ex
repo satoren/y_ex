@@ -34,18 +34,25 @@ defmodule Yex.Pure.Text do
     end
   end
 
-  def to_string(s, bid) do
-    {start, len} =
-      case Store.branch(s, bid) do
-        nil -> {nil, 0}
-        b -> {b.start, b.len}
-      end
+  # texts up to this long are read here: the NIF is not worth its call
+  @short_text 32
 
-    case Yex.Pure.Native.text_string(s.items, start, len) do
-      {:ok, bin} -> bin
-      :fallback -> s |> collect_str(start, []) |> IO.iodata_to_binary()
+  def to_string(s, bid) do
+    case Store.branch(s, bid) do
+      nil -> ""
+      %{start: start, len: len} when len <= @short_text -> collect_string(s, start)
+      %{start: start, len: len} -> long_string(s, start, len)
     end
   end
+
+  defp long_string(s, start, len) do
+    case Yex.Pure.Native.text_string(s.items, start, len) do
+      {:ok, bin} -> bin
+      :fallback -> collect_string(s, start)
+    end
+  end
+
+  defp collect_string(s, start), do: s |> collect_str(start, []) |> IO.iodata_to_binary()
 
   defp collect_str(_s, nil, acc), do: Enum.reverse(acc)
 

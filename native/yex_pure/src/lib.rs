@@ -17,6 +17,7 @@ mod item;
 mod json;
 mod load;
 mod reader;
+mod seen;
 mod term;
 mod text;
 mod v2;

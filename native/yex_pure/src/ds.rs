@@ -3,6 +3,7 @@
 
 use crate::budget::tick;
 use crate::decode::{timed, wrap};
+use crate::encode::ranges;
 use crate::writer;
 use crate::{Fallback, R};
 use rustler::types::map::MapIterator;
@@ -11,29 +12,25 @@ use rustler::{Encoder, Env, OwnedBinary, Term};
 /// `ds`: `%{client => [{clock, len}]}`; `pend`: more ranges as `[{client, clock, len}]`
 /// (the store's not yet folded deletions).
 #[rustler::nif]
-fn encode_ds_nif<'a>(env: Env<'a>, ds: Term<'a>, pend: Vec<(u64, u64, u64)>, v2: bool) -> Term<'a> {
-    timed(env, || encode(env, ds, &pend, v2))
+fn encode_ds_nif<'a>(env: Env<'a>, ds: Term<'a>, pend: Term<'a>, v2: bool) -> Term<'a> {
+    timed(env, || encode(env, ds, pend, v2))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn encode_ds_dirty<'a>(
-    env: Env<'a>,
-    ds: Term<'a>,
-    pend: Vec<(u64, u64, u64)>,
-    v2: bool,
-) -> Term<'a> {
-    wrap(env, encode(env, ds, &pend, v2))
+fn encode_ds_dirty<'a>(env: Env<'a>, ds: Term<'a>, pend: Term<'a>, v2: bool) -> Term<'a> {
+    wrap(env, encode(env, ds, pend, v2))
 }
 
-fn encode<'a>(env: Env<'a>, ds: Term<'a>, pend: &[(u64, u64, u64)], v2: bool) -> R<Term<'a>> {
+fn encode<'a>(env: Env<'a>, ds: Term<'a>, pend: Term<'a>, v2: bool) -> R<Term<'a>> {
     let mut by_client: std::collections::HashMap<u64, Vec<(u64, u64)>> =
         std::collections::HashMap::new();
     for (c, list) in MapIterator::new(ds).ok_or(Fallback)? {
+        tick(1)?;
         let c: u64 = c.decode().map_err(|_| Fallback)?;
         let r: Vec<(u64, u64)> = list.decode().map_err(|_| Fallback)?;
         by_client.entry(c).or_default().extend(r);
     }
-    for &(c, k, l) in pend {
+    for (c, k, l) in ranges(pend)? {
         by_client.entry(c).or_default().push((k, l));
     }
     let mut entries: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();

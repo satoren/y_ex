@@ -154,9 +154,13 @@ defmodule Yex.Pure.Native do
          do: load_update_v2_dirty(bin, roots, utf16, skip_gc)
   end
 
+  # Structs are looked up one by one, at most one for each clock. How many the text has is not
+  # known: the size of the document says nothing about a short text in it.
+  @dirty_text 8_000
+
   @doc "Concatenated live strings of the text list starting at `start`, `len` long."
   def text_string(items, start, len)
-      when map_size(items) > @dirty_items or len > @dirty_clocks,
+      when (map_size(items) > @dirty_items and len > @dirty_text) or len > @dirty_clocks,
       do: text_string_dirty(items, start)
 
   def text_string(items, start, _len) do

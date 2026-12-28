@@ -712,9 +712,18 @@ defmodule Yex.Pure.Update do
 
   # The loaded store is one big term (about 3 words per v1 byte, 6 per v2 byte).
   # Growing the heap to fit it ahead saves the series of collections that would
-  # otherwise copy it again and again as the heap grows step by step.
+  # otherwise copy it again and again as the heap grows step by step. The estimate can be far
+  # too high (one long binary takes a few words), so a process with a limit on its heap, which
+  # would be killed for it, goes without.
   @max_heap_hint 32_000_000
   defp with_heap_for(bin, version, fun) do
+    case Process.info(self(), :max_heap_size) do
+      {:max_heap_size, %{size: 0}} -> with_big_heap(bin, version, fun)
+      _ -> fun.()
+    end
+  end
+
+  defp with_big_heap(bin, version, fun) do
     est = min(byte_size(bin) * if(version == :v2, do: 8, else: 4), @max_heap_hint)
     old = Process.flag(:min_heap_size, est)
 

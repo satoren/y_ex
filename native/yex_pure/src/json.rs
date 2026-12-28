@@ -5,10 +5,12 @@
 //! falls back to Elixir.
 
 use crate::atoms;
-use crate::budget::{self, tick};
+use crate::budget::tick;
+use crate::item::binary;
 use crate::reader::MAX_DEPTH;
+use crate::seen::Seen;
 use crate::{Fallback, R};
-use rustler::{Binary, Encoder, Env, OwnedBinary, Term, TermType};
+use rustler::{Encoder, Env, OwnedBinary, Term, TermType};
 
 // ------------------------------------------------------------------ decoding
 
@@ -63,7 +65,7 @@ impl<'s, 'a> Parser<'s, 'a> {
         match c {
             b'{' => {
                 self.i += 1;
-                let mut raw: Vec<Vec<u8>> = Vec::new();
+                let mut seen: Seen<Vec<u8>> = Seen::default();
                 let mut keys: Vec<Term<'a>> = Vec::new();
                 let mut vals: Vec<Term<'a>> = Vec::new();
                 self.ws();
@@ -84,9 +86,8 @@ impl<'s, 'a> Parser<'s, 'a> {
                         self.ws();
                         let v = self.value(depth + 1)?;
                         // the first occurrence of a key wins, as with JSON.decode!/1
-                        if !raw.contains(&k) {
+                        if seen.insert(&k) {
                             keys.push(bytes_term(env, &k)?);
-                            raw.push(k);
                             vals.push(v);
                         }
                         self.ws();
@@ -313,8 +314,7 @@ fn encode(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
             out.extend_from_slice(n.to_string().as_bytes());
         }
         TermType::Binary => {
-            let b: Binary = t.decode().map_err(|_| Fallback)?;
-            string(out, b.as_slice())?;
+            string(out, binary(t)?.as_slice())?;
         }
         TermType::List => {
             out.push(b'[');
@@ -329,15 +329,7 @@ fn encode(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
         TermType::Tuple => {
             let els = rustler::types::tuple::get_tuple(t).map_err(|_| Fallback)?;
             if els.len() == 2 && atoms::buffer() == els[0] {
-                let b: Binary = els[1].decode().map_err(|_| Fallback)?;
-                out.push(b'[');
-                for (i, byte) in b.as_slice().iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    out.extend_from_slice(byte.to_string().as_bytes());
-                }
-                out.push(b']');
+                bytes_as_numbers(out, binary(els[1])?.as_slice())?;
             } else {
                 return Err(Fallback);
             }
@@ -378,11 +370,7 @@ fn encode(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
 
 fn key_bytes(k: Term) -> R<Vec<u8>> {
     match k.get_type() {
-        TermType::Binary => Ok(k
-            .decode::<Binary>()
-            .map_err(|_| Fallback)?
-            .as_slice()
-            .to_vec()),
+        TermType::Binary => Ok(binary(k)?.as_slice().to_vec()),
         TermType::Atom => {
             if k == atoms::nil().encode(k.get_env()) {
                 Ok(Vec::new())
@@ -399,8 +387,29 @@ fn key_bytes(k: Term) -> R<Vec<u8>> {
     }
 }
 
+/// Bytes have no form in JSON: a list of numbers.
+fn bytes_as_numbers(out: &mut Vec<u8>, b: &[u8]) -> R<()> {
+    out.push(b'[');
+    for (i, chunk) in b.chunks(64).enumerate() {
+        tick(1)?;
+        for (j, &n) in chunk.iter().enumerate() {
+            if i + j > 0 {
+                out.push(b',');
+            }
+            if n >= 100 {
+                out.push(b'0' + n / 100);
+            }
+            if n >= 10 {
+                out.push(b'0' + n / 10 % 10);
+            }
+            out.push(b'0' + n % 10);
+        }
+    }
+    out.push(b']');
+    Ok(())
+}
+
 fn string(out: &mut Vec<u8>, s: &[u8]) -> R<()> {
-    budget::bytes(s.len())?;
     if std::str::from_utf8(s).is_err() {
         return Err(Fallback);
     }

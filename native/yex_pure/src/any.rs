@@ -2,7 +2,9 @@
 
 use crate::atoms;
 use crate::budget::{self, tick};
+use crate::item::binary;
 use crate::reader::{Reader, MAX_DEPTH};
+use crate::seen::Seen;
 use crate::term::make_tuple;
 use crate::writer;
 use crate::{Fallback, R};
@@ -52,17 +54,14 @@ fn read_nested<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, depth: u32) -
         118 => {
             let n = r.var_uint()? as usize;
             let mut keys: Vec<Term<'a>> = Vec::with_capacity(n.min(1024));
-            let mut raw_keys: Vec<(usize, usize)> = Vec::with_capacity(n.min(1024));
+            let mut seen: Seen<&[u8]> = Seen::default();
             let mut vals: Vec<Term<'a>> = Vec::with_capacity(n.min(1024));
             for _ in 0..n {
                 let (o, l) = r.text()?;
                 let v = read_nested(env, bin, r, depth + 1)?;
-                // the first occurrence of a key wins, as in the Elixir decoder
-                let kb = &r.buf[o..o + l];
-                if raw_keys.iter().any(|&(ko, kl)| &r.buf[ko..ko + kl] == kb) {
+                if !seen.insert(&&r.buf[o..o + l]) {
                     continue;
                 }
-                raw_keys.push((o, l));
                 keys.push(sub(env, bin, o, l)?);
                 vals.push(v);
             }
@@ -124,8 +123,7 @@ fn write_nested(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
             write_float(out, f);
         }
         TermType::Binary => {
-            let b: Binary = t.decode().map_err(|_| Fallback)?;
-            budget::bytes(b.len())?;
+            let b = binary(t)?;
             if std::str::from_utf8(b.as_slice()).is_ok() {
                 out.push(119);
             } else {
@@ -136,8 +134,7 @@ fn write_nested(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
         TermType::Tuple => {
             let els = rustler::types::tuple::get_tuple(t).map_err(|_| Fallback)?;
             if els.len() == 2 && els[0] == atoms::buffer().encode(t.get_env()) {
-                let b: Binary = els[1].decode().map_err(|_| Fallback)?;
-                budget::bytes(b.len())?;
+                let b = binary(els[1])?;
                 out.push(116);
                 writer::var_bytes(out, b.as_slice());
             } else {
@@ -188,8 +185,7 @@ fn write_nested(out: &mut Vec<u8>, t: Term, depth: u32) -> R<()> {
 fn key_string(out: &mut Vec<u8>, k: Term) -> R<()> {
     match k.get_type() {
         TermType::Binary => {
-            let b: Binary = k.decode().map_err(|_| Fallback)?;
-            writer::var_bytes(out, b.as_slice());
+            writer::var_bytes(out, binary(k)?.as_slice());
         }
         TermType::Atom => {
             if k == atoms::nil().encode(k.get_env()) {
@@ -250,6 +246,7 @@ pub fn chunk_values<'a>(chunks: Term<'a>) -> R<Vec<Term<'a>>> {
     let mut out = Vec::new();
     for l in lists.into_iter().rev() {
         for v in l.into_list_iterator().map_err(|_| Fallback)? {
+            tick(1)?;
             out.push(v);
         }
     }

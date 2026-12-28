@@ -18,12 +18,15 @@ use crate::term::make_tuple;
 use crate::{Fallback, R};
 use rustler::types::binary::NewBinary;
 use rustler::{Binary, Encoder, Env, Term};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::cmp::Reverse;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
-/// Multiplicative hash for integer keys (client ids, indices).
-#[derive(Default)]
+/// Multiplicative hash for integer keys (client ids, indices), seeded: a peer chooses the
+/// client ids, and must not be able to choose ones that collide.
 struct IntHasher(u64);
 
 impl Hasher for IntHasher {
@@ -32,19 +35,37 @@ impl Hasher for IntHasher {
     }
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+            self.write_u64(b as u64);
         }
     }
     fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let wide = (self.0 ^ n) as u128 * 0x9E37_79B9_7F4A_7C15;
+        self.0 = wide as u64 ^ (wide >> 64) as u64;
     }
     fn write_usize(&mut self, n: usize) {
         self.write_u64(n as u64)
     }
 }
 
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<IntHasher>>;
-type FastSet<K> = HashSet<K, BuildHasherDefault<IntHasher>>;
+#[derive(Clone, Copy)]
+struct Seeded(u64);
+
+impl Default for Seeded {
+    fn default() -> Self {
+        static SEED: OnceLock<u64> = OnceLock::new();
+        Seeded(*SEED.get_or_init(|| RandomState::new().hash_one(0)))
+    }
+}
+
+impl BuildHasher for Seeded {
+    type Hasher = IntHasher;
+    fn build_hasher(&self) -> IntHasher {
+        IntHasher(self.0)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, Seeded>;
+type FastSet<K> = HashSet<K, Seeded>;
 
 type Id = (u64, u64);
 
@@ -160,6 +181,29 @@ enum BKey {
     Item(Id),
 }
 
+/// A list per client, in the order the clients came in.
+struct ByClient<T> {
+    lists: Vec<(u64, Vec<T>)>,
+    at: FastMap<u64, usize>,
+}
+
+impl<T> ByClient<T> {
+    fn new() -> Self {
+        ByClient {
+            lists: Vec::new(),
+            at: FastMap::default(),
+        }
+    }
+
+    fn list(&mut self, client: u64) -> &mut Vec<T> {
+        let i = *self.at.entry(client).or_insert_with(|| {
+            self.lists.push((client, Vec::new()));
+            self.lists.len() - 1
+        });
+        &mut self.lists[i].1
+    }
+}
+
 /// Structs by client (in update order) and the delete set ranges by client.
 type Decoded<'a> = (Vec<(u64, Vec<DStruct<'a>>)>, Vec<(u64, Vec<(u64, u64)>)>);
 
@@ -261,19 +305,13 @@ fn text(r: &mut Reader) -> R<Vec<u8>> {
 fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
     let mut r = Reader::new(bin.as_slice());
     let n = r.var_uint()?;
-    let mut clients: Vec<(u64, Vec<DStruct<'a>>)> = Vec::new();
+    let mut clients: ByClient<DStruct<'a>> = ByClient::new();
     for _ in 0..n {
         let num = r.var_uint()?;
         let client = r.var_uint()?;
         let mut clock = r.var_uint()?;
-        tick(1 + clients.len() as u32 / 64)?;
-        let pos = match clients.iter().position(|(c, _)| *c == client) {
-            Some(p) => p,
-            None => {
-                clients.push((client, Vec::new()));
-                clients.len() - 1
-            }
-        };
+        tick(1)?;
+        let structs = clients.list(client);
         for _ in 0..num {
             tick(1)?;
             let info = r.u8()?;
@@ -319,16 +357,16 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                 }
             };
             clock = clock_end(clock, st.len())?;
-            clients[pos].1.push(st);
+            structs.push(st);
         }
     }
     let n = r.var_uint()?;
-    let mut ds: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    let mut ds: ByClient<(u64, u64)> = ByClient::new();
     for _ in 0..n {
         let client = r.var_uint()?;
         let m = r.var_uint()?;
         let mut ranges = Vec::new();
-        tick(1 + ds.len() as u32 / 64)?;
+        tick(1)?;
         for _ in 0..m {
             tick(1)?;
             let k = r.var_uint()?;
@@ -339,13 +377,10 @@ fn decode<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
             }
         }
         if !ranges.is_empty() {
-            match ds.iter_mut().find(|(c, _)| *c == client) {
-                Some((_, v)) => v.extend(ranges),
-                None => ds.push((client, ranges)),
-            }
+            ds.list(client).extend(ranges);
         }
     }
-    Ok((clients, ds))
+    Ok((clients.lists, ds.lists))
 }
 
 /// Update v2 into the same structs, mirroring `Yex.Pure.UpdateV2.decode/1`.
@@ -353,19 +388,13 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
     let mut d = crate::v2::Dec::new(env, bin)?;
     let buf = bin.as_slice();
     let n = d.rest.var_uint()?;
-    let mut clients: Vec<(u64, Vec<DStruct<'a>>)> = Vec::new();
+    let mut clients: ByClient<DStruct<'a>> = ByClient::new();
     for _ in 0..n {
         let num = d.rest.var_uint()?;
         let client = d.client.read()?;
         let mut clock = d.rest.var_uint()?;
-        tick(1 + clients.len() as u32 / 64)?;
-        let pos = match clients.iter().position(|(c, _)| *c == client) {
-            Some(p) => p,
-            None => {
-                clients.push((client, Vec::new()));
-                clients.len() - 1
-            }
-        };
+        tick(1)?;
+        let structs = clients.list(client);
         for _ in 0..num {
             d.consume(1)?;
             let info = d.info.read()? as u8;
@@ -452,7 +481,7 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                                 3 | 5 => {
                                     let t = d.key()?;
                                     clock = clock_end(clock, 1)?;
-                                    clients[pos].1.push(DStruct::Item {
+                                    structs.push(DStruct::Item {
                                         id: (client, clock - 1),
                                         len: 1,
                                         origin,
@@ -492,18 +521,18 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
                 }
             };
             clock = clock_end(clock, st.len())?;
-            clients[pos].1.push(st);
+            structs.push(st);
         }
     }
     let r = &mut d.rest;
     let n = r.var_uint()?;
-    let mut ds: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    let mut ds: ByClient<(u64, u64)> = ByClient::new();
     for _ in 0..n {
         let client = r.var_uint()?;
         let m = r.var_uint()?;
         let mut cur: u64 = 0;
         let mut ranges = Vec::new();
-        tick(1 + ds.len() as u32 / 64)?;
+        tick(1)?;
         for _ in 0..m {
             tick(1)?;
             let k = cur.checked_add(r.var_uint()?).ok_or(Fallback)?;
@@ -511,12 +540,9 @@ fn decode_v2<'a>(env: Env<'a>, bin: &Binary<'a>) -> R<Decoded<'a>> {
             cur = clock_end(k, l)?;
             ranges.push((k, l));
         }
-        match ds.iter_mut().find(|(c, _)| *c == client) {
-            Some((_, v)) => v.extend(ranges),
-            None => ds.push((client, ranges)),
-        }
+        ds.list(client).extend(ranges);
     }
-    Ok((clients, ds))
+    Ok((clients.lists, ds.lists))
 }
 
 fn read_content<'a>(env: Env<'a>, bin: &Binary<'a>, r: &mut Reader, cref: u8) -> R<(C<'a>, u64)> {
@@ -1381,74 +1407,7 @@ fn load<'a>(
         s.add_branch(BKey::Root(name.as_slice().to_vec()), *kind, *tag, None, 0);
     }
 
-    // Update.apply: integrate clients in ascending order until nothing moves
-    let mut queues: Vec<(u64, std::collections::VecDeque<DStruct<'a>>)> =
-        clients.into_iter().map(|(c, v)| (c, v.into())).collect();
-    queues.sort_by_key(|(c, _)| *c);
-    for (_, q) in &queues {
-        let mut prev: Option<u64> = None;
-        for st in q {
-            if let Some(p) = prev {
-                if st.id().1 <= p {
-                    return Err(Fallback);
-                }
-            }
-            prev = Some(st.id().1);
-        }
-    }
-    loop {
-        let mut progress = false;
-        for (_, queue) in queues.iter_mut() {
-            loop {
-                let (client, clock, len, missing) = match queue.front() {
-                    None => break,
-                    Some(st) => {
-                        let (c, k) = st.id();
-                        let dep =
-                            |d: Option<Id>| d.map(|(dc, dk)| dk >= s.state(dc)).unwrap_or(false);
-                        let missing = match st {
-                            DStruct::Gc(..) => false,
-                            DStruct::Item {
-                                origin, ro, parent, ..
-                            } => {
-                                dep(*origin)
-                                    || dep(*ro)
-                                    || match parent {
-                                        DParent::Id(pid) => dep(Some(*pid)),
-                                        _ => false,
-                                    }
-                            }
-                        };
-                        (c, k, st.len(), missing)
-                    }
-                };
-                let state = s.state(client);
-                if clock + len <= state {
-                    queue.pop_front();
-                    continue;
-                }
-                if missing {
-                    break;
-                }
-                if clock != state {
-                    // a hole before it, or a partial overlap
-                    return Err(Fallback);
-                }
-                tick(1)?;
-                // its clocks in `owner`
-                budget::bytes(4 * len as usize)?;
-                let st = queue.pop_front().unwrap();
-                s.integrate_struct(st)?;
-                progress = true;
-            }
-        }
-        if !progress {
-            break;
-        }
-    }
-    if queues.iter().any(|(_, q)| !q.is_empty()) {
-        return Err(Fallback);
-    }
+    integrate_all(&mut s, clients)?;
 
     // Update.apply_ds
     let known = by_client(&s.noted);
@@ -1514,6 +1473,83 @@ fn load<'a>(
         }
     }
     output(env, bin, &s)
+}
+
+/// Update.apply: integrates the structs of each client in order. A client whose next struct
+/// refers to one that is not there yet waits for that one, and goes on once it is: going
+/// round all clients until nothing moves takes quadratic time when they depend on each
+/// other in a chain.
+fn integrate_all<'a>(s: &mut St<'a, '_>, clients: Vec<(u64, Vec<DStruct<'a>>)>) -> R<()> {
+    let mut queues: Vec<(u64, VecDeque<DStruct<'a>>)> =
+        clients.into_iter().map(|(c, v)| (c, v.into())).collect();
+    queues.sort_by_key(|(c, _)| *c);
+    let mut left = 0;
+    for (_, q) in &queues {
+        left += q.len();
+        let clocks = || q.iter().map(|st| st.id().1);
+        if clocks().zip(clocks().skip(1)).any(|(a, b)| b <= a) {
+            return Err(Fallback);
+        }
+    }
+    let mut ready: VecDeque<usize> = (0..queues.len()).collect();
+    // client => (clock waited for, queue waiting), the lowest clock first
+    let mut waiting: FastMap<u64, BinaryHeap<Reverse<(u64, usize)>>> = FastMap::default();
+    while let Some(i) = ready.pop_front() {
+        let (client, queue) = &mut queues[i];
+        let client = *client;
+        while let Some(st) = queue.front() {
+            tick(1)?;
+            let (clock, len) = (st.id().1, st.len());
+            let state = s.state(client);
+            if clock + len <= state {
+                queue.pop_front();
+                left -= 1;
+                continue;
+            }
+            if let Some((dc, dk)) = missing(s, st) {
+                waiting.entry(dc).or_default().push(Reverse((dk, i)));
+                break;
+            }
+            if clock != state {
+                // a hole before it, or a partial overlap
+                return Err(Fallback);
+            }
+            // its clocks in `owner`
+            budget::bytes(4 * len as usize)?;
+            let st = queue.pop_front().unwrap();
+            left -= 1;
+            s.integrate_struct(st)?;
+        }
+        if let Some(w) = waiting.get_mut(&client) {
+            let state = s.state(client);
+            while w.peek().is_some_and(|Reverse((k, _))| *k < state) {
+                ready.push_back(w.pop().unwrap().0 .1);
+            }
+        }
+    }
+    if left > 0 {
+        return Err(Fallback);
+    }
+    Ok(())
+}
+
+/// The first struct `st` refers to that is not there.
+fn missing(s: &St, st: &DStruct) -> Option<Id> {
+    match st {
+        DStruct::Gc(..) => None,
+        DStruct::Item {
+            origin, ro, parent, ..
+        } => {
+            let parent = match parent {
+                DParent::Id(id) => Some(*id),
+                _ => None,
+            };
+            [*origin, *ro, parent]
+                .into_iter()
+                .flatten()
+                .find(|&(c, k)| k >= s.state(c))
+        }
+    }
 }
 
 // ------------------------------------------------------------------ terms

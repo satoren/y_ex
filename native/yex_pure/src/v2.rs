@@ -3,9 +3,9 @@
 
 use crate::any::{self, sub};
 use crate::atoms;
-use crate::budget::{self, tick};
+use crate::budget::tick;
 use crate::decode::{timed, wrap, xml_kind};
-use crate::encode::{byte_at16, client_structs, content_ref};
+use crate::encode::{byte_at16, client_structs, content_ref, ranges};
 use crate::item;
 use crate::json;
 use crate::reader::{clock_end, utf16_len, Reader};
@@ -611,7 +611,7 @@ impl Enc {
     }
 
     fn left_id(&mut self, t: Term) -> R<()> {
-        let (c, k): (u64, i64) = t.decode().map_err(|_| Fallback)?;
+        let (c, k) = written_id(t)?;
         self.client.push(c);
         self.left.push(k);
         Ok(())
@@ -640,6 +640,15 @@ impl Enc {
         out.extend_from_slice(ds);
         out
     }
+}
+
+/// An id for the columns, which hold twice the difference between two clocks.
+fn written_id(t: Term) -> R<(u64, i64)> {
+    let (c, k): (u64, i64) = t.decode().map_err(|_| Fallback)?;
+    if k > i64::MAX / 4 {
+        return Err(Fallback);
+    }
+    Ok((c, k))
 }
 
 struct Cx<'a> {
@@ -732,7 +741,7 @@ fn write_struct<'a>(
         e.left_id(origin)?;
     }
     if has_ro {
-        let (rc, rk): (u64, i64) = right_origin.decode().map_err(|_| Fallback)?;
+        let (rc, rk) = written_id(right_origin)?;
         e.client.push(rc);
         e.right.push(rk);
     }
@@ -746,7 +755,7 @@ fn write_struct<'a>(
                 return Err(Fallback);
             };
             if atoms::root() == p[0] {
-                let name: Binary = p[1].decode().map_err(|_| Fallback)?;
+                let name = item::binary(p[1])?;
                 e.parent.push(1);
                 e.str(name.as_slice());
             } else if atoms::id() == p[0] || atoms::item() == p[0] {
@@ -757,7 +766,7 @@ fn write_struct<'a>(
             }
         }
         if has_ps {
-            let ps: Binary = parent_sub.decode().map_err(|_| Fallback)?;
+            let ps = item::binary(parent_sub)?;
             e.str(ps.as_slice());
         }
     }
@@ -776,9 +785,8 @@ fn write_content<'a>(
     if atoms::deleted() == ctag {
         e.len.push(len - offset);
     } else if atoms::string() == ctag && arity == 2 {
-        let s: Binary = c[1].decode().map_err(|_| Fallback)?;
+        let s = item::binary(c[1])?;
         let s = s.as_slice();
-        budget::bytes(s.len())?;
         if offset == 0 {
             e.str(s);
         } else {
@@ -820,24 +828,23 @@ fn write_content<'a>(
     } else if offset > 0 {
         return Err(Fallback);
     } else if atoms::binary() == ctag && arity == 2 {
-        let b: Binary = c[1].decode().map_err(|_| Fallback)?;
-        budget::bytes(b.len())?;
+        let b = item::binary(c[1])?;
         writer::var_bytes(&mut e.rest, b.as_slice());
     } else if atoms::embed() == ctag && arity == 2 {
         any::write(&mut e.rest, c[1])?;
     } else if atoms::format() == ctag && arity == 3 {
-        let k: Binary = c[1].decode().map_err(|_| Fallback)?;
+        let k = item::binary(c[1])?;
         e.key(k.as_slice());
         any::write(&mut e.rest, c[2])?;
     } else if atoms::type_() == ctag && arity == 3 {
         let (kind, t) = (c[1], c[2]);
         if atoms::xml_element() == kind || atoms::xml_hook() == kind {
-            let tb: Binary = t.decode().map_err(|_| Fallback)?;
+            let tb = item::binary(t)?;
             e.type_ref
                 .push(if atoms::xml_element() == kind { 3 } else { 5 });
             e.key(tb.as_slice());
         } else if atoms::weak_link() == kind {
-            let tb: Binary = t.decode().map_err(|_| Fallback)?;
+            let tb = item::binary(t)?;
             e.type_ref.push(7);
             e.rest.extend_from_slice(tb.as_slice());
         } else {
@@ -857,7 +864,7 @@ fn write_content<'a>(
             e.type_ref.push(r);
         }
     } else if atoms::doc() == ctag && arity == 3 {
-        let g: Binary = c[1].decode().map_err(|_| Fallback)?;
+        let g = item::binary(c[1])?;
         e.str(g.as_slice());
         any::write(&mut e.rest, c[2])?;
     } else {
@@ -879,12 +886,12 @@ fn encode_store_v2_nif<'a>(
     env: Env<'a>,
     items: Term<'a>,
     index: Term<'a>,
-    clients: Vec<(u64, u64, u64)>,
+    clients: Term<'a>,
     ds: Binary<'a>,
     most: bool,
 ) -> Term<'a> {
     timed(env, || {
-        encode_store(env, items, index, &clients, ds.as_slice(), most)
+        encode_store(env, items, index, clients, ds.as_slice(), most)
     })
 }
 
@@ -893,13 +900,13 @@ fn encode_store_v2_dirty<'a>(
     env: Env<'a>,
     items: Term<'a>,
     index: Term<'a>,
-    clients: Vec<(u64, u64, u64)>,
+    clients: Term<'a>,
     ds: Binary<'a>,
     most: bool,
 ) -> Term<'a> {
     wrap(
         env,
-        encode_store(env, items, index, &clients, ds.as_slice(), most),
+        encode_store(env, items, index, clients, ds.as_slice(), most),
     )
 }
 
@@ -907,10 +914,11 @@ fn encode_store<'a>(
     env: Env<'a>,
     items: Term<'a>,
     index: Term<'a>,
-    clients: &[(u64, u64, u64)],
+    clients: Term<'a>,
     ds: &[u8],
     most: bool,
 ) -> R<Term<'a>> {
+    let clients = &ranges(clients)?[..];
     let cx = Cx { env };
     let mut e = Enc::default();
     let mut ncl = 0u64;
@@ -958,27 +966,20 @@ fn encode_store<'a>(
 /// `UpdateV2.encode_decoded/3` for `[{client, sorted_structs}]` (non-empty, in output
 /// order) and the delete set encoded by `UpdateV2.encode_ds/1`.
 #[rustler::nif]
-fn encode_decoded_v2_nif<'a>(
-    env: Env<'a>,
-    clients: Vec<(u64, Vec<Term<'a>>)>,
-    ds: Binary<'a>,
-) -> Term<'a> {
-    timed(env, || encode_decoded(env, &clients, ds.as_slice()))
+fn encode_decoded_v2_nif<'a>(env: Env<'a>, clients: Term<'a>, ds: Binary<'a>) -> Term<'a> {
+    timed(env, || encode_decoded(env, clients, ds.as_slice()))
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn encode_decoded_v2_dirty<'a>(
-    env: Env<'a>,
-    clients: Vec<(u64, Vec<Term<'a>>)>,
-    ds: Binary<'a>,
-) -> Term<'a> {
-    wrap(env, encode_decoded(env, &clients, ds.as_slice()))
+fn encode_decoded_v2_dirty<'a>(env: Env<'a>, clients: Term<'a>, ds: Binary<'a>) -> Term<'a> {
+    wrap(env, encode_decoded(env, clients, ds.as_slice()))
 }
 
-fn encode_decoded<'a>(env: Env<'a>, clients: &[(u64, Vec<Term<'a>>)], ds: &[u8]) -> R<Term<'a>> {
+fn encode_decoded<'a>(env: Env<'a>, clients: Term<'a>, ds: &[u8]) -> R<Term<'a>> {
+    let clients: Vec<(u64, Vec<Term<'a>>)> = clients.decode().map_err(|_| Fallback)?;
     let cx = Cx { env };
     let mut e = Enc::default();
-    for (client, structs) in clients {
+    for (client, structs) in &clients {
         let first = structs.first().ok_or(Fallback)?;
         let (_, k0): (u64, u64) = get(*first, atoms::id())?.decode().map_err(|_| Fallback)?;
         writer::var_uint(&mut e.rest, structs.len() as u64);

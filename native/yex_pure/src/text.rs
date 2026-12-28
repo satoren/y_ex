@@ -5,11 +5,11 @@
 //! iteration through the NIF API is slower than a lookup per struct.)
 
 use crate::atoms;
-use crate::budget::{self, tick};
+use crate::budget::tick;
 use crate::decode::{timed, wrap};
 use crate::item;
 use crate::{Fallback, R};
-use rustler::{Binary, Encoder, Env, OwnedBinary, Term};
+use rustler::{Encoder, Env, OwnedBinary, Term};
 
 #[rustler::nif]
 fn text_string_nif<'a>(env: Env<'a>, items: Term<'a>, start: Term<'a>) -> Term<'a> {
@@ -33,8 +33,7 @@ fn push_string(it: &item::Rec, out: &mut Vec<u8>) -> R<()> {
     if atoms::false_() == it.get(item::DELETED) {
         if let Some((c, n)) = item::small_tuple(it.get(item::CONTENT)) {
             if n == 2 && atoms::string() == c[0] {
-                let s: Binary = c[1].decode().map_err(|_| Fallback)?;
-                budget::bytes(s.len())?;
+                let s = item::binary(c[1])?;
                 out.extend_from_slice(s.as_slice());
             }
         }

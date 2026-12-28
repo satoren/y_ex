@@ -3,9 +3,10 @@
 //!   content, ulen, deleted, keep, redone}`.
 
 #![allow(dead_code)]
+use crate::budget;
 use crate::{Fallback, R};
 use rustler::sys::{c_int, enif_get_tuple, ErlNifTerm};
-use rustler::{Env, Term};
+use rustler::{Binary, Env, Term};
 use std::mem::MaybeUninit;
 
 pub const ARITY: usize = 14;
@@ -82,4 +83,12 @@ pub fn small_tuple<'a>(t: Term<'a>) -> Option<([Term<'a>; 4], usize)> {
         a[i] = unsafe { Term::new(t.get_env(), *x) };
     }
     Some((a, f.len()))
+}
+
+/// A binary about to be written: see `budget::bytes`.
+#[inline]
+pub fn binary<'a>(t: Term<'a>) -> R<Binary<'a>> {
+    let b: Binary = t.decode().map_err(|_| Fallback)?;
+    budget::bytes(b.len())?;
+    Ok(b)
 }
