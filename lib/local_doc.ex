@@ -589,19 +589,21 @@ defmodule Yex.LocalDoc do
   # An undo manager kept in the document, which works as that of Yjs: the tests compare
   # Yex.LocalDoc.UndoHistory, the undo to use, with it.
 
+  @typep undo_manager :: %Yex.UndoManager{reference: reference(), doc: nil}
+
   @doc false
   @spec undo_manager(t(), shared_type(), Yex.UndoManager.Options.t()) ::
-          {t(), Yex.UndoManager.t()}
+          {t(), undo_manager()}
   def undo_manager(%__MODULE__{} = doc, scope, opts \\ %Yex.UndoManager.Options{})
       when is_shared_type(scope),
       do: Ops.undo_manager(doc, scope, opts)
 
   @doc false
-  @spec undo(t(), Yex.UndoManager.t()) :: {t(), boolean()}
+  @spec undo(t(), undo_manager()) :: {t(), boolean()}
   def undo(doc, um), do: pop(doc, um, true)
 
   @doc false
-  @spec redo(t(), Yex.UndoManager.t()) :: {t(), boolean()}
+  @spec redo(t(), undo_manager()) :: {t(), boolean()}
   def redo(doc, um), do: pop(doc, um, false)
 
   defp pop(%__MODULE__{store: s} = doc, um, undoing) do
@@ -611,7 +613,7 @@ defmodule Yex.LocalDoc do
   end
 
   @doc false
-  @spec undo_stack_sizes(t(), Yex.UndoManager.t()) ::
+  @spec undo_stack_sizes(t(), undo_manager()) ::
           %{undo: non_neg_integer(), redo: non_neg_integer()}
   def undo_stack_sizes(%__MODULE__{store: s}, um) do
     um = Undo.get(s, Undo.key(um))
@@ -619,33 +621,33 @@ defmodule Yex.LocalDoc do
   end
 
   @doc false
-  @spec undo_stop_capturing(t(), Yex.UndoManager.t()) :: t()
+  @spec undo_stop_capturing(t(), undo_manager()) :: t()
   def undo_stop_capturing(doc, um), do: undo_state(doc, &Undo.stop_capturing(&1, Undo.key(um)))
 
   @doc false
-  @spec undo_clear(t(), Yex.UndoManager.t()) :: t()
+  @spec undo_clear(t(), undo_manager()) :: t()
   def undo_clear(doc, um) do
     check_no_transaction!(doc)
     undo_state(doc, &Undo.clear(&1, Undo.key(um)))
   end
 
   @doc false
-  @spec undo_expand_scope(t(), Yex.UndoManager.t(), shared_type()) :: t()
+  @spec undo_expand_scope(t(), undo_manager(), shared_type()) :: t()
   def undo_expand_scope(%__MODULE__{} = doc, um, scope) when is_shared_type(scope),
     do: Ops.undo_expand_scope(doc, um, scope)
 
   @doc false
-  @spec undo_include_origin(t(), Yex.UndoManager.t(), term()) :: t()
+  @spec undo_include_origin(t(), undo_manager(), term()) :: t()
   def undo_include_origin(doc, um, origin),
     do: undo_state(doc, &Undo.include_origin(&1, Undo.key(um), origin))
 
   @doc false
-  @spec undo_exclude_origin(t(), Yex.UndoManager.t(), term()) :: t()
+  @spec undo_exclude_origin(t(), undo_manager(), term()) :: t()
   def undo_exclude_origin(doc, um, origin),
     do: undo_state(doc, &Undo.exclude_origin(&1, Undo.key(um), origin))
 
   @doc false
-  @spec undo_get_meta(t(), Yex.UndoManager.t(), term()) :: {:ok, term()} | {:error, :not_found}
+  @spec undo_get_meta(t(), undo_manager(), term()) :: {:ok, term()} | {:error, :not_found}
   def undo_get_meta(%__MODULE__{store: s}, um, item_id) do
     case Undo.find_item(s, Undo.key(um), item_id) do
       nil -> {:error, :not_found}
@@ -654,7 +656,7 @@ defmodule Yex.LocalDoc do
   end
 
   @doc false
-  @spec undo_put_meta(t(), Yex.UndoManager.t(), term(), term()) ::
+  @spec undo_put_meta(t(), undo_manager(), term(), term()) ::
           {:ok, t()} | {:error, :not_found}
   def undo_put_meta(%__MODULE__{store: s} = doc, um, item_id, meta) do
     case Undo.find_item(s, Undo.key(um), item_id) do
