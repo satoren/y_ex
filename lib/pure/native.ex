@@ -174,7 +174,9 @@ defmodule Yex.Pure.Native do
   end
 
   # what the functions above call: {name, arity}
-  @nifs [
+  # (not `@nifs`: Elixir reads that one itself, and since 1.19 it refuses functions that are
+  # defined from it)
+  @functions [
     decode_update_v1: 2,
     decode_update_v1_dirty: 2,
     decode_update_v2: 2,
@@ -195,7 +197,7 @@ defmodule Yex.Pure.Native do
     encode_ds_dirty: 3
   ]
 
-  for {name, arity} <- @nifs do
+  for {name, arity} <- @functions do
     args = Macro.generate_unique_arguments(arity, __MODULE__)
 
     if @enabled do

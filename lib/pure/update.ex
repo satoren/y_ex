@@ -398,11 +398,10 @@ defmodule Yex.Pure.Update do
   # not worth it for the diff of some edits. So a client's structs are written from here
   # as long as they are few, and by the NIF when there turn out to be more.
   @native_structs 16
+  @walk_limit if Native.enabled?(), do: @native_structs, else: :infinity
 
   defp encode_specs(s, specs) do
-    limit = if Native.enabled?(), do: @native_structs, else: :infinity
-
-    with :many <- encode_walk(s, specs, limit),
+    with :many <- encode_walk(s, specs, @walk_limit),
          :fallback <- encode_native(s, specs) do
       encode_walk(s, specs, :infinity)
     else
