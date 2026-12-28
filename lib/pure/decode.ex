@@ -34,7 +34,6 @@ defmodule Yex.Pure.Decode do
   def message({:unsupported_content, _ref}), do: message(:unexpected_value)
   def message(:invalid_utf8), do: "malformed update: invalid UTF-8 sequence"
   def message(:invalid_json), do: "JSON parsing error"
-  def message(:trailing_bytes), do: "malformed update: trailing bytes"
   def message(msg) when is_binary(msg), do: msg
   def message(other), do: inspect(other)
 end

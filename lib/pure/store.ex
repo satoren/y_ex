@@ -235,7 +235,7 @@ defmodule Yex.Pure.Store do
     case s.branches do
       %{^bid => %{kind: k} = b} ->
         if kind != :undefined and (k == :undefined or k != kind) do
-          b = %{b | kind: promote_kind(k, kind), tag: tag || b.tag}
+          b = %{b | kind: kind, tag: tag || b.tag}
           {put_branch(s, bid, b), bid}
         else
           {s, bid}
@@ -245,9 +245,6 @@ defmodule Yex.Pure.Store do
         {put_branch(s, bid, new_branch(kind, tag)), bid}
     end
   end
-
-  defp promote_kind(:undefined, k), do: k
-  defp promote_kind(_old, k), do: k
 
   # ---------------------------------------------------------------- struct store
 

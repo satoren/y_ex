@@ -349,7 +349,6 @@ defmodule Yex.Pure.UpdateV2 do
     do: write_content(e, {:any, Content.values(c)}, o)
 
   defp write_content(e, {:doc, guid, opts}, _), do: e |> push(:str, guid) |> rest(Lib0.any(opts))
-  defp write_content(_e, {:move, _}, _), do: throw(:move_not_supported_in_v2)
 
   @type_refs %{
     array: 0,
@@ -389,12 +388,6 @@ defmodule Yex.Pure.UpdateV2 do
         [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), body]
       end)
     ])
-  end
-
-  @doc "v2 delete set bytes"
-  def encode_ds(ds) do
-    [io, :rest] = write_ds(new_enc(), ds)
-    IO.iodata_to_binary(io)
   end
 
   # ================================================================== column decoders
