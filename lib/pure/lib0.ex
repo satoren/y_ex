@@ -130,11 +130,15 @@ defmodule Yex.Pure.Lib0 do
   defp read_var_uint(<<0::1, v::7, rest::binary>>, acc, shift), do: {acc ||| v <<< shift, rest}
   defp read_var_uint(<<>>, _, _), do: throw(:invalid_var_int)
 
-  @doc "The client id that starts the structs of a client."
+  @doc "A client id. Yjs cannot read an update that names one past the limit anywhere."
   def read_client(bin) do
     {client, _rest} = read = read_var_uint(bin)
-    if client <= @max_safe_integer, do: read, else: throw(:unexpected_value)
+    check_client!(client)
+    read
   end
+
+  def check_client!(client) when client <= @max_safe_integer, do: client
+  def check_client!(_client), do: throw(:unexpected_value)
 
   def read_var_int(<<cont::1, sign::1, v::6, rest::binary>>) do
     {n, rest} =

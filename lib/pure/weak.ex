@@ -120,7 +120,7 @@ defmodule Yex.Pure.Weak do
   defp read_unbounded(bin, false), do: read_id(bin, :nested)
 
   defp read_id(bin, kind) do
-    {c, r} = Lib0.read_var_uint(bin)
+    {c, r} = Lib0.read_client(bin)
     {k, r} = Lib0.read_var_uint(r)
     {{kind, {c, k}}, r}
   end

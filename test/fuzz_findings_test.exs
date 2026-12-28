@@ -112,4 +112,64 @@ defmodule Yex.FuzzFindingsTest do
       assert {:error, {:invalid_json_path, _}} = LocalDoc.json_path(LocalDoc.new(), path)
     end
   end
+
+  test "overlapping structs of a client are cut, not dropped, when an update is written" do
+    # client 1 in two runs: "abc" at clock 0 and "cde" at clock 2, after clock 1
+    update = <<2, 1, 1, 0, 4, 1, 1, ?t, 3, "abc", 1, 1, 2, 0x84, 1, 1, 3, "cde", 0>>
+    {:ok, v2} = Update.to_v2(update)
+    {:ok, v1} = Update.diff(update, <<0>>)
+
+    for {update, version} <- [{update, :v1}, {v2, :v2}, {v1, :v1}] do
+      {:ok, doc} = LocalDoc.apply_update(LocalDoc.new(), update, version)
+      assert LocalDoc.Text.to_string(doc, @t) == "abcde"
+    end
+
+    # the same among what waits for clocks 0 and 1
+    waiting = [<<1, 1, 1, 2, 0x84, 1, 1, 1, "c", 0>>, <<1, 1, 1, 2, 0x84, 1, 1, 3, "cde", 0>>]
+
+    doc =
+      for update <- waiting, reduce: LocalDoc.new() do
+        doc -> elem(LocalDoc.apply_update(doc, update), 1)
+      end
+
+    {_, pruned} = LocalDoc.prune_pending(doc)
+    {:ok, doc} = LocalDoc.apply_update(LocalDoc.new(), <<1, 1, 1, 0, 4, 1, 1, ?t, 2, "ab", 0>>)
+    {:ok, doc} = LocalDoc.apply_update(doc, pruned)
+    assert LocalDoc.Text.to_string(doc, @t) == "abcde"
+  end
+
+  test "a struct that waits does not replace what the document has when it is saved" do
+    {:ok, doc} = LocalDoc.apply_update(LocalDoc.new(), <<1, 1, 1, 0, 4, 1, 1, ?t, 3, "abc", 0>>)
+    # clocks 0 to 4 of the same client as deleted, after a struct nobody has
+    {:ok, doc} = LocalDoc.apply_update(doc, <<1, 1, 1, 0, 0x81, 99, 0, 5, 0>>)
+    assert LocalDoc.pending_update(doc) != nil
+
+    for version <- [:v1, :v2] do
+      saved = LocalDoc.encode_state_as_update!(doc, nil, version)
+      {:ok, copy} = LocalDoc.apply_update(LocalDoc.new(), saved, version)
+      assert LocalDoc.Text.to_string(copy, @t) == "abc"
+    end
+  end
+
+  test "client ids that JavaScript cannot count are refused wherever an update has them" do
+    max = 9_007_199_254_740_991
+    id = fn client -> [Lib0.var_uint(client), 0] end
+
+    updates = [
+      origin: &[1, 1, 1, 0, 0x84, id.(&1), 1, "a", 0],
+      right_origin: &[1, 1, 1, 0, 0x44, id.(&1), 1, "a", 0],
+      deleted_after: &[1, 1, 1, 0, 0x81, id.(&1), 1, 0],
+      parent: &[1, 1, 1, 0, 4, 0, id.(&1), 1, "a", 0],
+      deletions: &[0, 1, Lib0.var_uint(&1), 1, 0, 1]
+    ]
+
+    for {name, update} <- updates do
+      good = IO.iodata_to_binary(update.(max))
+      bad = IO.iodata_to_binary(update.(max + 1))
+      assert {:ok, _} = LocalDoc.apply_update(LocalDoc.new(), good), "#{name}"
+      assert {:error, _} = LocalDoc.apply_update(LocalDoc.new(), bad), "#{name}"
+      {:ok, v2} = Update.to_v2(good)
+      assert {:ok, _} = LocalDoc.apply_update(LocalDoc.new(), v2, :v2), "#{name}"
+    end
+  end
 end
