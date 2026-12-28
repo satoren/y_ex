@@ -183,7 +183,7 @@ defmodule Yex.Pure.Xml do
       body =
         case insert do
           {:str, str} -> str
-          {:any, v} -> any_string(v)
+          {:any, v} -> v |> plain_bytes() |> any_string()
           _ -> ""
         end
 
@@ -194,9 +194,16 @@ defmodule Yex.Pure.Xml do
   end
 
   defp format_attrs(m) when is_map(m),
-    do: for({k, v} <- m, do: [" ", k, "=\"", any_string(v), "\""])
+    do: for({k, v} <- m, do: [" ", k, "=\"", v |> plain_bytes() |> any_string(), "\""])
 
   defp format_attrs(_value), do: []
+
+  # In a text, yrs writes the bytes of an embed or a format as a list of numbers.
+  defp plain_bytes(%Yex.Buffer{data: d}), do: :binary.bin_to_list(d)
+  defp plain_bytes({:buffer, d}), do: :binary.bin_to_list(d)
+  defp plain_bytes(l) when is_list(l), do: Enum.map(l, &plain_bytes/1)
+  defp plain_bytes(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, plain_bytes(v)} end)
+  defp plain_bytes(v), do: v
 
   def parent(s, bid) do
     case bid do

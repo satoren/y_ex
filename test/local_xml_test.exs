@@ -141,6 +141,27 @@ defmodule Yex.LocalXmlTest do
       assert XmlFragment.to_string(doc, @x) == yrs_string(doc)
     end
 
+    test "writes bytes in an attribute as hex, and in a text as numbers, as yrs" do
+      bytes = Yex.Buffer.from(<<65, 66>>)
+      {doc, div} = with_element()
+      doc = XmlElement.set_attribute(doc, div, "a", [bytes, %{"k" => bytes}])
+      assert XmlFragment.to_string(doc, @x) == ~s(<div a="[0x4142, {k: 0x4142}]"></div>)
+      assert XmlFragment.to_string(doc, @x) == yrs_string(doc)
+
+      {doc, text} = with_text("t")
+
+      doc =
+        XmlText.insert_embed(doc, text, 1, bytes, %{
+          "b" => %{"v" => bytes, "w" => [bytes, %{"k" => bytes}]}
+        })
+
+      string = ~s(t<b v="[65, 66]" w="[[65, 66], {k: [65, 66]}]">[65, 66]</b>)
+      assert XmlFragment.to_string(doc, @x) == string
+      # (the attributes of a format are in no order in yrs)
+      other = ~s(t<b w="[[65, 66], {k: [65, 66]}]" v="[65, 66]">[65, 66]</b>)
+      assert yrs_string(doc) in [string, other]
+    end
+
     test "writes formats as nested tags" do
       {doc, text} = with_text("abc")
       doc = XmlText.format(doc, text, 1, 1, %{"b" => %{"w" => 7}, "i" => true})
