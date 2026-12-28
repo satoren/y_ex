@@ -409,6 +409,42 @@ defmodule Yex.Pure.Store do
     structs_up_to(items, c, k + len, to, stop, [{c, k} | acc])
   end
 
+  # ---------------------------------------------------------------- limit
+
+  @doc """
+  Runs `fun` (a store in, a store out), which takes in an update, and throws once that took
+  more than `max` steps. What every update has to do for its size is not counted, but what a
+  few of its bytes can make expensive: the structs passed on long conflict walks, looking up
+  a place in a tree instead, and finding the place to split a long content at.
+  """
+  def limited(s, :infinity, fun), do: fun.(s)
+
+  def limited(%{txn: txn} = s, max, fun) do
+    s = fun.(%{s | txn: %{txn | steps_left: max}})
+    %{s | txn: %{s.txn | steps_left: :infinity}}
+  end
+
+  # what a tree operation of RowIndex costs, in structs passed by a walk
+  @tree_steps 50
+  # the units of a long content that are gone through in the time of a step
+  @units_per_step 64
+
+  defp charge(%{txn: %{steps_left: left} = txn} = s, steps) when is_integer(left) do
+    if steps > left, do: throw({:plain, :too_many_steps})
+    %{s | txn: %{txn | steps_left: left - steps}}
+  end
+
+  defp charge(s, _steps), do: s
+
+  # (the place is looked for from the nearer end; in ASCII it is known)
+  defp charge_split(s, itm(len: len, ulen: len), _diff), do: s
+
+  defp charge_split(s, itm(len: len, content: content), diff)
+       when len > @units_per_step and elem(content, 0) not in [:deleted, :gc],
+       do: charge(s, div(min(diff, len - diff), @units_per_step))
+
+  defp charge_split(s, _left, _diff), do: s
+
   # ---------------------------------------------------------------- split
 
   @doc "Makes a struct start at `{c, k}`, when one holds it."
@@ -426,6 +462,7 @@ defmodule Yex.Pure.Store do
     do: {s, itm(left, :id), itm(left, :right)}
 
   def split_item(s, itm(id: {c, k}, len: len) = left, diff) do
+    s = charge_split(s, left, diff)
     {lc, rc} = Content.split(itm(left, :content), diff, len)
     s = if broken?(itm(left, :content), lc, rc), do: broke(s, itm(left, :parent)), else: s
     lu = Content.ulen(lc)
@@ -816,7 +853,7 @@ defmodule Yex.Pure.Store do
 
     case s.txn do
       %{rows: %{^row => %RowIndex{} = index}} ->
-        {s, RowIndex.left_of(index, s, it)}
+        {charge(s, @tree_steps), RowIndex.left_of(index, s, it)}
 
       _ ->
         {s, first} = first_conflict(s, it, left_it, b)
@@ -840,7 +877,8 @@ defmodule Yex.Pure.Store do
 
   defp note_walk(%{txn: nil} = s, _row, _steps, _b), do: s
 
-  defp note_walk(%{txn: txn} = s, {_, key} = row, steps, b) do
+  defp note_walk(s, {_, key} = row, steps, b) do
+    %{txn: txn} = s = charge(s, steps)
     {sum, try_at} = Map.get(txn.rows, row, {0, @many_steps})
     sum = sum + steps
 
@@ -863,7 +901,8 @@ defmodule Yex.Pure.Store do
 
     case rows do
       %{^row => %RowIndex{} = index} ->
-        %{s | txn: %{txn | rows: %{rows | row => RowIndex.add(index, s, item(s, id))}}}
+        index = RowIndex.add(index, s, item(s, id))
+        charge(%{s | txn: %{txn | rows: %{rows | row => index}}}, @tree_steps)
 
       _ ->
         s
@@ -879,7 +918,8 @@ defmodule Yex.Pure.Store do
 
     case rows do
       %{^row => %RowIndex{} = index} ->
-        %{s | txn: %{txn | rows: %{rows | row => RowIndex.split(index, s, id, right)}}}
+        index = RowIndex.split(index, s, id, right)
+        charge(%{s | txn: %{txn | rows: %{rows | row => index}}}, @tree_steps)
 
       _ ->
         s

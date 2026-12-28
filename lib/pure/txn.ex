@@ -26,6 +26,8 @@ defmodule Yex.Pure.Txn do
           firsts: %{},
           # rows with long conflict walks, see Store.note_walk/4
           rows: %{},
+          # what an update may still cost, see Store.limited/3
+          steps_left: :infinity,
           subdocs_added: [],
           subdocs_removed: [],
           local: true

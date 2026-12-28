@@ -164,7 +164,9 @@ clients notice nothing. The callbacks change:
 | editing `state.doc` in a callback | `update_doc(state, fun, origin)`, which returns the new state |
 | observing a shared type in `init/2` | `handle_doc_change(old, origin, state)` with `LocalDoc.changes(old, state.doc, type)` |
 
-`accept_update/4` is new: it can refuse a client's update before it is applied.
+`accept_update/4` is new: it can refuse a client's update before it is applied. So is the start
+option `:max_update_steps`, which drops updates made to take very long. `1_000_000` is a good
+value when anyone can connect.
 
 ### SharedDoc
 
