@@ -91,7 +91,12 @@ defmodule Yex.LocalDocServerEventsTest do
   describe "an update that comes before one it builds on" do
     test "waits for it, whether or not the server asks" do
       test = self()
-      update = fn update, _, state -> send(test, {:update, update}) && {:noreply, state} end
+
+      update = fn update, _, state ->
+        send(test, {:update, update})
+        {:noreply, state}
+      end
+
       accept = fn _, _, _, state -> {:accept, state} end
 
       for module <- [Plain, Asking] do

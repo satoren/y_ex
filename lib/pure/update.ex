@@ -4,7 +4,7 @@ defmodule Yex.Pure.Update do
   import Bitwise
   import Yex.Pure.Item
   alias Yex.Pure.{ClockIndex, Lib0, Content, Native, Store, Txn}
-  @compile {:inline, read_id: 1, gc_item?: 1, dep_missing?: 2, read_parent: 2}
+  @compile {:inline, read_id: 1, gc_item?: 1, missing_id: 2, read_parent: 2}
   @compile {:inline, left_of: 2, right_of: 2, put_own_id: 4, info: 4, flag: 2}
 
   # ------------------------------------------------------------------ decoding
@@ -158,26 +158,23 @@ defmodule Yex.Pure.Update do
         [k, c] -> {nil, {c, k}}
       end
 
-    case r do
-      <<str::binary-size(slen), r::binary>> ->
-        {content, len} = Content.string_content(str)
+    if slen > byte_size(r), do: throw({:end_of_buffer, slen})
 
-        st = %{
-          kind: :item,
-          id: {client, clock},
-          len: len,
-          origin: origin,
-          right_origin: right_origin,
-          parent: nil,
-          parent_sub: nil,
-          content: content
-        }
+    {str, r} = :erlang.split_binary(r, slen)
+    {content, len} = Content.string_content(str)
 
-        direct_struct(s, st, r, n, client, clock)
+    st = %{
+      kind: :item,
+      id: {client, clock},
+      len: len,
+      origin: origin,
+      right_origin: right_origin,
+      parent: nil,
+      parent_sub: nil,
+      content: content
+    }
 
-      _ ->
-        throw({:end_of_buffer, slen})
-    end
+    direct_struct(s, st, r, n, client, clock)
   end
 
   defp direct_structs(s, <<info, r::binary>>, n, client, clock) do
@@ -808,7 +805,7 @@ defmodule Yex.Pure.Update do
         pend -> join_structs(pend, queues)
       end
 
-    {s, rest} = integrate_loop(s, queues)
+    {s, rest} = integrate_all(s, queues)
     rest = rest |> Enum.reject(fn {_, l} -> l == [] end) |> Map.new()
     s = %{s | pending: if(rest == %{}, do: nil, else: rest)}
 
@@ -888,60 +885,102 @@ defmodule Yex.Pure.Update do
   defp sorted_no_skip?([%{id: {_, k}} | t], prev) when k > prev, do: sorted_no_skip?(t, k)
   defp sorted_no_skip?(_, _), do: false
 
-  defp integrate_loop(s, queues) do
-    {s, queues, progress} =
-      Enum.reduce(Map.keys(queues) |> Enum.sort(:desc), {s, queues, false}, fn c, {s, qs, prog} ->
-        {s, q, p} = process_queue(s, Map.fetch!(qs, c), false)
-        {s, Map.put(qs, c, q), prog or p}
-      end)
+  # Takes in what can go in, the highest client first. A client whose next struct builds on
+  # one that is not here yet waits for that one, and goes on once it is in: going through all
+  # clients again instead would be quadratic when each builds on the one after it.
+  defp integrate_all(s, queues),
+    do: integrate_all(s, queues, queues |> Map.keys() |> Enum.sort(:desc), %{})
 
-    if progress, do: integrate_loop(s, queues), else: {s, queues}
+  defp integrate_all(s, queues, [], _waiting), do: {s, queues}
+
+  defp integrate_all(s, queues, [client | clients], waiting) do
+    before = Store.get_state(s, client)
+    {s, queue, missing} = process_queue(s, Map.fetch!(queues, client))
+    queues = Map.put(queues, client, queue)
+    waiting = wait_for(waiting, missing, client)
+
+    case Store.get_state(s, client) do
+      ^before ->
+        integrate_all(s, queues, clients, waiting)
+
+      state ->
+        {clients, waiting} = wake(waiting, client, state, clients)
+        integrate_all(s, queues, clients, waiting)
+    end
   end
 
-  defp process_queue(s, [], p), do: {s, [], p}
+  # waiting: the client that others wait for => {the clock they need, who waits}
+  defp wait_for(waiting, nil, _client), do: waiting
 
-  defp process_queue(s, [st | rest] = q, p) do
+  defp wait_for(waiting, {dep, clock}, client) do
+    set = Map.get_lazy(waiting, dep, &:gb_sets.new/0)
+    Map.put(waiting, dep, :gb_sets.add({clock, client}, set))
+  end
+
+  defp wake(waiting, dep, state, clients) do
+    case waiting do
+      %{^dep => set} ->
+        {clients, set} = take_ready(set, state, clients)
+        {clients, Map.put(waiting, dep, set)}
+
+      _ ->
+        {clients, waiting}
+    end
+  end
+
+  defp take_ready(set, state, clients) do
+    if :gb_sets.is_empty(set) do
+      {clients, set}
+    else
+      case :gb_sets.take_smallest(set) do
+        {{clock, client}, set} when clock < state -> take_ready(set, state, [client | clients])
+        _ -> {clients, set}
+      end
+    end
+  end
+
+  # What is left of a client's structs, and the id that the first of them waits for. After
+  # a gap in the client's own structs that is nil: nothing in this update fills it.
+  defp process_queue(s, []), do: {s, [], nil}
+
+  defp process_queue(s, [st | rest] = q) do
     {client, clock} = st.id
     state = Store.get_state(s, client)
 
     cond do
       clock + st.len <= state ->
-        process_queue(s, rest, p)
+        process_queue(s, rest)
 
-      # the structs of this client before it are still missing
       clock > state ->
-        {s, q, p}
+        {s, q, nil}
 
       true ->
         case missing(s, st) do
-          nil ->
-            s = integrate_struct(s, st, state - clock)
-            process_queue(s, rest, true)
-
-          _ ->
-            {s, q, p}
+          nil -> s |> integrate_struct(st, state - clock) |> process_queue(rest)
+          id -> {s, q, id}
         end
     end
   end
 
+  # the first id that the struct builds on and that is not here yet
   defp missing(_s, %{kind: :gc}), do: nil
 
   defp missing(%{sv: sv}, %{origin: o, right_origin: ro, parent: p}) do
-    dep_missing?(sv, o) || dep_missing?(sv, ro) ||
+    missing_id(sv, o) || missing_id(sv, ro) ||
       case p do
-        {:id, pid} -> dep_missing?(sv, pid)
+        {:id, pid} -> missing_id(sv, pid)
         _ -> nil
       end
   end
 
-  defp dep_missing?(sv, {c, k}) do
+  defp missing_id(sv, {c, k} = id) do
     case sv do
       %{^c => state} when k < state -> nil
-      _ -> c
+      _ -> id
     end
   end
 
-  defp dep_missing?(_sv, _), do: nil
+  defp missing_id(_sv, _), do: nil
 
   defp integrate_struct(s, %{kind: :gc, id: {c, k}, len: len}, offset) do
     id = {c, k + offset}

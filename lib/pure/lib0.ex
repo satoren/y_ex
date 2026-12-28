@@ -142,13 +142,15 @@ defmodule Yex.Pure.Lib0 do
 
   def read_var_int(<<>>), do: throw(:invalid_var_int)
 
+  # a length below 128 takes one byte
+  def read_var_string(<<0::1, len::7, s::binary-size(len), rest::binary>>), do: {s, rest}
+
   def read_var_string(bin) do
     {len, rest} = read_var_uint(bin)
 
-    case rest do
-      <<s::binary-size(len), rest::binary>> -> {s, rest}
-      _ -> throw({:end_of_buffer, len})
-    end
+    if len <= byte_size(rest),
+      do: :erlang.split_binary(rest, len),
+      else: throw({:end_of_buffer, len})
   end
 
   def read_var_buf(bin), do: read_var_string(bin)

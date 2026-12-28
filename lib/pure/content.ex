@@ -49,12 +49,12 @@ defmodule Yex.Pure.Content do
   def split({:string, s}, offset) do
     case byte_at16(s, offset) do
       {:ok, b} ->
-        <<a::binary-size(b), rest::binary>> = s
+        {a, rest} = :erlang.split_binary(s, b)
         {{:string, a}, {:string, rest}}
 
       {:mid, b} ->
         # the offset falls inside a surrogate pair: both halves become U+FFFD (as yrs does)
-        <<a::binary-size(b), _::binary-size(4), rest::binary>> = s
+        {a, <<_::binary-size(4), rest::binary>>} = :erlang.split_binary(s, b)
         {{:string, a <> "\uFFFD"}, {:string, "\uFFFD" <> rest}}
     end
   end

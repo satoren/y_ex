@@ -15,7 +15,8 @@ defmodule Yex.Pure.JsonTest do
           len <- [0, 1, 2],
           at + len <= byte_size(json) do
         # a piece left out, or written twice
-        <<a::binary-size(at), b::binary-size(len), c::binary>> = json
+        {a, rest} = :erlang.split_binary(json, at)
+        {b, c} = :erlang.split_binary(rest, len)
         [a <> c, a <> b <> b <> c, a <> <<0xFF>> <> c, a <> "," <> c]
       end
 
