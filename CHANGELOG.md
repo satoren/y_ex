@@ -29,7 +29,7 @@ the commit history.
   Yjs does. ([#397])
 - A limit for updates made to be slow: the option `:max_steps` of `Yex.LocalDoc.apply_update/4`,
   and `:max_update_steps` of `Yex.LocalDocServer` and `Yex.LocalSharedDoc`. It counts what an
-  update costs beyond its size, and is off by default.
+  update costs beyond its size, and is off by default. ([#414])
 
 ### Fixed
 
@@ -765,4 +765,5 @@ Releases 0.3.2, 0.3.3 and 0.3.4 (2024-07-23) contain build fixes.
 [#392]: https://github.com/satoren/y_ex/pull/392
 [#396]: https://github.com/satoren/y_ex/pull/396
 [#397]: https://github.com/satoren/y_ex/pull/397
+[#414]: https://github.com/satoren/y_ex/pull/414
 [#401]: https://github.com/satoren/y_ex/pull/401
