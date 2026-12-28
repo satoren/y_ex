@@ -426,8 +426,10 @@ defmodule Yex.Pure.Store do
 
   # what a tree operation of RowIndex costs, in structs passed by a walk
   @tree_steps 50
-  # the units of a long content that are gone through in the time of a step
+  # the units of a long content that are gone through in the time of a step, and the values
+  # of a list in chunks
   @units_per_step 64
+  @chunked_per_step 4096
 
   defp charge(%{txn: %{steps_left: left} = txn} = s, steps) when is_integer(left) do
     if steps > left, do: throw({:plain, :too_many_steps})
@@ -436,12 +438,25 @@ defmodule Yex.Pure.Store do
 
   defp charge(s, _steps), do: s
 
-  # (the place is looked for from the nearer end; in ASCII it is known)
+  # What Content.split/3 goes through: a string from the nearer end (in ASCII the place is
+  # known), a list from its start, and chunks from their end.
   defp charge_split(s, itm(len: len, ulen: len), _diff), do: s
 
-  defp charge_split(s, itm(len: len, content: content), diff)
-       when len > @units_per_step and elem(content, 0) not in [:deleted, :gc],
-       do: charge(s, div(min(diff, len - diff), @units_per_step))
+  defp charge_split(s, itm(len: len, content: content), diff) when len > @units_per_step do
+    case elem(content, 0) do
+      :string ->
+        charge(s, div(min(diff, len - diff), @units_per_step))
+
+      kind when kind in [:any, :json] ->
+        charge(s, div(diff, @units_per_step))
+
+      kind when kind in [:any_chunks, :json_chunks] ->
+        charge(s, div(len - diff, @chunked_per_step))
+
+      _ ->
+        s
+    end
+  end
 
   defp charge_split(s, _left, _diff), do: s
 

@@ -96,7 +96,9 @@ defmodule Yex.LocalDocServer do
   send them. It does not hold for what the module applies itself, such as a stored document.
 
   What waits for something does so outside of `state.doc` then too, by origin, and counts
-  for the one who sent it: give `process_message_v1/3` an origin for each client.
+  for the one who sent it, all of it together: give `process_message_v1/3` an origin for
+  each client. When the server stops, `terminate/2` gets it in `state.doc` again, unless the
+  module has `accept_update/4`, which was not asked about it.
 
   The module changes the document with `update_doc/3`, and drops the awareness states of a
   client that left with `remove_awareness_states/3`: both run the callbacks as a client's
@@ -412,7 +414,20 @@ defmodule Yex.LocalDocServer do
 
   @impl true
   def terminate(reason, %{module: m} = state) do
-    if function_exported?(m, :terminate, 2), do: m.terminate(reason, state), else: :ok
+    if function_exported?(m, :terminate, 2),
+      do: m.terminate(reason, with_waiting(state)),
+      else: :ok
+  end
+
+  # What only waits apart to count its steps belongs to the document that is saved.
+  defp with_waiting(%{module: m, waiting: waiting, doc: doc} = state) do
+    if waiting == %{} or function_exported?(m, :accept_update, 4) do
+      state
+    else
+      {doc, own} = LocalDoc.take_waiting(doc)
+      all = Enum.reduce(Map.values(waiting), own || {%{}, %{}}, &Update.join_waiting(&2, &1))
+      %{state | doc: LocalDoc.put_waiting(doc, all), waiting: %{}}
+    end
   end
 
   # ------------------------------------------------------------------ helpers
@@ -518,9 +533,13 @@ defmodule Yex.LocalDocServer do
     with true <- waits_apart?(state),
          {doc, own} when own != nil <- LocalDoc.take_waiting(doc),
          true <- LocalDoc.waiting_ready?(doc, own) do
-      %{state | doc: doc}
-      |> update_doc(&(&1 |> LocalDoc.apply_waiting(own) |> elem(1)))
-      |> continue_retry()
+      state = %{state | doc: doc}
+
+      # (a client may have sent it, before the document was stored)
+      case run_client(doc, nil, &LocalDoc.apply_waiting(&1, own, state.max_update_steps)) do
+        {:error, reason} -> state |> log_failure(reason, nil) |> continue_retry()
+        {doc, update} -> state |> changed(doc, update, nil) |> continue_retry()
+      end
     else
       _ -> state
     end

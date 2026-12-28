@@ -59,6 +59,29 @@ defmodule Yex.MaxStepsTest do
       assert Text.to_string(loaded, @text) == Text.to_string(doc, @text)
     end
 
+    test "counts what splitting a list goes through, whichever way it is held" do
+      list = [1, 1, 0, 0x08, 1, 1, "a", uint(20_000), List.duplicate([125, 1], 20_000)]
+      {:ok, flat} = LocalDoc.apply_update(LocalDoc.new(), update([list]))
+
+      at = fn client, places ->
+        update([
+          [uint(length(places)), client, 0, for(i <- places, do: [0x88, 1, uint(i), 1, 125, 2])]
+        ])
+      end
+
+      # near the end of a flat list, and then near the start of its chunks
+      assert {:error, :too_many_steps} =
+               LocalDoc.apply_update(flat, at.(2, [19_000]), :v1, max_steps: 10)
+
+      {:ok, chunked} = LocalDoc.apply_update(flat, at.(2, [19_000]))
+      front = at.(3, Enum.to_list(1..50))
+
+      assert {:error, :too_many_steps} =
+               LocalDoc.apply_update(chunked, front, :v1, max_steps: 100)
+
+      assert {:ok, _} = LocalDoc.apply_update(chunked, front, :v1, max_steps: 1000)
+    end
+
     test "leaves people who write at the same place much room" do
       start = LocalDoc.new(client_id: 1) |> Text.insert(@text, 0, "0123456789")
 
@@ -174,6 +197,52 @@ defmodule Yex.MaxStepsTest do
       stored = update([nines(500), ones(500)])
       pid = start(max_update_steps: 5000, persistence: {Stored, stored})
       assert count(pid) == 1001
+    end
+
+    defmodule Kept do
+      @behaviour Yex.LocalSharedDoc.Persistence
+      def bind({_pid, update} = arg, _name, doc) do
+        {:ok, doc} = LocalDoc.apply_update(doc, update)
+        {doc, arg}
+      end
+
+      def unbind({pid, _}, _name, doc),
+        do: send(pid, {:saved, LocalDoc.encode_state_as_update!(doc)})
+    end
+
+    defp restart(pid, opts) do
+      GenServer.stop(pid)
+      assert_receive {:saved, saved}
+      stop_supervised(LocalSharedDoc)
+      start([persistence: {Kept, {self(), saved}}] ++ opts)
+    end
+
+    test "saves what waits with the document, and limits it when it is loaded again" do
+      limit = [max_update_steps: 5000]
+      pid = start([persistence: {Kept, {self(), <<0, 0>>}}] ++ limit)
+      send_as_other(pid, update([nines(50)]))
+      pid = restart(pid, limit)
+      assert count(pid) == 0
+      send_update(pid, update([ones(50)]))
+      assert count(pid) == 101
+
+      pid =
+        start_supervised!(
+          {LocalSharedDoc,
+           [doc_name: "b", auto_exit: false, persistence: {Kept, {self(), <<0, 0>>}}] ++ limit},
+          id: :b
+        )
+
+      send_as_other(pid, update([nines(500)]))
+      GenServer.stop(pid)
+      assert_receive {:saved, saved}
+      stop_supervised(LocalSharedDoc)
+      pid = start([persistence: {Kept, {self(), saved}}] ++ limit)
+
+      assert capture_log(fn ->
+               send_update(pid, update([ones(500)]))
+               assert count(pid) == 500
+             end) =~ "too_many_steps"
     end
 
     test "does not start with another value" do
