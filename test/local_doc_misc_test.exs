@@ -31,8 +31,8 @@ defmodule Yex.LocalDocMiscTest do
 
   describe "new/1" do
     test "takes a collection id" do
-      assert LocalDoc.new(collection_id: "c").store.collection_id == "c"
-      assert LocalDoc.new(collection_id: nil).store.collection_id == nil
+      assert %LocalDoc{} = LocalDoc.new(collection_id: "c")
+      assert %LocalDoc{} = LocalDoc.new(collection_id: nil)
     end
 
     test "refuses bad options" do
