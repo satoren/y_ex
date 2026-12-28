@@ -28,14 +28,15 @@ defmodule Yex.LocalJsonPathTest do
     {:ok, local} =
       LocalDoc.apply_update(LocalDoc.new(client_id: 2), Yex.encode_state_as_update!(doc))
 
-    roots = [
-      LocalDoc.array("users"),
-      LocalDoc.map("m"),
-      LocalDoc.xml_fragment("x"),
-      LocalDoc.text("t")
-    ]
+    # a write that changes nothing tells what the roots are, as get_array/2 etc. do above
+    local =
+      local
+      |> LocalDoc.Array.insert_list(LocalDoc.array("users"), 0, [])
+      |> LocalDoc.Map.delete(LocalDoc.map("m"), "not there")
+      |> LocalDoc.XmlFragment.delete(LocalDoc.xml_fragment("x"), 0, 0)
+      |> LocalDoc.Text.insert(LocalDoc.text("t"), 0, "")
 
-    %{doc: doc, local: Enum.reduce(roots, local, &Yex.LocalApi.open(&2, &1))}
+    %{doc: doc, local: local}
   end
 
   # the matches in a form both interfaces share; the order of map entries is not defined
