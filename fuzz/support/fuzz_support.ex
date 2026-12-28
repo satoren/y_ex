@@ -4,6 +4,12 @@ defmodule Fuzz.Support do
   alias Yex.LocalDoc
   require LocalDoc
 
+  defmodule Mismatch do
+    @moduledoc false
+    # What `check!/3` and `same!/3` raise, to tell it from a crash of the code.
+    defexception [:message]
+  end
+
   @kinds [:text, :array, :map, :xml_fragment]
 
   @doc "The modules whose branches guide the fuzzer: the pure Elixir ones."
@@ -17,10 +23,14 @@ defmodule Fuzz.Support do
   end
 
   def check!(true, _what, _info), do: :ok
-  def check!(false, what, info), do: raise("#{what}: #{inspect(info, limit: 200)}")
+  def check!(false, what, info), do: raise(Mismatch, "#{what}: #{inspect(info, limit: 200)}")
 
-  def same!(a, a, _what), do: :ok
-  def same!(a, b, what), do: raise("#{what}\n  left: #{show(a)}\n right: #{show(b)}")
+  # (a 64 bit integer that a float holds exactly is written as a float, as in yrs)
+  def same!(a, b, what) do
+    if a == b,
+      do: :ok,
+      else: raise(Mismatch, "#{what}\n  left: #{show(a)}\n right: #{show(b)}")
+  end
 
   defp show(term), do: inspect(term, limit: 200, printable_limit: 2000)
 

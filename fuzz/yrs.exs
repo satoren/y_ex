@@ -102,9 +102,9 @@ defmodule Fuzz.Yrs do
 
   defp comparable?(path) do
     case JsonPath.parse(path) do
-      {:ok, tokens} -> few_matches?(tokens) and not Enum.any?(tokens, &odd_slice?/1)
-      # (the NIF takes strings only)
-      {:error, _} -> String.valid?(path)
+      # (Rust takes some marks and symbols for letters)
+      {:error, _} -> String.valid?(path) and not String.match?(path, ~r/[\p{M}\p{Nl}\p{S}]/u)
+      {:ok, tokens} -> few_matches?(tokens) and not Enum.any?(tokens, &odd?/1)
     end
   end
 
@@ -121,8 +121,13 @@ defmodule Fuzz.Yrs do
   defp many?(_token), do: false
 
   # For a slice that ends before it starts and for a step of 0, yrs wraps around or panics.
-  defp odd_slice?({:slice, from, to, by}), do: by == 0 or to < from
-  defp odd_slice?(_token), do: false
+  # It refuses numbers of more than 32 bits.
+  defp odd?({:slice, from, to, by}), do: by == 0 or to < from or large?([from, to, by])
+  defp odd?({:index, i}), do: large?([i])
+  defp odd?({:index_union, list}), do: large?(list)
+  defp odd?(_token), do: false
+
+  defp large?(list), do: Enum.any?(list, &(is_integer(&1) and &1 not in -0x80000000..0x7FFFFFFF))
 
   # (the order of the entries of a map is not defined)
   defp matches({:ok, values}, read), do: {:ok, values |> Enum.map(read) |> Enum.sort()}

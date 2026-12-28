@@ -5,7 +5,10 @@ defmodule Fuzz.Update do
 
   import Bitwise
   import Fuzz.Support
+  import Yex.Pure.Item
+  alias Fuzz.Support.Mismatch
   alias Yex.LocalDoc
+  alias Yex.Pure.Store
 
   @impl true
   def fuzz(<<flags, update::binary>>) do
@@ -19,11 +22,11 @@ defmodule Fuzz.Update do
 
     case LocalDoc.apply_update(doc, update, version) do
       {:ok, new} ->
-        if one_run_each?(update, version) do
+        if one_meaning?(doc, update, version) and neighbours?(new) do
           check_doc(new)
           check_utils(doc, new, utils, version)
         else
-          contents(new)
+          only_read(new)
         end
 
       {:error, {:encoding_exception, message}} when is_binary(message) ->
@@ -33,16 +36,58 @@ defmodule Fuzz.Update do
 
   def fuzz(<<>>), do: :ok
 
-  # Yjs writes the structs of a client in one run. What a client's second run means, and so
-  # what is left of it when it is written again, is not defined.
-  defp one_run_each?(update, version) do
+  # Yjs writes the structs of a client in one run, and no two clients have the same id. What
+  # a clock means that is there twice is not defined: parts of the one struct can end up
+  # beside those of the other, in a type that does not count them.
+  defp one_meaning?(doc, update, version) do
     decoder = if version == :v1, do: Yex.Pure.Update, else: Yex.Pure.UpdateV2
     {structs, _ds, _rest} = decoder.decode(update)
+    known = state_vector(doc)
 
-    Enum.all?(structs, fn {_client, list} ->
-      Enum.zip(list, Enum.drop(list, 1))
-      |> Enum.all?(fn {%{id: {_, k}, len: len}, %{id: {_, next}}} -> k + len == next end)
+    Enum.all?(structs, fn {client, list} ->
+      not is_map_key(known, client) and
+        Enum.zip(list, Enum.drop(list, 1))
+        |> Enum.all?(fn {%{id: {_, k}, len: len}, %{id: {_, next}}} -> k + len == next end)
     end)
+  end
+
+  # A client writes a struct between its two neighbours, in the same list. An update can name
+  # any others, and then a copy of the document can have another order, or drop the struct
+  # when a neighbour is collected (as in Yjs).
+  defp neighbours?(%{store: s}) do
+    places =
+      for {id, itm(left: nil)} <- s.items,
+          {member, i} <- id |> chain(s) |> Enum.with_index(),
+          into: %{},
+          do: {member, {id, i}}
+
+    place = fn {_, clock} = id ->
+      {_, start} = struct = Store.find_start(s, id)
+      {list, i} = Map.fetch!(places, struct)
+      {list, {i, clock - start}}
+    end
+
+    Enum.all?(s.items, fn {id, itm(origin: left, right_origin: right)} ->
+      {list, here} = place.(id)
+
+      beside? = fn neighbour, order ->
+        {other, there} = place.(neighbour)
+        other == list and order.(there, here)
+      end
+
+      (left == nil or beside?.(left, &(&1 < &2))) and
+        (right == nil or beside?.(right, &(&1 > &2)))
+    end)
+  end
+
+  defp chain(nil, _s), do: []
+  defp chain(id, s), do: [id | s |> Store.item(id) |> itm(:right) |> chain(s)]
+
+  # it must not crash, whatever it holds
+  defp only_read(doc) do
+    contents(doc)
+  rescue
+    Mismatch -> :ok
   end
 
   defp fill(doc) do
