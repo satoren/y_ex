@@ -29,7 +29,10 @@ defmodule Yex.DocServerResultsTest do
       update: fn _origin, state -> {:noreply, state} end
     ]
 
-    Running.start(assigns: Map.new(Keyword.merge(defaults, opts)))
+    with {:ok, pid} <- Running.start(assigns: Map.new(Keyword.merge(defaults, opts))) do
+      on_exit(fn -> Process.exit(pid, :kill) end)
+      {:ok, pid}
+    end
   end
 
   defp push(state, origin) do
