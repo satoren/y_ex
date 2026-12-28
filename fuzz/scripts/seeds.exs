@@ -65,7 +65,7 @@ write.(
     [
       <<0, 12, 3, 0, 4, 0>>,
       # an element with bytes in an attribute, then a text with an embed
-      <<2, 1, 11>>,
+      <<2, 1, 12>>,
       <<2, 0, 1, 0, 1, 5>>
     ]
 )

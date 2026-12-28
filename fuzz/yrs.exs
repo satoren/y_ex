@@ -206,7 +206,7 @@ defmodule Fuzz.Yrs do
 
   # (a map has one key at most: the order of more in a string is not defined)
   defp value(data, depth, buffers \\ @buffers) do
-    simple = [nil, true, false, 0, -7, 1.5, 2.0, 1.0e21, "", "s", "é\"<"] ++ buffers
+    simple = [nil, true, false, 0, -7, 1.5, 2.0, 1.0e21, 1.5e-7, "", "s", "é\"<"] ++ buffers
     nested = if depth > 0, do: [:list, :map], else: []
     {value, data} = member(data, simple ++ nested)
 
