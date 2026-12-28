@@ -12,6 +12,22 @@ the commit history.
 
 ## [Unreleased]
 
+### Deprecated
+
+- **The implementation on yrs goes away in the next major version**: `Yex.Doc`, its shared
+  types, `Yex.Awareness`, `Yex.UndoManager`, `Yex.DocServer` and `Yex.Sync.SharedDoc`.
+  `Yex.LocalDoc` and what goes with it take their place. Nothing changes until then, and
+  the compiler does not warn. See
+  [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md). ([#397])
+
+### Added
+
+- `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalSync`, `Yex.LocalDocServer` and
+  `Yex.LocalSharedDoc` (experimental): documents and awareness as plain values, and servers
+  that hold them, written in Elixir and without native code. They exchange
+  updates with `Yex.Doc`, which stays on yrs. Where yrs and Yjs differ, they behave as
+  Yjs does. ([#397])
+
 ### Fixed
 
 - `Yex.Text.as_prelim/1` and `Yex.XmlText.as_prelim/1` copy an embedded shared
@@ -745,4 +761,5 @@ Releases 0.3.2, 0.3.3 and 0.3.4 (2024-07-23) contain build fixes.
 [#385]: https://github.com/satoren/y_ex/pull/385
 [#392]: https://github.com/satoren/y_ex/pull/392
 [#396]: https://github.com/satoren/y_ex/pull/396
+[#397]: https://github.com/satoren/y_ex/pull/397
 [#401]: https://github.com/satoren/y_ex/pull/401

@@ -43,7 +43,7 @@ defmodule Yex.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      extras: ["README.md", "guides/moving_to_local_doc.md", "CHANGELOG.md", "LICENSE"],
       groups_for_modules: [
         Document: [
           Yex,
@@ -98,6 +98,16 @@ defmodule Yex.MixProject do
           Yex.Awareness
         ],
         Server: [Yex.DocServer, Yex.DocServer.State],
+        "Local documents (pure Elixir)": [
+          Yex.LocalDoc,
+          ~r/^Yex\.LocalDoc\./,
+          Yex.LocalAwareness,
+          Yex.LocalSync,
+          Yex.LocalDocServer,
+          Yex.LocalDocServer.State,
+          Yex.LocalSharedDoc,
+          Yex.LocalSharedDoc.Persistence
+        ],
         Errors: [Yex.DeletedSharedTypeError, Yex.TransactionAcqError]
       ]
     ]
@@ -137,6 +147,7 @@ defmodule Yex.MixProject do
         "native/yex/Cargo.*",
         "native/yex/Cross.*",
         "native/yex/README.md",
+        "guides",
         "README.md",
         "CHANGELOG.md",
         "checksum-*.exs",

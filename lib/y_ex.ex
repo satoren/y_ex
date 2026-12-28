@@ -1,6 +1,10 @@
 defmodule Yex do
   @moduledoc """
   Yex is wrapper library for the Yjs CRDT library.
+
+  This module works on `Yex.Doc` and on encoded updates. The next major version of y_ex
+  removes `Yex.Doc` in favour of `Yex.LocalDoc`, see
+  [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
   """
 
   require Yex.Doc

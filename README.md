@@ -22,6 +22,25 @@ def deps do
 end
 ```
 
+## Documents without native code
+
+`Yex.Doc` runs on yrs, the Rust implementation. `Yex.LocalDoc` (experimental) is a second
+implementation, written in Elixir: a document is a plain value, held by your own process.
+Both read and write the same Yjs updates, so either can be at any end of a connection.
+
+```elixir
+alias Yex.LocalDoc
+
+text = LocalDoc.text("text")
+doc = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "Hello")
+{:ok, update} = LocalDoc.encode_state_as_update(doc)
+```
+
+`Yex.LocalAwareness`, `Yex.LocalSync`, `Yex.LocalDocServer` and `Yex.LocalSharedDoc` go with it.
+
+**The next major version removes `Yex.Doc` and everything else that runs on yrs, and keeps
+`Yex.LocalDoc`.** [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md) shows
+what to change.
 
 ## Feature parity
 

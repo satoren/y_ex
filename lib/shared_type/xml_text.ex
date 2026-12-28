@@ -3,6 +3,12 @@ defmodule Yex.XmlText do
   A shared type that represents an XML text node.
   Extends Y.Text to provide functionality for manipulating text content within XML nodes,
   including text formatting and navigation.
+
+  > #### Goes away in the next major version {: .info}
+  >
+  > This module belongs to the implementation on yrs, which the next major version of y_ex
+  > removes in favour of `Yex.LocalDoc`. See
+  > [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
   """
 
   defstruct [
