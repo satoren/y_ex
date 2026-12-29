@@ -51,9 +51,6 @@ defmodule Yex.LocalDocUndo do
   def include_origin(doc, um, origin),
     do: update(doc, &Undo.include_origin(&1, Undo.key(um), origin))
 
-  def exclude_origin(doc, um, origin),
-    do: update(doc, &Undo.exclude_origin(&1, Undo.key(um), origin))
-
   def get_meta(%LocalDoc{store: s}, um, item_id) do
     case Undo.find_item(s, Undo.key(um), item_id) do
       nil -> {:error, :not_found}
