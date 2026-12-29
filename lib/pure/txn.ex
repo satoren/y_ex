@@ -71,7 +71,6 @@ defmodule Yex.Pure.Txn do
 
     s = %{s | txn: nil}
 
-    # (without subscriptions this does nothing)
     s = if changed?, do: notify_committed(s, kinds, t, after_state, update), else: s
     s = s |> Yex.Pure.Subdocs.after_commit(t) |> Store.compact_ds()
     commit_cleanup(s, cleanup, t, want_update, update)
@@ -111,6 +110,8 @@ defmodule Yex.Pure.Txn do
   end
 
   defp cleanup_formats(s, _t, _quiet, _after_state), do: {s, nil}
+
+  defp notify_committed(s, kinds, _t, _after_state, _update) when kinds == %{}, do: s
 
   defp notify_committed(s, kinds, t, after_state, update) do
     cleanup = fn ->
@@ -173,25 +174,8 @@ defmodule Yex.Pure.Txn do
     end
   end
 
-  # start ids of the structs covering [k, stop) when they tile it exactly, else nil
-  defp new_structs(_items, _client, k, stop, acc) when k >= stop, do: :lists.reverse(acc)
-
-  defp new_structs(items, client, k, stop, acc) do
-    id = {client, k}
-
-    case items do
-      %{^id => itm(len: len)} -> new_structs(items, client, k + len, stop, [id | acc])
-      _ -> nil
-    end
-  end
-
-  # The oldest goes first, so that a long run grows at its end: the other way round every
-  # step would copy what was merged so far.
-  defp merge_left_each([], s), do: s
-  defp merge_left_each([id | rest], s), do: merge_left_each(rest, Store.try_merge_left(s, id))
-
   defp merge_from(s, client, before) do
-    s |> Store.client_structs_from(client, max(before - 1, 0)) |> merge_left_each(s)
+    Store.merge_between(s, client, max(before - 1, 0), nil)
   end
 
   defp merge_deleted(s, t, ds, after_state) do
@@ -206,9 +190,7 @@ defmodule Yex.Pure.Txn do
   defp merge_deleted_range(s, _client, {k, _l}, true, before) when k > before, do: s
 
   defp merge_deleted_range(s, client, {k, l}, _fresh?, _before) do
-    s
-    |> Store.client_structs_between(client, k, k + l + 1)
-    |> merge_left_each(s)
+    Store.merge_between(s, client, k, k + l + 1)
   end
 
   defp merge_all(s, t, ds, after_state) do
@@ -230,18 +212,19 @@ defmodule Yex.Pure.Txn do
   defp merge_new(s, _client, clock, clock, _ds), do: s
 
   defp merge_new(s, client, before, clock, ds) do
-    # only the new structs can merge: the one before them keeps its chances (its right
-    # neighbour by clock is unchanged). They usually start at `before` back to back.
-    case new_structs(s.items, client, before, clock, []) do
-      nil ->
-        # typing extended one struct in place (Store.extend_own): nothing new to merge,
-        # and that struct's own merge chances did not change
-        if ds == %{} and only_extended?(s, client, before, clock),
-          do: s,
-          else: merge_from(s, client, before)
+    cond do
+      # only the new structs can merge: the one before them keeps its chances (its right
+      # neighbour by clock is unchanged). They usually start at `before` back to back.
+      is_map_key(s.items, {client, before}) ->
+        Store.merge_new(s, client, before, clock)
 
-      ids ->
-        merge_left_each(ids, s)
+      # typing extended one struct in place (Store.extend_own): nothing new to merge,
+      # and that struct's own merge chances did not change
+      ds == %{} and only_extended?(s, client, before, clock) ->
+        s
+
+      true ->
+        merge_from(s, client, before)
     end
   end
 

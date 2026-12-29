@@ -97,4 +97,71 @@ defmodule Yex.LocalContentTest do
     assert LocalDoc.Array.to_list(doc, @a) == values
     assert yrs_list(LocalDoc.encode_state_as_update!(doc)) == values
   end
+
+  # values that JSON has not (NaN as it is read, whatever atom stands for it)
+  defp beyond_json do
+    {nan, <<>>} = Yex.Pure.Lib0.read_any(<<123, 0x7FF8000000000000::64>>)
+    %{"bytes" => Yex.Buffer.from(<<0, 255>>), "none" => :undefined, "nan" => nan}
+  end
+
+  test "v2 keeps the embeds and formats that v1 cannot hold while something waits" do
+    # (v1 writes both as JSON)
+    t = LocalDoc.text("t")
+    values = beyond_json()
+
+    write = fn doc, index ->
+      doc
+      |> LocalDoc.Text.insert_embed(t, index, values)
+      |> LocalDoc.Text.insert(t, index + 1, "ab", %{"mark" => values})
+    end
+
+    old = write.(LocalDoc.new(client_id: 1), 0)
+    new = write.(old, 3)
+    known = write.(LocalDoc.new(client_id: 2), 0)
+    sv = LocalDoc.encode_state_vector(old, :v2)
+    {:ok, first} = LocalDoc.encode_state_as_update(old, nil, :v2)
+    {:ok, late} = LocalDoc.encode_state_as_update(new, sv, :v2)
+
+    {:ok, waiting} = LocalDoc.apply_update(known, late, :v2)
+    assert LocalDoc.pending_update(waiting)
+
+    # all of it, and what is newer than a state vector in the middle of the text "ab"
+    {:ok, %{2 => clock}} =
+      LocalDoc.Update.decode_state_vector(LocalDoc.encode_state_vector(known))
+
+    for behind <- [0, 1, 2, clock] do
+      from = Yex.Pure.UpdateV2.encode_sv_framed(%{2 => clock - behind})
+      {:ok, state} = LocalDoc.encode_state_as_update(waiting, from, :v2)
+      {structs, _ds, _rest} = Yex.Pure.UpdateV2.decode(state)
+      {:ok, plain} = LocalDoc.encode_state_as_update(known, from, :v2)
+      {plain, _ds, _rest} = Yex.Pure.UpdateV2.decode(plain)
+      assert Map.get(structs, 2) == Map.get(plain, 2)
+    end
+
+    {:ok, relayed} = LocalDoc.encode_state_as_update(waiting, nil, :v2)
+    {:ok, copy} = LocalDoc.apply_update(LocalDoc.new(), relayed, :v2)
+    {:ok, copy} = LocalDoc.apply_update(copy, first, :v2)
+    {:ok, waiting} = LocalDoc.apply_update(waiting, first, :v2)
+    assert LocalDoc.pending_update(copy) == nil
+
+    delta = LocalDoc.Text.to_delta(waiting, t)
+    assert Enum.count(delta, &(&1.insert == values)) == 3
+    assert Enum.count(delta, &(&1[:attributes] == %{"mark" => values})) == 3
+    assert LocalDoc.Text.to_delta(copy, t) == delta
+  end
+
+  test "a document at a snapshot, in v2, keeps the embeds and formats that v1 cannot hold" do
+    t = LocalDoc.text("t")
+    values = beyond_json()
+
+    old =
+      LocalDoc.new(client_id: 1, skip_gc: true)
+      |> LocalDoc.Text.insert_embed(t, 0, values)
+      |> LocalDoc.Text.insert(t, 1, "ab", %{"mark" => values})
+
+    new = LocalDoc.Text.insert(old, t, 3, "later")
+    {:ok, update} = LocalDoc.encode_state_from_snapshot(new, LocalDoc.snapshot(old), :v2)
+    {:ok, copy} = LocalDoc.apply_update(LocalDoc.new(), update, :v2)
+    assert LocalDoc.Text.to_delta(copy, t) == LocalDoc.Text.to_delta(old, t)
+  end
 end

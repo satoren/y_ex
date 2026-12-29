@@ -49,9 +49,6 @@ defmodule Yex.Pure.Undo do
   def include_origin(s, ref, origin),
     do: put(s, ref, %{get(s, ref) | tracked: MapSet.put(get(s, ref).tracked, origin)})
 
-  def exclude_origin(s, ref, origin),
-    do: put(s, ref, %{get(s, ref) | tracked: MapSet.delete(get(s, ref).tracked, origin)})
-
   def stop_capturing(s, ref), do: put(s, ref, %{get(s, ref) | last_change: 0})
 
   defp next_item_id, do: System.unique_integer([:positive, :monotonic])

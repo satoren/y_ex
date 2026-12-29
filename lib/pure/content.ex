@@ -230,6 +230,9 @@ defmodule Yex.Pure.Content do
   @doc "UTF-16 length of a UTF-8 string."
   def len16(s), do: len16(s, 0)
 
+  defp len16(<<x::56, rest::binary>>, n) when (x &&& 0x80808080808080) == 0,
+    do: len16(rest, n + 7)
+
   defp len16(<<c, rest::binary>>, n) when c < 0x80, do: len16(rest, n + 1)
   defp len16(<<c, _, rest::binary>>, n) when c < 0xE0, do: len16(rest, n + 1)
   defp len16(<<c, _, _, rest::binary>>, n) when c < 0xF0, do: len16(rest, n + 1)
@@ -239,7 +242,11 @@ defmodule Yex.Pure.Content do
   @doc "A decoded string content and its length: `{content, len}`. One pass checks the UTF-8 and counts."
   def string_content(s), do: {{:string, s}, valid_len16(s, 0)}
 
-  # UTF-16 length of a valid UTF-8 string, throws otherwise (same rules as String.valid?/1)
+  # UTF-16 length of a valid UTF-8 string, throws otherwise (same rules as String.valid?/1).
+  # ASCII goes seven bytes at a time (what fits in a small integer).
+  defp valid_len16(<<x::56, rest::binary>>, n) when (x &&& 0x80808080808080) == 0,
+    do: valid_len16(rest, n + 7)
+
   defp valid_len16(<<c, rest::binary>>, n) when c < 0x80, do: valid_len16(rest, n + 1)
 
   defp valid_len16(<<c, c2, rest::binary>>, n)

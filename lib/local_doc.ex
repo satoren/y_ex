@@ -77,7 +77,7 @@ defmodule Yex.LocalDoc do
     XmlText
   }
 
-  alias Yex.Pure.{Decode, JsonPath, Ops, Snapshot, Store, Txn, Types, Undo, Update}
+  alias Yex.Pure.{Decode, Heap, JsonPath, Ops, Snapshot, Store, Txn, Types, Update}
   alias Yex.Pure.{UpdateV2, Weak}
 
   defstruct [:store]
@@ -316,7 +316,12 @@ defmodule Yex.LocalDoc do
   @spec as_prelim(t(), value()) :: prelim() | value()
   def as_prelim(%__MODULE__{} = doc, value), do: Yex.Pure.Prelim.of(doc, value)
 
-  @doc "Evaluates a JSONPath query, see `Yex.Doc.json_path/2`."
+  @doc """
+  Evaluates a JSONPath query, see `Yex.Doc.json_path/2`.
+
+  A `$` within the path starts again at the document. What follows it matches once here, and
+  in `Yex.Doc` once for each match of what precedes it.
+  """
   @spec json_path(t(), String.t()) :: {:ok, [term()]} | {:error, term()}
   def json_path(%__MODULE__{store: s}, path) do
     case JsonPath.parse(path) do
@@ -385,24 +390,29 @@ defmodule Yex.LocalDoc do
           {:ok, t()} | {:error, term()}
   def apply_update(%__MODULE__{} = doc, update, version \\ :v1, opts \\ []) do
     max_steps = max_steps!(Keyword.get(opts, :max_steps))
-    decode = if version == :v2, do: &UpdateV2.decode/1, else: &Update.decode/1
 
-    Decode.guard(update, fn ->
-      {:ok,
-       Ops.write(doc, fn s ->
-         Store.limited(%{s | txn: %{s.txn | local: false}}, max_steps, fn s ->
-           # a v1 sync message usually goes in as it is read
-           case if(version == :v2, do: :fallback, else: Update.apply_direct(s, update)) do
-             {:ok, s} ->
-               s
+    write = fn s ->
+      Store.limited(%{s | txn: %{s.txn | local: false}}, max_steps, &take_in(&1, update, version))
+    end
 
-             :fallback ->
-               {structs, ds, _rest} = Weak.check_update!(decode.(update))
-               Update.apply(s, structs, ds)
-           end
-         end)
-       end)}
+    Heap.with_room(update, fn ->
+      Decode.guard(update, fn -> {:ok, Ops.write(doc, write)} end)
     end)
+  end
+
+  # a v1 update usually goes in as it is read
+  defp take_in(s, update, :v1) do
+    case Update.apply_direct(s, update) do
+      {:ok, s} -> s
+      :fallback -> apply_decoded(s, Update.decode(update))
+    end
+  end
+
+  defp take_in(s, update, :v2), do: apply_decoded(s, UpdateV2.decode(update))
+
+  defp apply_decoded(s, decoded) do
+    {structs, ds, _rest} = Weak.check_update!(decoded)
+    Update.apply(s, structs, ds)
   end
 
   @doc false
@@ -492,16 +502,9 @@ defmodule Yex.LocalDoc do
   def encode_state_from_snapshot(%__MODULE__{store: s}, at, version \\ :v1) do
     snapshot = LocalSnapshot.read(at)
 
-    cond do
-      not s.skip_gc ->
-        Decode.error("Cannot execute this operation when document garbage collection is set")
-
-      version == :v1 ->
-        {:ok, Snapshot.encode_state_v1(s, snapshot)}
-
-      true ->
-        {:ok, UpdateV2.from_v1(Snapshot.encode_state_v1(s, snapshot))}
-    end
+    if s.skip_gc,
+      do: {:ok, Snapshot.encode_state(s, snapshot, version)},
+      else: Decode.error("Cannot execute this operation when document garbage collection is set")
   end
 
   # ------------------------------------------------------------------ sticky index
@@ -606,95 +609,4 @@ defmodule Yex.LocalDoc do
     {performed, s} = Yex.Pure.Revert.revert(current.store, old.store, new.store, origin)
     {%{current | store: s}, performed}
   end
-
-  @doc false
-  # Records the events of kind `sub.kind` in the store as they happen. The tests compare
-  # changes/3 and the rest with them.
-  def subscribe(%__MODULE__{store: s} = doc, sub) do
-    id = s.next_sub
-    {%{doc | store: %{s | subs: Elixir.Map.put(s.subs, id, sub), next_sub: id + 1}}, id}
-  end
-
-  # ------------------------------------------------------------------ undo
-  #
-  # An undo manager kept in the document, which works as that of Yjs: the tests compare
-  # Yex.LocalDoc.UndoHistory, the undo to use, with it.
-
-  @typep undo_manager :: %Yex.UndoManager{reference: reference(), doc: nil}
-
-  @doc false
-  @spec undo_manager(t(), shared_type(), Yex.UndoManager.Options.t()) ::
-          {t(), undo_manager()}
-  def undo_manager(%__MODULE__{} = doc, scope, opts \\ %Yex.UndoManager.Options{})
-      when is_shared_type(scope),
-      do: Ops.undo_manager(doc, scope, opts)
-
-  @doc false
-  @spec undo(t(), undo_manager()) :: {t(), boolean()}
-  def undo(doc, um), do: pop(doc, um, true)
-
-  @doc false
-  @spec redo(t(), undo_manager()) :: {t(), boolean()}
-  def redo(doc, um), do: pop(doc, um, false)
-
-  defp pop(%__MODULE__{store: s} = doc, um, undoing) do
-    check_no_transaction!(doc)
-    {changed, s} = Undo.pop(s, um, undoing)
-    {%{doc | store: s}, changed}
-  end
-
-  @doc false
-  @spec undo_stack_sizes(t(), undo_manager()) ::
-          %{undo: non_neg_integer(), redo: non_neg_integer()}
-  def undo_stack_sizes(%__MODULE__{store: s}, um) do
-    um = Undo.get(s, Undo.key(um))
-    %{undo: length(um.undo), redo: length(um.redo)}
-  end
-
-  @doc false
-  @spec undo_stop_capturing(t(), undo_manager()) :: t()
-  def undo_stop_capturing(doc, um), do: undo_state(doc, &Undo.stop_capturing(&1, Undo.key(um)))
-
-  @doc false
-  @spec undo_clear(t(), undo_manager()) :: t()
-  def undo_clear(doc, um) do
-    check_no_transaction!(doc)
-    undo_state(doc, &Undo.clear(&1, Undo.key(um)))
-  end
-
-  @doc false
-  @spec undo_expand_scope(t(), undo_manager(), shared_type()) :: t()
-  def undo_expand_scope(%__MODULE__{} = doc, um, scope) when is_shared_type(scope),
-    do: Ops.undo_expand_scope(doc, um, scope)
-
-  @doc false
-  @spec undo_include_origin(t(), undo_manager(), term()) :: t()
-  def undo_include_origin(doc, um, origin),
-    do: undo_state(doc, &Undo.include_origin(&1, Undo.key(um), origin))
-
-  @doc false
-  @spec undo_exclude_origin(t(), undo_manager(), term()) :: t()
-  def undo_exclude_origin(doc, um, origin),
-    do: undo_state(doc, &Undo.exclude_origin(&1, Undo.key(um), origin))
-
-  @doc false
-  @spec undo_get_meta(t(), undo_manager(), term()) :: {:ok, term()} | {:error, :not_found}
-  def undo_get_meta(%__MODULE__{store: s}, um, item_id) do
-    case Undo.find_item(s, Undo.key(um), item_id) do
-      nil -> {:error, :not_found}
-      item -> {:ok, item.meta}
-    end
-  end
-
-  @doc false
-  @spec undo_put_meta(t(), undo_manager(), term(), term()) ::
-          {:ok, t()} | {:error, :not_found}
-  def undo_put_meta(%__MODULE__{store: s} = doc, um, item_id, meta) do
-    case Undo.find_item(s, Undo.key(um), item_id) do
-      nil -> {:error, :not_found}
-      _ -> {:ok, undo_state(doc, &Undo.put_meta(&1, Undo.key(um), item_id, meta))}
-    end
-  end
-
-  defp undo_state(%__MODULE__{store: s} = doc, fun), do: %{doc | store: fun.(s)}
 end

@@ -36,6 +36,11 @@ the commit history.
 - `Yex.Text.as_prelim/1` and `Yex.XmlText.as_prelim/1` copy an embedded shared
   type as a prelim, so the result can be inserted; before, inserting it raised
   `:invalid_variant`. ([#396])
+- `Yex.LocalDoc.json_path/2` took exponential time and memory for a path with many `$` after
+  a `..` or `*`. What follows a `$` now matches once, not once for each way to it.
+- `Yex.LocalDoc.encode_state_as_update/3` with `:v2` lost binaries, `:undefined` and NaN in
+  embeds and in the values of formats while received updates waited for missing ones.
+- `Yex.LocalDoc.encode_state_from_snapshot/3` with `:v2` always lost these.
 - `Infinity`, `-Infinity` and `NaN`, which a Yjs client can store, read as `:inf`, `:"-inf"`
   and `:NaN`, and those atoms can be written. Before, reading one raised `ArgumentError`, and
   one in an event of `observe` or `observe_deep` aborted the VM. ([#406])

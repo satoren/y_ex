@@ -26,6 +26,7 @@ defmodule Yex.Pure.Store do
             pending: nil,
             pending_ds: nil,
             txn: nil,
+            # what records events, for the tests alone: Yex.LocalDocEvents (test/support) adds them
             subs: %{},
             next_sub: 1,
             # events of committed transactions, newest first: [{subscription, event, origin}].
@@ -664,6 +665,37 @@ defmodule Yex.Pure.Store do
 
   def extend_own(_s, _bid, _lid, _right, _content), do: nil
 
+  @doc """
+  extend_own/5 for the only struct of an update without deletions, as typing sends them: the
+  client goes on right after its last struct. `clock` is the client's state, and also where
+  the struct says that it starts and what follows its origin. Returns nil when it cannot be.
+  """
+  def extend_received(%{subs: subs, extra: extra} = s, c, clock, right, content)
+      when map_size(subs) == 0 and not is_map_key(extra, :undo) and
+             not is_map_key(extra, :no_extend) do
+    with {_, k} = lid <- find_start(s, {c, clock - 1}),
+         itm(
+           deleted: false,
+           content: lc,
+           redone: nil,
+           origin: origin,
+           parent: bid,
+           parent_sub: nil,
+           right: ^right,
+           right_origin: ^right
+         ) = l
+         when elem(lc, 0) in [:string, :any, :any_chunks] <- item(s, lid),
+         true <- Content.mergeable?(lc, content) and parent_alive?(s, bid) do
+      s = s |> clear_marks(bid) |> extend_struct(bid, l, content)
+      # (what took something in looks at the struct before it again, see try_merge_left/2)
+      if origin == {c, k - 1}, do: try_merge_left(s, lid), else: s
+    else
+      _ -> nil
+    end
+  end
+
+  def extend_received(_s, _c, _clock, _right, _content), do: nil
+
   # `content` goes onto the end of struct `l`, the last of its client
   defp extend_struct(s, bid, itm(id: {c, k} = id, len: len, ulen: ulen) = l, content) do
     plen = Content.len(content)
@@ -841,7 +873,8 @@ defmodule Yex.Pure.Store do
       else: {s, id}
   end
 
-  defp count_in(b, s, it) do
+  @doc "The branch with what the new struct adds to its lengths."
+  def count_in(b, s, it) do
     case len_add(s, it) do
       nil -> b
       {l, il} -> %{b | len: b.len + l, ilen: b.ilen + il}
@@ -1246,7 +1279,7 @@ defmodule Yex.Pure.Store do
         s
 
       b ->
-        s = walk_delete(s, b.start)
+        s = delete_list(s, bid, b.start)
         # (delete/2 leaves alone what is deleted already)
         s = Enum.reduce(branch(s, bid).map, s, fn {_k, iid}, s -> delete(s, iid) end)
 
@@ -1260,12 +1293,39 @@ defmodule Yex.Pure.Store do
   defp delete_content(s, itm(content: {:doc, _, _}, id: id)), do: Yex.Pure.Subdocs.delete(s, id)
   defp delete_content(s, _), do: s
 
-  defp walk_delete(s, nil), do: s
+  # everything in the list of a type that goes away
+  defp delete_list(s, _bid, nil), do: s
 
-  defp walk_delete(s, id) do
-    it = item(s, id)
-    s = if itm(it, :deleted), do: s, else: delete(s, id)
-    walk_delete(s, itm(item(s, id), :right))
+  defp delete_list(s, bid, start) do
+    {s, len, ilen} = walk_delete(clear_marks(s, bid), bid, start, 0, 0)
+
+    if len == 0 and ilen == 0,
+      do: s,
+      else: update_branch(s, bid, &%{&1 | len: &1.len - len, ilen: &1.ilen - ilen})
+  end
+
+  # `len` and `ilen`: what the type's lengths have to go down by, once for all of it
+  defp walk_delete(s, _bid, nil, len, ilen), do: {s, len, ilen}
+
+  defp walk_delete(s, bid, id, len, ilen) do
+    case item(s, id) do
+      itm(deleted: true, right: right) ->
+        walk_delete(s, bid, right, len, ilen)
+
+      itm(parent: ^bid, parent_sub: nil, len: l) = it ->
+        {len, ilen} =
+          if countable?(it),
+            do: {len + l, ilen + Yex.Pure.Text.index_len(s, it)},
+            else: {len, ilen}
+
+        s = delete_rest(s, it)
+        walk_delete(s, bid, itm(item(s, id), :right), len, ilen)
+
+      # (from a malformed update)
+      _ ->
+        s = delete(s, id)
+        walk_delete(s, bid, itm(item(s, id), :right), len, ilen)
+    end
   end
 
   # ---------------------------------------------------------------- transaction bookkeeping
@@ -1320,8 +1380,13 @@ defmodule Yex.Pure.Store do
 
   @doc "Sorts and merges ranges of a delete set map."
   def normalize_ds(ds) do
-    Map.new(ds, fn {c, ranges} -> {c, merge_ranges(ranges)} end)
+    if ds |> Map.values() |> all_normalized?(),
+      do: ds,
+      else: Map.new(ds, fn {c, ranges} -> {c, merge_ranges(ranges)} end)
   end
+
+  defp all_normalized?([]), do: true
+  defp all_normalized?([ranges | rest]), do: normalized?(ranges) and all_normalized?(rest)
 
   def merge_ranges(ranges) do
     if normalized?(ranges), do: ranges, else: do_merge_ranges(ranges)
@@ -1396,16 +1461,39 @@ defmodule Yex.Pure.Store do
     pend
     |> Enum.group_by(&elem(&1, 0), fn {_, k, l} -> {k, l} end)
     |> Enum.reduce(ds, fn {c, ranges}, acc ->
-      old = Map.get(acc, c, [])
+      ranges = merge_ranges(ranges)
 
-      merged =
-        if normalized?(old),
-          do: coalesce(:lists.merge(Enum.sort(ranges), old)),
-          else: merge_ranges(ranges ++ old)
-
-      Map.put(acc, c, merged)
+      case acc do
+        %{^c => old} -> %{acc | c => add_ranges(ranges, old)}
+        _ -> Map.put(acc, c, ranges)
+      end
     end)
   end
+
+  # merge_ranges/1 of two lists that are merged already. What comes after the last of the
+  # first list is shared with the second, which can be long.
+  defp add_ranges([], old), do: old
+  defp add_ranges(new, []), do: new
+
+  defp add_ranges([{k, l} = n | rest] = new, [{ok, ol} = o | old_rest] = old) do
+    cond do
+      ok + ol < k ->
+        [o | add_ranges(new, old_rest)]
+
+      k + l < ok ->
+        [n | add_ranges(rest, old)]
+
+      true ->
+        from = min(k, ok)
+        joined = {from, max(k + l, ok + ol) - from}
+        add_ranges(join_first(joined, rest), old_rest)
+    end
+  end
+
+  defp join_first({k, l}, [{k2, l2} | rest]) when k2 <= k + l,
+    do: join_first({k, max(l, k2 + l2 - k)}, rest)
+
+  defp join_first(range, rest), do: [range | rest]
 
   @doc """
   Folds the store's delete set without building it: for each client with deletions,
@@ -1548,9 +1636,10 @@ defmodule Yex.Pure.Store do
         it = item(s, sid)
 
         s =
-          if itm(it, :deleted) and itm(it, :content) != {:gc} and not itm(it, :keep),
-            do: gc_item(s, it, false),
-            else: s
+          if itm(it, :deleted) and itm(it, :content) not in [{:gc}, {:deleted}] and
+               not itm(it, :keep),
+             do: gc_item(s, it, false),
+             else: s
 
         next = k + itm(it, :len)
         if next < end_clock, do: gc_range(s, client, next, end_clock), else: s
@@ -1561,8 +1650,7 @@ defmodule Yex.Pure.Store do
   end
 
   def gc_item(s, it, parent_gcd) do
-    s = gc_content(s, it)
-    it = item(s, itm(it, :id))
+    {s, it} = gc_content(s, it)
 
     if parent_gcd do
       # (what was redone is in extra :redone: on the struct, the link would spread to the
@@ -1605,15 +1693,17 @@ defmodule Yex.Pure.Store do
 
     case branch(s, bid) do
       nil ->
-        s
+        {s, item(s, id)}
 
       b ->
         s = gc_chain(%{s | branches: Map.delete(s.branches, bid)}, b.start)
-        Enum.reduce(b.map, s, fn {_k, iid}, s -> gc_chain(s, iid, :left) end)
+        s = Enum.reduce(b.map, s, fn {_k, iid}, s -> gc_chain(s, iid, :left) end)
+        # (its neighbours in the list can have changed)
+        {s, item(s, id)}
     end
   end
 
-  defp gc_content(s, _), do: s
+  defp gc_content(s, it), do: {s, it}
 
   defp gc_chain(s, id, dir \\ :right)
   defp gc_chain(s, nil, _), do: s
@@ -1634,16 +1724,115 @@ defmodule Yex.Pure.Store do
             itm(it, :deleted) ->
               gc_item(s, it, true)
 
+            # (only a malformed update puts one that is still there into a type that is gone)
             true ->
-              gc_item(
-                note_deleted(s, elem(itm(it, :id), 0), elem(itm(it, :id), 1), itm(it, :len)),
-                itm(it, deleted: true),
-                true
-              )
+              {c, k} = itm(it, :id)
+              it = itm(it, deleted: true)
+              s |> put_item(it) |> note_deleted(c, k, itm(it, :len)) |> gc_item(it, true)
           end
 
         gc_chain(s, next, dir)
     end
+  end
+
+  @doc """
+  try_merge_left/2 for the structs of the client in `[k, stop)`, the first of which starts at
+  `k`. The oldest goes first, so that a long run grows at its end.
+  """
+  def merge_new(s, client, k, stop), do: merge_new(s, client, k, stop, nil)
+
+  # `prev`: the struct before the one at `k`, when that was one of these too. It can merge
+  # into the one before it no better for what it took in, so one look at each is enough.
+  defp merge_new(s, _client, k, stop, _prev) when k >= stop, do: s
+
+  defp merge_new(%{items: items} = s, client, k, stop, prev) do
+    itm(id: id, len: len, content: content, origin: o) = it = :erlang.map_get({client, k}, items)
+
+    # (as in try_merge_left/2)
+    candidate =
+      case o do
+        {^client, ok} when ok == k - 1 -> true
+        _ -> content == {:gc}
+      end
+
+    cond do
+      not candidate ->
+        merge_new(s, client, k + len, stop, it)
+
+      prev == nil ->
+        s = try_merge_left(s, id)
+        merge_new(s, client, k + len, stop, Map.get(s.items, id))
+
+      mergeable?(prev, it) ->
+        s = merge_right(s, prev, it)
+        merge_new(s, client, k + len, stop, item(s, itm(prev, :id)))
+
+      true ->
+        merge_new(s, client, k + len, stop, it)
+    end
+  end
+
+  @doc """
+  try_merge_left/2, the oldest first, for the structs of the client that hold clocks from
+  `from` on and start before `to` (`nil` = no bound).
+  """
+  def merge_between(s, client, from, to) do
+    case find_start(s, {client, from}) do
+      {_, k} ->
+        stop = get_state(s, client)
+        stop = if to, do: min(to, stop), else: stop
+        {ids, runs, gone} = collected_runs(s.items, client, k, stop, [], [], [])
+        ids |> :lists.reverse() |> merge_left_each(join_runs(s, client, runs, gone))
+
+      nil ->
+        s
+    end
+  end
+
+  defp merge_left_each([], s), do: s
+  defp merge_left_each([id | rest], s), do: merge_left_each(rest, try_merge_left(s, id))
+
+  # A deleted type leaves as many collected structs as there was in it, and these always
+  # merge: each run goes into its first struct at once. `runs` are those structs, `gone` the
+  # starts that they took in and `ids` (descending) the structs that are left.
+  defp collected_runs(_items, _c, k, stop, ids, runs, gone) when k >= stop,
+    do: {ids, runs, gone}
+
+  defp collected_runs(items, c, k, stop, ids, runs, gone) do
+    case :erlang.map_get({c, k}, items) do
+      itm(content: {:gc}, len: len) = it ->
+        case collected_run(items, c, k + len, stop, it, gone) do
+          {^it, next, gone} ->
+            collected_runs(items, c, next, stop, [{c, k} | ids], runs, gone)
+
+          {it, next, gone} ->
+            collected_runs(items, c, next, stop, [{c, k} | ids], [it | runs], gone)
+        end
+
+      itm(len: len) ->
+        collected_runs(items, c, k + len, stop, [{c, k} | ids], runs, gone)
+    end
+  end
+
+  defp collected_run(_items, _c, k, stop, left, gone) when k >= stop, do: {left, k, gone}
+
+  defp collected_run(items, c, k, stop, left, gone) do
+    case :erlang.map_get({c, k}, items) do
+      itm(content: {:gc}, len: len) = it ->
+        collected_run(items, c, k + len, stop, merged(left, it), [k | gone])
+
+      _ ->
+        {left, k, gone}
+    end
+  end
+
+  defp join_runs(s, _c, [], []), do: s
+
+  defp join_runs(s, c, runs, gone) do
+    items = Enum.reduce(gone, s.items, &Map.delete(&2, {c, &1}))
+    items = Enum.reduce(runs, items, fn itm(id: id) = it, items -> %{items | id => it} end)
+    index = %{s.index | c => ClockIndex.delete_all(:erlang.map_get(c, s.index), gone)}
+    %{s | items: items, index: index}
   end
 
   @doc "Try to merge struct at id with its left neighbours (in client order)."
@@ -1685,18 +1874,7 @@ defmodule Yex.Pure.Store do
 
   # `right` becomes part of `left`
   defp merge_right(s, itm(id: lid) = left, itm(id: id, right: rr, parent: parent) = right) do
-    lu = itm(left, :ulen)
-    ru = itm(right, :ulen)
-
-    merged =
-      itm(left,
-        len: itm(left, :len) + itm(right, :len),
-        content: Content.merge(itm(left, :content), itm(right, :content)),
-        ulen: if(lu && ru, do: lu + ru),
-        right: rr,
-        keep: itm(left, :keep) or itm(right, :keep)
-      )
-
+    merged = merged(left, right)
     s = s |> remove_struct(id) |> put_item(merged)
 
     s =
@@ -1706,6 +1884,19 @@ defmodule Yex.Pure.Store do
 
     key = itm(right, :parent_sub)
     if key != nil and parent != nil, do: move_entry(s, parent, key, id, lid), else: s
+  end
+
+  defp merged(left, right) do
+    lu = itm(left, :ulen)
+    ru = itm(right, :ulen)
+
+    itm(left,
+      len: itm(left, :len) + itm(right, :len),
+      content: Content.merge(itm(left, :content), itm(right, :content)),
+      ulen: if(lu && ru, do: lu + ru),
+      right: itm(right, :right),
+      keep: itm(left, :keep) or itm(right, :keep)
+    )
   end
 
   defp move_entry(s, parent, key, from, to) do

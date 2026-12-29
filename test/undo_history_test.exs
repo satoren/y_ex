@@ -2,7 +2,7 @@ defmodule Yex.UndoHistoryTest do
   # An UndoHistory fed the edits an undo manager tracks must undo and redo as it does,
   # with other users' edits coming in between.
   use ExUnit.Case, async: true
-  alias Yex.LocalDoc
+  alias Yex.{LocalDoc, LocalDocUndo}
   alias Yex.LocalDoc.UndoHistory
   doctest UndoHistory
 
@@ -121,7 +121,7 @@ defmodule Yex.UndoHistoryTest do
   end
 
   defp step(:undo, {{a, um}, {b, h}, other}) do
-    {a, did} = LocalDoc.undo(a, um)
+    {a, did} = LocalDocUndo.undo(a, um)
 
     case UndoHistory.undo(h, b) do
       {:ok, b, h} -> {{a, um}, {b, h}, other, did}
@@ -130,7 +130,7 @@ defmodule Yex.UndoHistoryTest do
   end
 
   defp step(:redo, {{a, um}, {b, h}, other}) do
-    {a, did} = LocalDoc.redo(a, um)
+    {a, did} = LocalDocUndo.redo(a, um)
 
     case UndoHistory.redo(h, b) do
       {:ok, b, h} -> {{a, um}, {b, h}, other, did}
@@ -139,7 +139,7 @@ defmodule Yex.UndoHistoryTest do
   end
 
   defp step(:stop, {{a, um}, {b, h}, other}),
-    do: {{LocalDoc.undo_stop_capturing(a, um), um}, {b, UndoHistory.stop_capturing(h)}, other}
+    do: {{LocalDocUndo.stop_capturing(a, um), um}, {b, UndoHistory.stop_capturing(h)}, other}
 
   test "a deleted nested type comes back with its content after the garbage collection" do
     doc = LocalDoc.Array.insert(LocalDoc.new(), @a, 0, %Yex.MapPrelim{map: %{"k" => "v"}})
@@ -254,8 +254,8 @@ defmodule Yex.UndoHistoryTest do
           end
 
         opts = %Yex.UndoManager.Options{tracked_origins: [:me], capture_timeout: unquote(timeout)}
-        {a, um} = LocalDoc.undo_manager(d1, @t, opts)
-        a = a |> LocalDoc.undo_expand_scope(um, @a) |> LocalDoc.undo_expand_scope(um, @m)
+        {a, um} = LocalDocUndo.new(d1, @t, opts)
+        a = a |> LocalDocUndo.expand_scope(um, @a) |> LocalDocUndo.expand_scope(um, @m)
         h = UndoHistory.new(scope: [@t, @a, @m], capture_timeout: unquote(timeout))
 
         Enum.reduce(1..40, {{a, um}, {d1, h}, d2}, fn i, world ->

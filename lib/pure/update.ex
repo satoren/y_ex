@@ -3,9 +3,10 @@ defmodule Yex.Pure.Update do
   # Yjs update format v1: decoding, encoding and integration.
   import Bitwise
   import Yex.Pure.Item
-  alias Yex.Pure.{Lib0, Content, Store}
+  alias Yex.Pure.{Bulk, Content, Lib0, Store, Weak}
   @compile {:inline, read_id: 1, gc_item?: 1, missing_id: 2, read_parent: 2}
-  @compile {:inline, left_of: 2, right_of: 2, put_own_id: 4, info: 4, flag: 2}
+  @compile {:inline, left_of: 2, right_of: 2, info: 4, flag: 2}
+  @compile {:inline, packed: 1, bits: 1, packed_id: 2, put_whole: 3, put_between: 6, put_id: 2}
 
   # ------------------------------------------------------------------ decoding
 
@@ -57,6 +58,29 @@ defmodule Yex.Pure.Update do
     end
   end
 
+  # The shape of typing: a string with an origin and/or a right origin. Its numbers are
+  # read in one go (see read_uints/3) instead of one {value, rest} at a time.
+  defp read_struct(info, r, client, clock) when (info &&& 0x1F) == 4 and (info &&& 0xC0) != 0 do
+    {origin, right_origin, slen, r} = read_ids_and_len(info &&& 0xC0, r)
+    if slen > byte_size(r), do: throw({:end_of_buffer, slen})
+
+    {str, r} = :erlang.split_binary(r, slen)
+    {content, len} = Content.string_content(str)
+
+    st = %{
+      kind: :item,
+      id: {client, clock},
+      len: len,
+      origin: origin,
+      right_origin: right_origin,
+      parent: nil,
+      parent_sub: nil,
+      content: content
+    }
+
+    {st, r}
+  end
+
   defp read_struct(info, r, client, clock) do
     case info &&& 0x1F do
       0 ->
@@ -89,22 +113,141 @@ defmodule Yex.Pure.Update do
     end
   end
 
+  defp read_ids_and_len(0xC0, r) do
+    {[len, rk, rc, k, c], r} = read_uints(r, 5, [])
+    {{Lib0.check_client!(c), k}, {Lib0.check_client!(rc), rk}, len, r}
+  end
+
+  defp read_ids_and_len(0x80, r) do
+    {[len, k, c], r} = read_uints(r, 3, [])
+    {{Lib0.check_client!(c), k}, nil, len, r}
+  end
+
+  defp read_ids_and_len(0x40, r) do
+    {[len, k, c], r} = read_uints(r, 3, [])
+    {nil, {Lib0.check_client!(c), k}, len, r}
+  end
+
+  @at_once 64
+
   @doc """
-  Applies a v1 update straight from its bytes, integrating each struct as it is read:
-  the usual sync message (one client, nothing pending, every struct ready to go in) needs no decoded update. Returns `{:ok, store}`, or `:fallback` when the update
-  needs the general path (`decode/1` then `apply/3`), which must then start again from
-  the store given here. Errors throw as in `decode/1`.
+  Applies a v1 update straight from its bytes, a few structs at a time: what is decoded is
+  garbage soon, and what is here already takes no room. Returns `{:ok, store}`, or `:fallback`
+  when the update needs the general path (`decode/1` then `apply/3`), which must then start
+  again from the store given here. Errors throw as in `decode/1`.
+
+  Does what apply/3 does when nothing waits: client by client, the highest first as updates
+  have them, and what cannot go in at once is left for the general loop at the end.
   """
-  def apply_direct(%Store{pending: nil, pending_ds: nil} = s, <<1, r::binary>>) do
+  def apply_direct(%Store{pending: nil, pending_ds: nil} = s, <<0, r::binary>>),
+    do: {:ok, direct_ds(s, r, [])}
+
+  # what most messages are: one struct
+  def apply_direct(%Store{pending: nil, pending_ds: nil} = s, <<1, 1, r::binary>>) do
+    {client, r} = Lib0.read_client(r)
+    {clock, r} = Lib0.read_var_uint(r)
+    state = Store.get_state(s, client)
+
+    case read_new(r, 1, client, clock, state, 1, []) do
+      {[], r, 0, _} -> {:ok, direct_ds(s, r, [])}
+      {[st], r, 0, _} -> {:ok, direct_struct(s, r, client, state, st)}
+      :fallback -> :fallback
+    end
+  end
+
+  def apply_direct(%Store{pending: nil, pending_ds: nil} = s, <<1, r::binary>>),
+    do: direct_one(s, r)
+
+  def apply_direct(%Store{pending: nil, pending_ds: nil} = s, bin) do
+    {n, r} = Lib0.read_var_uint(bin)
+    direct_clients(s, r, n, @at_once)
+  catch
+    # what is malformed is told first
+    {:plain, :too_many_steps} = reason ->
+      bin |> decode() |> Weak.check_update!()
+      throw(reason)
+  end
+
+  def apply_direct(_s, _bin), do: :fallback
+
+  # a keystroke has no deletions, and goes on after the one before
+  defp direct_struct(
+         s,
+         <<0, _::binary>> = r,
+         client,
+         state,
+         %{kind: :item, id: {_, state}, origin: {client, ok}, len: len} = st
+       )
+       when ok == state - 1 and len > 0 do
+    case Store.extend_received(s, client, state, st.right_origin, st.content) do
+      nil -> direct_general(s, r, client, st)
+      s -> s
+    end
+  end
+
+  defp direct_struct(s, r, client, _state, st), do: direct_general(s, r, client, st)
+
+  defp direct_general(s, r, client, st) do
+    case direct_loop(s, [st], -1) do
+      {s, [], _} -> direct_ds(s, r, [])
+      {s, left, _} -> direct_ds(s, r, [{client, left}])
+    end
+  end
+
+  defp direct_one(%Store{txn: %{steps_left: :infinity}} = s, r),
+    do: direct_clients(s, r, 1, @at_once)
+
+  # Of an update that costs too much and is malformed behind that, the cost is told: what is
+  # wrong with a struct read ahead does not count before the ones in front of it are in.
+  defp direct_one(s, r) do
+    case direct_clients(s, r, 1, @at_once) do
+      :fallback -> direct_clients(s, r, 1, 1)
+      done -> done
+    end
+  catch
+    :throw, {:plain, :too_many_steps} = reason -> throw(reason)
+    _, _ -> direct_clients(s, r, 1, 1)
+  end
+
+  # `at_once`: how many structs to read before they go in
+  defp direct_clients(s, r, n, at_once), do: direct_clients(s, r, n, at_once, :infinity, [])
+
+  # `rest`: what has to wait for others, by client
+  defp direct_clients(s, r, 0, _at_once, _last, rest), do: {:ok, direct_ds(s, r, rest)}
+
+  defp direct_clients(s, r, n, at_once, last, rest) do
     {num, r} = Lib0.read_var_uint(r)
     {client, r} = Lib0.read_client(r)
     {clock, r} = Lib0.read_var_uint(r)
 
-    case direct_structs(s, r, num, client, clock) do
-      {s, r} ->
-        case decode_ds(r) do
-          {ds, _rest} when ds == %{} -> {:ok, Store.forget_rows(s)}
-          {ds, _rest} -> {:ok, s |> general_apply(%{}, ds) |> Store.forget_rows()}
+    # (`:infinity` is more than any number)
+    case if(client < last,
+           do: direct_structs(s, r, num, at_once, client, clock, -1),
+           else: :fallback
+         ) do
+      {s, r, []} -> direct_clients(s, r, n - 1, at_once, client, rest)
+      {s, r, left} -> direct_clients(s, r, n - 1, at_once, client, [{client, left} | rest])
+      :fallback -> :fallback
+    end
+  end
+
+  defp direct_ds(s, r, rest) do
+    case decode_ds(r) do
+      {ds, _rest} when ds == %{} and rest == [] -> s
+      {ds, _rest} -> general_apply(s, Map.new(rest), ds)
+    end
+    |> Store.forget_rows()
+  end
+
+  # `{store, what follows the structs, those that cannot go in yet}`
+  defp direct_structs(s, r, 0, _at_once, _client, _clock, _prev), do: {s, r, []}
+
+  defp direct_structs(s, r, n, at_once, client, clock, prev) do
+    case read_new(r, n, client, clock, Store.get_state(s, client), at_once, []) do
+      {structs, r, n, clock} ->
+        case direct_loop(s, structs, prev) do
+          {s, [], prev} -> direct_structs(s, r, n, at_once, client, clock, prev)
+          {s, left, _} -> direct_left(s, left, read_new(r, n, client, clock, 0, :infinity, []))
         end
 
       :fallback ->
@@ -112,83 +255,31 @@ defmodule Yex.Pure.Update do
     end
   end
 
-  def apply_direct(_s, _bin), do: :fallback
+  defp direct_left(s, left, {structs, r, 0, _clock}), do: {s, r, left ++ structs}
+  defp direct_left(_s, _left, :fallback), do: :fallback
 
-  defp direct_structs(s, r, 0, _client, _clock), do: {s, r}
+  # read_structs/5 for `room` structs at most, without those that end before `state`: those
+  # are here. `{structs, what follows, how many that are, the clock there}`.
+  defp read_new(r, n, _client, clock, _state, room, acc) when n == 0 or room == 0,
+    do: {:lists.reverse(acc), r, n, clock}
 
-  # The shape of typing: a string with an origin and/or a right origin. Its numbers are
-  # read in one go (see read_uints/3) instead of one {value, rest} at a time.
-  defp direct_structs(s, <<info, r::binary>>, n, client, clock)
-       when (info &&& 0x1F) == 4 and (info &&& 0xC0) != 0 do
-    {nums, r} =
-      read_uints(
-        r,
-        if((info &&& 0x80) != 0, do: 3, else: 1) + if((info &&& 0x40) != 0, do: 2, else: 0),
-        []
-      )
-
-    [slen | ids] = nums
-
-    {origin, right_origin} =
-      case ids do
-        [rk, rc, ok, oc] -> {{oc, ok}, {rc, rk}}
-        [k, c] when (info &&& 0x80) != 0 -> {{c, k}, nil}
-        [k, c] -> {nil, {c, k}}
-      end
-
-    for {c, _} <- [origin, right_origin], do: Lib0.check_client!(c)
-
-    if slen > byte_size(r), do: throw({:end_of_buffer, slen})
-
-    {str, r} = :erlang.split_binary(r, slen)
-    {content, len} = Content.string_content(str)
-
-    st = %{
-      kind: :item,
-      id: {client, clock},
-      len: len,
-      origin: origin,
-      right_origin: right_origin,
-      parent: nil,
-      parent_sub: nil,
-      content: content
-    }
-
-    direct_struct(s, st, r, n, client, clock)
-  end
-
-  defp direct_structs(s, <<info, r::binary>>, n, client, clock) do
-    case read_struct(info, r, client, clock) do
-      {%{kind: :skip}, _} ->
-        :fallback
-
-      {%{content: {:type, :weak_link, _}}, _} ->
-        :fallback
-
-      {st, r} ->
-        direct_struct(s, st, r, n, client, clock)
-    end
-  end
-
-  defp direct_structs(_s, <<>>, _n, _c, _k), do: throw(:unexpected_end)
-
-  defp direct_struct(s, %{len: len} = st, r, n, client, clock) do
-    next = clock + len
-    if next > 0xFFFFFFFF, do: throw(:unexpected_value)
-
-    state =
-      case s.sv do
-        %{^client => state} -> state
-        _ -> 0
-      end
+  defp read_new(<<info, r::binary>>, n, client, clock, state, room, acc) do
+    {%{len: len} = st, r} = read_struct(info, r, client, clock)
+    next = Lib0.clock_end(clock, len)
 
     cond do
-      next <= state -> direct_structs(s, r, n - 1, client, next)
-      clock > state -> :fallback
-      missing(s, st) != nil -> :fallback
-      true -> direct_structs(integrate_struct(s, st, state - clock), r, n - 1, client, next)
+      weak_link?(st) -> :fallback
+      next <= state and st.kind != :skip -> read_new(r, n - 1, client, next, state, room, acc)
+      room == :infinity -> read_new(r, n - 1, client, next, state, room, [st | acc])
+      true -> read_new(r, n - 1, client, next, state, room - 1, [st | acc])
     end
   end
+
+  defp read_new(<<>>, _n, _client, _clock, _state, _room, _acc), do: throw(:unexpected_end)
+
+  # (these are checked before anything goes in, see Weak.check_update!/1)
+  defp weak_link?(%{content: {:type, :weak_link, _}}), do: true
+  defp weak_link?(_), do: false
 
   # `n` unsigned varints, last first
   defp read_uints(r, 0, acc), do: {acc, r}
@@ -223,46 +314,57 @@ defmodule Yex.Pure.Update do
 
   def decode_ds(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
+    decode_ds(rest, n, %{})
+  end
 
-    Enum.reduce(1..n//1, {%{}, rest}, fn _, {acc, r} ->
-      {client, r} = Lib0.read_client(r)
-      {m, r} = Lib0.read_var_uint(r)
+  defp decode_ds(r, 0, acc), do: {acc, r}
 
-      {ranges, r} =
-        Lib0.read_n(r, m, fn b ->
-          {k, b} = Lib0.read_var_uint(b)
-          {l, b} = Lib0.read_var_uint(b)
-          _ = Lib0.clock_end(k, l)
-          {{k, l}, b}
-        end)
+  defp decode_ds(r, n, acc) do
+    {client, r} = Lib0.read_client(r)
+    {m, r} = Lib0.read_var_uint(r)
 
-      ranges = Enum.filter(ranges, fn {_, l} -> l > 0 end)
-      if ranges == [], do: {acc, r}, else: {Map.update(acc, client, ranges, &(&1 ++ ranges)), r}
-    end)
+    case read_ranges(r, m, []) do
+      {[], r} -> decode_ds(r, n - 1, acc)
+      {ranges, r} -> decode_ds(r, n - 1, Map.update(acc, client, ranges, &(&1 ++ ranges)))
+    end
+  end
+
+  # (empty ones are left out)
+  defp read_ranges(r, 0, acc), do: {:lists.reverse(acc), r}
+
+  defp read_ranges(r, m, acc) do
+    {[l, k], r} = read_uints(r, 2, [])
+    _ = Lib0.clock_end(k, l)
+    read_ranges(r, m - 1, if(l > 0, do: [{k, l} | acc], else: acc))
   end
 
   def decode_sv(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
+    read_sv(rest, n, [])
+  end
 
-    {pairs, rest} =
-      Lib0.read_n(rest, n, fn b ->
-        {c, b} = Lib0.read_var_uint(b)
-        {k, b} = Lib0.read_var_uint(b)
-        {{c, k}, b}
-      end)
+  defp read_sv(r, 0, acc), do: {acc |> :lists.reverse() |> :maps.from_list(), r}
 
-    {Map.new(pairs), rest}
+  defp read_sv(r, n, acc) do
+    {[k, c], r} = read_uints(r, 2, [])
+    read_sv(r, n - 1, [{c, k} | acc])
   end
 
   # ------------------------------------------------------------------ encoding
 
   def encode_sv(sv) do
-    entries = sv |> Enum.filter(fn {_, k} -> k > 0 end) |> Enum.sort_by(fn {c, _} -> -c end)
+    {n, bytes} =
+      sv
+      |> Map.keys()
+      |> Enum.sort(:desc)
+      |> Enum.reduce({0, <<>>}, fn c, {n, acc} ->
+        case :erlang.map_get(c, sv) do
+          k when k > 0 -> {n + 1, put_id(acc, {c, k})}
+          _ -> {n, acc}
+        end
+      end)
 
-    IO.iodata_to_binary([
-      Lib0.var_uint(length(entries)),
-      Enum.map(entries, fn {c, k} -> [Lib0.var_uint(c), Lib0.var_uint(k)] end)
-    ])
+    <<put_uint(<<>>, n)::binary, bytes::binary>>
   end
 
   def encode_ds(ds) do
@@ -276,15 +378,13 @@ defmodule Yex.Pure.Update do
     [
       Lib0.var_uint(length(entries)),
       Enum.map(entries, fn {c, ranges} ->
-        [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), ranges_io(ranges, [])]
+        [Lib0.var_uint(c), Lib0.var_uint(length(ranges)), put_ranges(<<>>, ranges)]
       end)
     ]
   end
 
-  defp ranges_io([], acc), do: Enum.reverse(acc)
-
-  defp ranges_io([{k, l} | rest], acc),
-    do: ranges_io(rest, [Lib0.var_uint(l), Lib0.var_uint(k) | acc])
+  defp put_ranges(acc, []), do: acc
+  defp put_ranges(acc, [{k, l} | rest]), do: acc |> put_id({k, l}) |> put_ranges(rest)
 
   @doc """
   Encodes all structs newer than `remote_sv` plus the full delete set. What still waits
@@ -297,20 +397,28 @@ defmodule Yex.Pure.Update do
   def encode_state_as_update(%Store{} = s, remote_sv) do
     known = encode_state_as_update(%{s | pending: nil, pending_ds: nil}, remote_sv)
     {structs, ds, _} = decode(known)
+    {structs, ds} = add_waiting(s, remote_sv, structs, ds)
+    encode_decoded(structs, ds)
+  end
+
+  @doc """
+  Adds what still waits in `s` to the decoded `structs` and `ds`, which are those of its
+  integrated state newer than `remote_sv`.
+  """
+  def add_waiting(s, remote_sv, structs, ds) do
     # (a waiting struct can also cover clocks that the document has: those stay as they are)
     held = Map.merge(s.sv, remote_sv, fn _, a, b -> max(a, b) end)
     waiting = structs_after(s.pending || %{}, held)
-    {structs, ds} = merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
-    encode_decoded(structs, ds)
+    merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
   end
 
   @doc "Appends the store's delete set (v1) to `acc`, in one pass over it."
   def put_store_ds(acc, s) do
     entries =
-      Store.reduce_ds(s, fn _ -> <<>> end, fn bin, k, l -> bin |> put_uint(k) |> put_uint(l) end)
+      Store.reduce_ds(s, fn _ -> <<>> end, fn bin, k, l -> put_id(bin, {k, l}) end)
 
     Enum.reduce(entries, put_uint(acc, length(entries)), fn {c, n, bin}, acc ->
-      <<acc |> put_uint(c) |> put_uint(n)::binary, bin::binary>>
+      <<put_id(acc, {c, n})::binary, bin::binary>>
     end)
   end
 
@@ -321,44 +429,83 @@ defmodule Yex.Pure.Update do
   defp encode_specs(s, specs) do
     Enum.reduce(specs, put_uint(<<>>, length(specs)), fn {c, clock}, acc ->
       {n, bin} = walk_client(s, c, clock)
-      <<acc |> put_uint(n) |> put_uint(c) |> put_uint(clock)::binary, bin::binary>>
+      <<acc |> put_uint(n) |> put_id({c, clock})::binary, bin::binary>>
     end)
   end
 
   # The client's structs from `clock` on, written as they are found by stepping from one
   # to the next by clock (they tile the clocks). `{count, bytes}`.
-  defp walk_client(%{items: items} = s, c, clock) do
+  defp walk_client(s, c, clock) do
     {_, k} = id = Store.find_start(s, {c, clock})
-    itm(len: len) = it = :erlang.map_get(id, items)
-    first = put_item(<<>>, it, clock - k)
-    walk_items(items, c, put_uint(<<>>, c), k + len, Store.get_state(s, c), first, 1)
+    itm(len: len) = it = :erlang.map_get(id, s.items)
+    walk_structs(s, c, k + len, Store.get_state(s, c), put_item(<<>>, it, clock - k), 1)
   end
 
-  defp walk_items(_items, _c, _cb, k, stop, acc, n) when k >= stop, do: {n, acc}
+  # the ones that start in `[k, stop)`, after the `n` in `acc`
+  defp walk_structs(%{items: items}, c, k, stop, acc, n),
+    do: walk_items(items, {c, packed(c), bits(c)}, k, stop, acc, n)
 
-  defp walk_items(items, c, cb, k, stop, acc, n) do
+  defp walk_items(_items, _own, k, stop, acc, n) when k >= stop, do: {n, acc}
+
+  defp walk_items(items, {c, _, _} = own, k, stop, acc, n) do
     itm(len: len) = it = :erlang.map_get({c, k}, items)
-    walk_items(items, c, cb, k + len, stop, put_own_item(acc, it, c, cb), n + 1)
+    walk_items(items, own, k + len, stop, put_whole(acc, it, own), n + 1)
   end
 
-  defp put_own_id(acc, nil, _c, _cb), do: acc
-  defp put_own_id(acc, {c, k}, c, cb), do: put_uint(<<acc::binary, cb::binary>>, k)
-  defp put_own_id(acc, {oc, k}, _c, _cb), do: acc |> put_uint(oc) |> put_uint(k)
+  # An unsigned varint as one integer of so many bits. Every append to a binary costs the
+  # same whatever its size, so what is known of a struct goes in at once.
+  defp packed(n) when n < 0x80, do: n
+  defp packed(n) when n < 0x4000, do: (n &&& 0x7F) <<< 8 ||| n >>> 7 ||| 0x8000
 
-  # put_item/3 for a whole item, with the bytes of its own client id at hand: typing makes
-  # mostly strings whose origins are of the same client
-  defp put_own_item(
-         acc,
-         itm(origin: o, right_origin: ro, parent_sub: ps, content: {:string, str}),
-         c,
-         cb
-       )
-       when o != nil or ro != nil do
-    acc = <<acc::binary, info(4, o, ro, ps)>> |> put_own_id(o, c, cb) |> put_own_id(ro, c, cb)
-    <<put_uint(acc, byte_size(str))::binary, str::binary>>
+  defp packed(n) when n < 0x200000,
+    do: (n &&& 0x7F) <<< 16 ||| (n &&& 0x3F80) <<< 1 ||| n >>> 14 ||| 0x808000
+
+  defp packed(n) when n < 0x10000000 do
+    (n &&& 0x7F) <<< 24 ||| (n &&& 0x3F80) <<< 9 ||| (n &&& 0x1FC000) >>> 6 ||| n >>> 21 |||
+      0x80808000
   end
 
-  defp put_own_item(acc, it, _c, _cb), do: put_item(acc, it, 0)
+  # (the usual client id)
+  defp packed(n) when n < 0x800000000 do
+    (n &&& 0x7F) <<< 32 ||| (n &&& 0x3F80) <<< 17 ||| (n &&& 0x1FC000) <<< 2 |||
+      (n &&& 0xFE00000) >>> 13 ||| n >>> 28 ||| 0x8080808000
+  end
+
+  defp packed(n), do: packed(n >>> 7, (n &&& 0x7F) ||| 0x80)
+
+  defp packed(n, acc) when n < 0x80, do: acc <<< 8 ||| n
+  defp packed(n, acc), do: packed(n >>> 7, acc <<< 8 ||| (n &&& 0x7F) ||| 0x80)
+
+  defp bits(n) when n < 0x80, do: 8
+  defp bits(n) when n < 0x4000, do: 16
+  defp bits(n) when n < 0x200000, do: 24
+  defp bits(n) when n < 0x10000000, do: 32
+  defp bits(n) when n < 0x800000000, do: 40
+  defp bits(n), do: 40 + bits(n >>> 35)
+
+  # A whole struct. The bytes of its own client are at hand: typing makes mostly strings whose
+  # origins are of the same client.
+  defp put_whole(acc, itm(content: {:string, s}, origin: o, right_origin: ro) = it, own)
+       when o != nil or ro != nil,
+       do: put_between(acc, 4, it, own, byte_size(s), s)
+
+  defp put_whole(acc, itm(content: {:deleted}, origin: o, right_origin: ro, len: len) = it, own)
+       when o != nil or ro != nil,
+       do: put_between(acc, 1, it, own, len, <<>>)
+
+  defp put_whole(acc, it, _own), do: put_item(acc, it, 0)
+
+  defp put_between(acc, ref, itm(origin: o, right_origin: ro, parent_sub: ps), own, n, bytes) do
+    {oc, ocs, ok, oks} = packed_id(o, own)
+    {rc, rcs, rk, rks} = packed_id(ro, own)
+
+    <<acc::binary, info(ref, o, ro, ps), oc::size(ocs), ok::size(oks), rc::size(rcs),
+      rk::size(rks), packed(n)::size(bits(n)), bytes::binary>>
+  end
+
+  defp packed_id(nil, _own), do: {0, 0, 0, 0}
+  defp packed_id({c, k}, {c, cv, cs}), do: {cv, cs, packed(k), bits(k)}
+  defp packed_id({c, k}, _own), do: {packed(c), bits(c), packed(k), bits(k)}
 
   defp put_item(acc, itm(content: {:gc}, len: len), off),
     do: put_uint(<<acc::binary, 0>>, len - off)
@@ -369,11 +516,7 @@ defmodule Yex.Pure.Update do
          itm(origin: o, right_origin: ro, parent_sub: ps, content: c, len: len) = it,
          0
        ) do
-    info =
-      (Content.ref(c) &&& 0x1F) ||| if(o, do: 0x80, else: 0) ||| if(ro, do: 0x40, else: 0) |||
-        if(ps, do: 0x20, else: 0)
-
-    acc = <<acc::binary, info>>
+    acc = <<acc::binary, info(Content.ref(c), o, ro, ps)>>
     acc = if o, do: put_id(acc, o), else: acc
     acc = if ro, do: put_id(acc, ro), else: acc
     acc = if o == nil and ro == nil, do: put_parent(acc, itm(it, :parent), ps), else: acc
@@ -383,48 +526,68 @@ defmodule Yex.Pure.Update do
   defp put_item(acc, it, off),
     do: <<acc::binary, IO.iodata_to_binary(write_item(nil, it, off))::binary>>
 
-  defp put_parent(acc, parent, ps) do
-    acc =
-      case parent do
-        {:root, name} -> put_str(<<acc::binary, 1>>, name)
-        {:item, pid} -> put_id(<<acc::binary, 0>>, pid)
-        {:id, pid} -> put_id(<<acc::binary, 0>>, pid)
-        # parent lost (e.g. through gc), but item still referenced
-        nil -> <<acc::binary, 1, 0>>
-      end
+  defp put_parent(acc, {:root, name}, nil), do: put_str(<<acc::binary, 1>>, name)
 
-    if ps, do: put_str(acc, ps), else: acc
+  defp put_parent(acc, {:root, name}, key),
+    do: <<put_str(<<acc::binary, 1>>, name)::binary, put_str(<<>>, key)::binary>>
+
+  # (`:item` or `:id`)
+  defp put_parent(acc, {_, {c, k}}, nil),
+    do: <<acc::binary, 0, packed(c)::size(bits(c)), packed(k)::size(bits(k))>>
+
+  defp put_parent(acc, {_, {c, k}}, key) do
+    n = byte_size(key)
+
+    <<acc::binary, 0, packed(c)::size(bits(c)), packed(k)::size(bits(k)),
+      packed(n)::size(bits(n)), key::binary>>
   end
+
+  # parent lost (e.g. through gc), but item still referenced
+  defp put_parent(acc, nil, nil), do: <<acc::binary, 1, 0>>
+  defp put_parent(acc, nil, key), do: put_str(<<acc::binary, 1, 0>>, key)
 
   defp put_content(acc, {:deleted}, len), do: put_uint(acc, len)
   defp put_content(acc, {:string, str}, _len), do: put_str(acc, str)
 
+  defp put_content(acc, {:any, values}, len),
+    do: Enum.reduce(values, put_uint(acc, len), &put_any(&2, &1))
+
   defp put_content(acc, c, _len),
     do: <<acc::binary, IO.iodata_to_binary(Content.encode(c))::binary>>
 
-  defp put_id(acc, {c, k}), do: acc |> put_uint(c) |> put_uint(k)
-  defp put_str(acc, str), do: <<put_uint(acc, byte_size(str))::binary, str::binary>>
+  # Lib0.any/1 at the end of a binary, for the values there are most of
+  defp put_any(acc, n) when is_integer(n) and n >= 0 and n < 64, do: <<acc::binary, 125, n>>
+  defp put_any(acc, true), do: <<acc::binary, 120>>
+  defp put_any(acc, false), do: <<acc::binary, 121>>
+  defp put_any(acc, nil), do: <<acc::binary, 126>>
+
+  defp put_any(acc, s) when is_binary(s) do
+    n = byte_size(s)
+    tag = if Lib0.valid_utf8?(s), do: 119, else: 116
+    <<acc::binary, tag, packed(n)::size(bits(n)), s::binary>>
+  end
+
+  defp put_any(acc, l) when is_list(l),
+    do: Enum.reduce(l, put_uint(<<acc::binary, 117>>, length(l)), &put_any(&2, &1))
+
+  defp put_any(acc, m) when is_map(m) and not is_struct(m) do
+    Enum.reduce(m, put_uint(<<acc::binary, 118>>, map_size(m)), fn {k, v}, acc ->
+      acc |> put_str(to_string(k)) |> put_any(v)
+    end)
+  end
+
+  defp put_any(acc, v), do: <<acc::binary, IO.iodata_to_binary(Lib0.any(v))::binary>>
+
+  defp put_id(acc, {c, k}),
+    do: <<acc::binary, packed(c)::size(bits(c)), packed(k)::size(bits(k))>>
+
+  defp put_str(acc, str) do
+    n = byte_size(str)
+    <<acc::binary, packed(n)::size(bits(n)), str::binary>>
+  end
 
   @doc false
-  def put_uint(acc, n) when n < 128, do: <<acc::binary, n>>
-  def put_uint(acc, n) when n < 0x4000, do: <<acc::binary, 1::1, n &&& 0x7F::7, n >>> 7>>
-
-  def put_uint(acc, n) when n < 0x200000,
-    do: <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, n >>> 14>>
-
-  def put_uint(acc, n) when n < 0x10000000,
-    do:
-      <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7,
-        n >>> 21>>
-
-  # client ids are often 32 bits or more
-  def put_uint(acc, n),
-    do:
-      put_uint(
-        <<acc::binary, 1::1, n &&& 0x7F::7, 1::1, n >>> 7 &&& 0x7F::7, 1::1, n >>> 14 &&& 0x7F::7,
-          1::1, n >>> 21 &&& 0x7F::7>>,
-        n >>> 28
-      )
+  def put_uint(acc, n), do: <<acc::binary, packed(n)::size(bits(n))>>
 
   @doc "The clients a peer at `remote_sv` needs, in output order: `[{client, from_clock}]`."
   def client_specs(s, remote_sv) do
@@ -490,7 +653,73 @@ defmodule Yex.Pure.Update do
 
   # only the clients the transaction touched can have structs past `before_state`: a server
   # document holds many clients, and a keystroke touches one
-  def encode_txn_update(s, before_state, ds, touched) do
+  def encode_txn_update(s, before_state, ds, touched)
+      when map_size(touched) == 1 and map_size(ds) <= 1 do
+    [c] = Map.keys(touched)
+    before = Map.get(before_state, c, 0)
+
+    case s.sv do
+      %{^c => state} when state > before ->
+        {_, k} = id = Store.find_start(s, {c, before})
+        itm(len: len) = it = :erlang.map_get(id, s.items)
+
+        s
+        |> put_txn_structs(c, before, state, it, before - k, k + len)
+        |> put_txn_ds(ds)
+
+      _ ->
+        put_txn_ds(<<0>>, ds)
+    end
+  end
+
+  def encode_txn_update(s, before_state, ds, touched),
+    do: encode_txn_specs(s, before_state, ds, touched)
+
+  # the usual: a client added a struct, or went on with one
+  defp put_txn_structs(_s, c, before, state, it, offset, state),
+    do:
+      put_one(
+        <<257::16, packed(c)::size(bits(c)), packed(before)::size(bits(before))>>,
+        it,
+        offset
+      )
+
+  defp put_txn_structs(s, c, before, state, it, offset, k) do
+    first = put_one(<<>>, it, offset)
+    {n, bytes} = walk_structs(s, c, k, state, first, 1)
+
+    <<1, packed(n)::size(bits(n)), packed(c)::size(bits(c)), packed(before)::size(bits(before)),
+      bytes::binary>>
+  end
+
+  # (normalized: the ranges as they are to be written)
+  defp put_txn_ds(acc, ds) when ds == %{}, do: <<acc::binary, 0>>
+
+  defp put_txn_ds(acc, ds) do
+    [{c, ranges}] = Map.to_list(ds)
+    n = length(ranges)
+    acc = <<acc::binary, 1, packed(c)::size(bits(c)), packed(n)::size(bits(n))>>
+    put_ranges(acc, ranges)
+  end
+
+  # a struct from `offset` on
+  defp put_one(acc, it, 0), do: put_item(acc, it, 0)
+
+  defp put_one(acc, itm(id: {c, k}, len: len, right_origin: ro, content: content) = it, offset)
+       when elem(content, 0) in [:string, :any, :any_chunks] do
+    {rc, rcs, rk, rks} = packed_id(ro, nil)
+    ok = k + offset - 1
+
+    acc =
+      <<acc::binary, info(Content.ref(content), c, ro, itm(it, :parent_sub)),
+        packed(c)::size(bits(c)), packed(ok)::size(bits(ok)), rc::size(rcs), rk::size(rks)>>
+
+    put_content(acc, Content.tail(content, offset, len), len - offset)
+  end
+
+  defp put_one(acc, it, offset), do: put_item(acc, it, offset)
+
+  defp encode_txn_specs(s, before_state, ds, touched) do
     changed =
       for {c, _} <- touched, newer?(before_state, c, Store.get_state(s, c)), do: c
 
@@ -566,8 +795,8 @@ defmodule Yex.Pure.Update do
       |> Enum.sort(:desc)
       |> Enum.reduce({s, []}, fn c, {s, rest} ->
         case direct_loop(s, Map.fetch!(structs_by_client, c), -1) do
-          {s, []} -> {s, rest}
-          {s, left} -> {s, [{c, left} | rest]}
+          {s, [], _} -> {s, rest}
+          {s, left, _} -> {s, [{c, left} | rest]}
         end
       end)
 
@@ -580,21 +809,38 @@ defmodule Yex.Pure.Update do
 
   defp take_in(%Store{} = s, structs_by_client, ds), do: general_apply(s, structs_by_client, ds)
 
-  defp direct_loop(s, [], _prev), do: {s, []}
+  # `prev`: the clock of the struct before. Also gives that of the last one.
+  defp direct_loop(s, q, prev) do
+    case Bulk.take(s, q) do
+      {s, q, last} -> direct_next(s, q, last)
+      nil -> direct_next(s, q, prev)
+    end
+  end
 
-  defp direct_loop(s, [%{kind: kind, id: {client, clock}, len: len} = st | rest] = q, prev)
+  defp direct_next(s, [], prev), do: {s, [], prev}
+
+  defp direct_next(s, [%{kind: kind, id: {client, clock}, len: len} = st | rest] = q, prev)
        when kind != :skip and clock > prev do
     state = Store.get_state(s, client)
 
     cond do
       clock + len <= state -> direct_loop(s, rest, clock)
-      clock > state -> {s, q}
-      missing(s, st) != nil -> {s, q}
+      clock > state -> {s, q, prev}
+      missing(s, st) != nil -> {s, q, prev}
       true -> direct_loop(integrate_struct(s, st, state - clock), rest, clock)
     end
   end
 
-  defp direct_loop(s, q, _prev), do: {s, q}
+  defp direct_next(s, q, prev), do: {s, q, prev}
+
+  # (deletions only)
+  defp general_apply(%Store{pending: nil, pending_ds: nil} = s, structs_by_client, ds)
+       when structs_by_client == %{} do
+    case apply_ds(s, ds) do
+      {s, unapplied} when unapplied == %{} -> s
+      {s, unapplied} -> %{s | pending_ds: unapplied}
+    end
+  end
 
   defp general_apply(%Store{} = s, structs_by_client, ds) do
     queues = Map.new(structs_by_client, fn {c, l} -> {c, in_order(l)} end)
@@ -744,9 +990,16 @@ defmodule Yex.Pure.Update do
 
   # What is left of a client's structs, and the id that the first of them waits for. After
   # a gap in the client's own structs that is nil: nothing in this update fills it.
-  defp process_queue(s, []), do: {s, [], nil}
+  defp process_queue(s, q) do
+    case Bulk.take(s, q) do
+      {s, q, _last} -> process_next(s, q)
+      nil -> process_next(s, q)
+    end
+  end
 
-  defp process_queue(s, [st | rest] = q) do
+  defp process_next(s, []), do: {s, [], nil}
+
+  defp process_next(s, [st | rest] = q) do
     {client, clock} = st.id
     state = Store.get_state(s, client)
 

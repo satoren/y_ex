@@ -167,10 +167,18 @@ defmodule Yex.Pure.Lib0 do
 
   def read_var_buf(bin), do: read_var_string(bin)
 
+  @doc "`String.valid?/1`, with ASCII seven bytes at a time (what fits in a small integer)."
+  def valid_utf8?(<<x::56, rest::binary>>) when (x &&& 0x80808080808080) == 0,
+    do: valid_utf8?(rest)
+
+  def valid_utf8?(<<c, rest::binary>>) when c < 0x80, do: valid_utf8?(rest)
+  def valid_utf8?(<<>>), do: true
+  def valid_utf8?(rest), do: String.valid?(rest)
+
   @doc "Like read_var_string/1 for what must be UTF-8, as text is for Yjs, which cannot read it otherwise."
   def read_text(bin) do
     {s, _rest} = read = read_var_string(bin)
-    if String.valid?(s), do: read, else: throw(:invalid_utf8)
+    if valid_utf8?(s), do: read, else: throw(:invalid_utf8)
   end
 
   def read_any(bin), do: read_any(bin, 0)

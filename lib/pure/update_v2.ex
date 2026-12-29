@@ -204,9 +204,17 @@ defmodule Yex.Pure.UpdateV2 do
     encode_decoded(clients, {:encoded, store_ds(s)}, true)
   end
 
-  # with something waiting for missing structs (see Update.encode_state_as_update/2)
-  def encode_state_as_update(%Store{} = s, remote_sv),
-    do: s |> Update.encode_state_as_update(remote_sv) |> from_v1()
+  # with something waiting for missing structs (see Update.encode_state_as_update/2). Not by
+  # way of v1, whose embeds and formats are JSON: that has no binaries, undefined or NaN.
+  def encode_state_as_update(%Store{} = s, remote_sv) do
+    structs =
+      Map.new(Update.client_specs(s, remote_sv), fn {c, clock} ->
+        {c, for({it, off} <- Store.client_entries_from(s, c, clock), do: item_struct(it, off))}
+      end)
+
+    {structs, ds} = Update.add_waiting(s, remote_sv, structs, Store.ds_from_store(s))
+    encode_decoded(structs, ds)
+  end
 
   # The store's delete set in one pass over it (see Store.reduce_ds/3).
   defp store_ds(s) do
