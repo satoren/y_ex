@@ -3,7 +3,7 @@ defmodule Yex.Pure.Snapshot do
   # Snapshots ({state vector, delete set}) in the yjs byte formats, and the store
   # operations that read a document through one.
 
-  alias Yex.Pure.{Lib0, Store, Update}
+  alias Yex.Pure.{Lib0, Store, Update, UpdateV2}
 
   def take(%Store{} = s), do: {s.sv, Store.ds_from_store(s)}
 
@@ -115,8 +115,18 @@ defmodule Yex.Pure.Snapshot do
     end
   end
 
-  @doc "yjs encodeStateFromSnapshot (v1). Returns the update bytes."
-  def encode_state_v1(%Store{} = s, {sv, ds}) do
+  @doc "yjs encodeStateFromSnapshot. Returns the update bytes."
+  def encode_state(%Store{} = s, {sv, ds}, version) do
+    clients = structs_at(s, sv)
+
+    case version do
+      :v1 -> encode_v1(clients, ds)
+      :v2 -> UpdateV2.encode_decoded(clients, ds, true)
+    end
+  end
+
+  # `{client, items}`, the highest client first, cut at the clocks of `sv`
+  defp structs_at(s, sv) do
     s = %{s | txn: nil}
 
     clients =
@@ -132,21 +142,21 @@ defmodule Yex.Pure.Snapshot do
         end
       end)
 
+    Enum.map(clients, fn {c, k} ->
+      ids = Store.client_structs(s, c) |> Enum.take_while(fn {_, ck} -> ck < k end)
+      {c, Enum.map(ids, &Store.item(s, &1))}
+    end)
+  end
+
+  # (a client's structs start at clock 0)
+  defp encode_v1(clients, ds) do
     structs =
-      Enum.map(clients, fn {c, k} ->
-        ids = Store.client_structs(s, c) |> Enum.take_while(fn {_, ck} -> ck < k end)
-
-        first =
-          case ids do
-            [{_, fk} | _] -> fk
-            [] -> 0
-          end
-
+      Enum.map(clients, fn {c, items} ->
         [
-          Lib0.var_uint(length(ids)),
+          Lib0.var_uint(length(items)),
           Lib0.var_uint(c),
-          Lib0.var_uint(first),
-          Enum.map(ids, fn id -> Update.write_item(s, Store.item(s, id), 0) end)
+          Lib0.var_uint(0),
+          Enum.map(items, &Update.write_item(nil, &1, 0))
         ]
       end)
 
