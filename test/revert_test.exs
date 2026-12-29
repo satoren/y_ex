@@ -2,7 +2,7 @@ defmodule Yex.RevertTest do
   # LocalDoc.revert(current, old, new) undoes the change from old to new in a later state:
   # what an undo manager that captured exactly that change gives.
   use ExUnit.Case, async: true
-  alias Yex.LocalDoc
+  alias Yex.{LocalDoc, LocalDocUndo}
 
   @t LocalDoc.text("t")
   @a LocalDoc.array("a")
@@ -121,8 +121,8 @@ defmodule Yex.RevertTest do
         d1 = sync(d1, d2)
 
         opts = %Yex.UndoManager.Options{tracked_origins: [:me], capture_timeout: 1_000_000}
-        {d1, um} = LocalDoc.undo_manager(d1, @t, opts)
-        d1 = d1 |> LocalDoc.undo_expand_scope(um, @a) |> LocalDoc.undo_expand_scope(um, @m)
+        {d1, um} = LocalDocUndo.new(d1, @t, opts)
+        d1 = d1 |> LocalDocUndo.expand_scope(um, @a) |> LocalDocUndo.expand_scope(um, @m)
 
         old = d1
         new = edits(d1, :me, :rand.uniform(3))
@@ -131,14 +131,14 @@ defmodule Yex.RevertTest do
         current =
           new |> sync(edits(d2, :other, :rand.uniform(3))) |> edits(:other, :rand.uniform(2) - 1)
 
-        {undone, u?} = LocalDoc.undo(current, um)
+        {undone, u?} = LocalDocUndo.undo(current, um)
         {reverted, r?} = LocalDoc.revert(current, old, new, :me)
         info = "seed #{seed}"
         assert state(reverted) == state(undone), info
         if u?, do: assert(r?, info)
 
         # reverting the revert is a redo
-        {redone, _} = LocalDoc.redo(undone, um)
+        {redone, _} = LocalDocUndo.redo(undone, um)
         {again, _} = LocalDoc.revert(reverted, current, reverted, :me)
         assert state(again) == state(redone), "redo " <> info
 

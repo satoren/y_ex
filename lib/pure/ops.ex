@@ -6,7 +6,7 @@ defmodule Yex.Pure.Ops do
 
   import Yex.Pure.Item
   alias Yex.LocalDoc
-  alias Yex.Pure.{Ref, Snapshot, Sticky, Store, Text, Txn, Types, Undo, Weak, Xml}
+  alias Yex.Pure.{Ref, Snapshot, Sticky, Store, Text, Txn, Types, Weak, Xml}
 
   # `fun` maps the store; it runs in the open transaction, or in one of its own
   def write(%LocalDoc{store: %{txn: nil} = s} = doc, fun),
@@ -469,29 +469,5 @@ defmodule Yex.Pure.Ops do
     index = if Types.index!(index) < 0, do: len + index, else: index
     length = min(Types.length!(length), len - index)
     if index < 0 or length <= 0, do: nil, else: {index, length}
-  end
-
-  # ------------------------------------------------------------------ undo
-
-  def undo_manager(%LocalDoc{store: s} = doc, scope, opts) do
-    LocalDoc.check_no_transaction!(doc)
-    check_undo_options!(opts)
-    um = %Yex.UndoManager{reference: make_ref()}
-    {s, bid} = open(s, scope)
-    {%{doc | store: Undo.new(s, um, bid, opts.capture_timeout, opts.tracked_origins || [])}, um}
-  end
-
-  def check_undo_options!(%{capture_timeout: timeout, tracked_origins: origins}) do
-    unless is_integer(timeout) and timeout >= 0,
-      do: raise(ArgumentError, "invalid value for :capture_timeout: #{inspect(timeout)}")
-
-    unless origins == nil or is_list(origins),
-      do: raise(ArgumentError, "invalid value for :tracked_origins: #{inspect(origins)}")
-  end
-
-  def undo_expand_scope(%LocalDoc{store: s} = doc, um, scope) do
-    LocalDoc.check_no_transaction!(doc)
-    {s, bid} = open(s, scope)
-    %{doc | store: Undo.expand_scope(s, Undo.key(um), bid)}
   end
 end
