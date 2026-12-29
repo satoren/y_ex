@@ -152,10 +152,25 @@ defmodule Yex.Pure.JsonPath do
   # ------------------------------------------------------------------ evaluation
 
   def eval(_s, []), do: []
-  def eval(s, tokens), do: run(s, List.to_tuple(tokens), 0, :root, false)
 
-  # (the document itself is no value, so a path that ends there has no match, as in yrs)
-  defp run(_s, toks, i, :root, _desc) when i == tuple_size(toks), do: []
+  # What follows a "$" matches the same, whatever led there. So each part is evaluated once,
+  # and matches once, if there is any way through those before it. (yrs matches once for each
+  # way, and their number can grow exponentially with the length of the path.)
+  def eval(s, tokens), do: eval(s, tokens, false)
+
+  defp eval(s, tokens, desc) do
+    {part, rest} = Enum.split_while(tokens, &(&1 != :root))
+    matches = run(s, List.to_tuple(part), 0, :root, desc)
+
+    case rest do
+      # (the document itself is no value, so a path that ends there has no match, as in yrs)
+      [] -> Enum.reject(matches, &(&1 == :root))
+      [:root | _] when matches == [] -> []
+      # a '..' also counts for the parts after it
+      [:root | rest] -> eval(s, rest, desc or :descend in part)
+    end
+  end
+
   defp run(_s, toks, i, cur, _desc) when i == tuple_size(toks), do: [cur]
 
   defp run(s, toks, i, cur, desc) do
@@ -177,7 +192,6 @@ defmodule Yex.Pure.JsonPath do
     end
   end
 
-  defp step(_s, :root, _cur), do: {:one, :root}
   defp step(_s, :current, cur), do: {:one, cur}
 
   defp step(s, {:member, k}, cur) do

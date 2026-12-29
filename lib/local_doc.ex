@@ -316,7 +316,12 @@ defmodule Yex.LocalDoc do
   @spec as_prelim(t(), value()) :: prelim() | value()
   def as_prelim(%__MODULE__{} = doc, value), do: Yex.Pure.Prelim.of(doc, value)
 
-  @doc "Evaluates a JSONPath query, see `Yex.Doc.json_path/2`."
+  @doc """
+  Evaluates a JSONPath query, see `Yex.Doc.json_path/2`.
+
+  A `$` within the path starts again at the document. What follows it matches once here, and
+  in `Yex.Doc` once for each match of what precedes it.
+  """
   @spec json_path(t(), String.t()) :: {:ok, [term()]} | {:error, term()}
   def json_path(%__MODULE__{store: s}, path) do
     case JsonPath.parse(path) do

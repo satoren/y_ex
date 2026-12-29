@@ -68,12 +68,7 @@ defmodule Fuzz.Codecs do
     end
   end
 
-  # (each `..` and `*` multiplies the matches: a path with many takes forever by design)
   defp json_path(data) do
-    if length(:binary.matches(data, ["..", "*"])) <= 4, do: eval_json_path(data)
-  end
-
-  defp eval_json_path(data) do
     case LocalDoc.json_path(doc(), data) do
       {:ok, list} when is_list(list) -> :ok
       {:error, {:invalid_json_path, message}} when is_binary(message) -> :ok

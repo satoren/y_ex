@@ -36,6 +36,8 @@ the commit history.
 - `Yex.Text.as_prelim/1` and `Yex.XmlText.as_prelim/1` copy an embedded shared
   type as a prelim, so the result can be inserted; before, inserting it raised
   `:invalid_variant`. ([#396])
+- `Yex.LocalDoc.json_path/2` took exponential time and memory for a path with many `$` after
+  a `..` or `*`. What follows a `$` now matches once, not once for each way to it.
 
 ## [0.15.0] - 2026-12-14
 
