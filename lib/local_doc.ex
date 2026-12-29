@@ -502,16 +502,9 @@ defmodule Yex.LocalDoc do
   def encode_state_from_snapshot(%__MODULE__{store: s}, at, version \\ :v1) do
     snapshot = LocalSnapshot.read(at)
 
-    cond do
-      not s.skip_gc ->
-        Decode.error("Cannot execute this operation when document garbage collection is set")
-
-      version == :v1 ->
-        {:ok, Snapshot.encode_state_v1(s, snapshot)}
-
-      true ->
-        {:ok, UpdateV2.from_v1(Snapshot.encode_state_v1(s, snapshot))}
-    end
+    if s.skip_gc,
+      do: {:ok, Snapshot.encode_state(s, snapshot, version)},
+      else: Decode.error("Cannot execute this operation when document garbage collection is set")
   end
 
   # ------------------------------------------------------------------ sticky index

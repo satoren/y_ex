@@ -40,6 +40,7 @@ the commit history.
   a `..` or `*`. What follows a `$` now matches once, not once for each way to it.
 - `Yex.LocalDoc.encode_state_as_update/3` with `:v2` lost binaries, `:undefined` and NaN in
   embeds and in the values of formats while received updates waited for missing ones.
+- `Yex.LocalDoc.encode_state_from_snapshot/3` with `:v2` always lost these.
 
 ## [0.15.0] - 2026-12-14
 

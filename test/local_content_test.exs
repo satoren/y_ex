@@ -143,4 +143,19 @@ defmodule Yex.LocalContentTest do
     assert Enum.count(delta, &(&1[:attributes] == %{"mark" => values})) == 3
     assert LocalDoc.Text.to_delta(copy, t) == delta
   end
+
+  test "a document at a snapshot, in v2, keeps the embeds and formats that v1 cannot hold" do
+    t = LocalDoc.text("t")
+    values = %{"bytes" => Yex.Buffer.from(<<0, 255>>), "none" => :undefined, "nan" => :nan}
+
+    old =
+      LocalDoc.new(client_id: 1, skip_gc: true)
+      |> LocalDoc.Text.insert_embed(t, 0, values)
+      |> LocalDoc.Text.insert(t, 1, "ab", %{"mark" => values})
+
+    new = LocalDoc.Text.insert(old, t, 3, "later")
+    {:ok, update} = LocalDoc.encode_state_from_snapshot(new, LocalDoc.snapshot(old), :v2)
+    {:ok, copy} = LocalDoc.apply_update(LocalDoc.new(), update, :v2)
+    assert LocalDoc.Text.to_delta(copy, t) == LocalDoc.Text.to_delta(old, t)
+  end
 end
