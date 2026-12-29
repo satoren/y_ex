@@ -115,4 +115,46 @@ defmodule Yex.LocalJsonPathTest do
       assert {path, LocalDoc.json_path(local, path)} == {path, expected}
     end
   end
+
+  test "a path that starts again at the root matches once", %{doc: doc, local: local} do
+    # (yrs matches once for each way to the "$")
+    assert {:ok, ["v", "v" | _]} = query(doc, "$.*$.m.k")
+
+    for path <- ["$.*$.m.k", "$..*$.m.k", "$.m$.m.k", "$@$.m.k"] do
+      assert {path, LocalDoc.json_path(local, path)} == {path, {:ok, ["v"]}}
+    end
+
+    for path <- ["$.none$.m.k", "$.*$.none$.m.k", "$.*$", "$..none$.m.k"] do
+      assert {path, query(doc, path)} == {path, {:ok, []}}
+      assert {path, query(local, path)} == {path, {:ok, []}}
+    end
+
+    # still inside the ".." after it
+    assert {:ok, [q, q | _]} = query(doc, "$..$q")
+    assert LocalDoc.json_path(local, "$..$q") == {:ok, [q]}
+  end
+
+  test "a path that starts again many times does not take forever", %{local: local} do
+    paths = [
+      {".." <> String.duplicate("$k", 200), ["v"]},
+      {String.duplicate("$..*", 200) <> "$.m.k", ["v"]},
+      {"..*$*$*$" <> String.duplicate("$k", 23) <> "$", []},
+      {"$.nested" <> String.duplicate("['z','z']", 30) <> "$.m.k", ["v"]},
+      {"$.nested" <> String.duplicate("['z','z']", 30) <> ".none$.m.k", []}
+    ]
+
+    nested = Enum.reduce(1..30, 1, fn _, inner -> %{"z" => inner} end)
+    local = LocalDoc.Map.set(local, LocalDoc.map("nested"), "z", nested)
+
+    task =
+      Task.async(fn ->
+        Process.flag(:max_heap_size, %{size: 30_000_000, kill: true, error_logger: false})
+        for {path, _} <- paths, do: LocalDoc.json_path(local, path)
+      end)
+
+    Process.unlink(task.pid)
+    result = Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill)
+    assert {:ok, results} = result
+    assert results == for({_, expected} <- paths, do: {:ok, expected})
+  end
 end
