@@ -2,10 +2,12 @@ defmodule Yex.LocalDocUndo do
   @moduledoc false
   # An undo manager kept in a Yex.LocalDoc, which works as that of Yjs: the tests compare
   # Yex.LocalDoc.UndoHistory, the undo to use, and LocalDoc.revert/3 with it.
+  import Yex.LocalDoc, only: [is_shared_type: 1]
   alias Yex.LocalDoc
   alias Yex.Pure.{Ops, Undo}
 
-  def new(%LocalDoc{store: s} = doc, scope, opts \\ %Yex.UndoManager.Options{}) do
+  def new(%LocalDoc{store: s} = doc, scope, opts \\ %Yex.UndoManager.Options{})
+      when is_shared_type(scope) do
     LocalDoc.check_no_transaction!(doc)
     check_options!(opts)
     um = %Yex.UndoManager{reference: make_ref()}
@@ -42,7 +44,7 @@ defmodule Yex.LocalDocUndo do
     update(doc, &Undo.clear(&1, Undo.key(um)))
   end
 
-  def expand_scope(%LocalDoc{store: s} = doc, um, scope) do
+  def expand_scope(%LocalDoc{store: s} = doc, um, scope) when is_shared_type(scope) do
     LocalDoc.check_no_transaction!(doc)
     {s, bid} = Ops.open(s, scope)
     %{doc | store: Undo.expand_scope(s, Undo.key(um), bid)}
