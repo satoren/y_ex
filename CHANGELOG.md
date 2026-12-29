@@ -38,6 +38,8 @@ the commit history.
   `:invalid_variant`. ([#396])
 - `Yex.LocalDoc.json_path/2` took exponential time and memory for a path with many `$` after
   a `..` or `*`. What follows a `$` now matches once, not once for each way to it.
+- `Yex.LocalDoc.encode_state_as_update/3` with `:v2` lost binaries, `:undefined` and NaN in
+  embeds and in the values of formats while received updates waited for missing ones.
 
 ## [0.15.0] - 2026-12-14
 

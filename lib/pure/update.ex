@@ -397,11 +397,19 @@ defmodule Yex.Pure.Update do
   def encode_state_as_update(%Store{} = s, remote_sv) do
     known = encode_state_as_update(%{s | pending: nil, pending_ds: nil}, remote_sv)
     {structs, ds, _} = decode(known)
+    {structs, ds} = add_waiting(s, remote_sv, structs, ds)
+    encode_decoded(structs, ds)
+  end
+
+  @doc """
+  Adds what still waits in `s` to the decoded `structs` and `ds`, which are those of its
+  integrated state newer than `remote_sv`.
+  """
+  def add_waiting(s, remote_sv, structs, ds) do
     # (a waiting struct can also cover clocks that the document has: those stay as they are)
     held = Map.merge(s.sv, remote_sv, fn _, a, b -> max(a, b) end)
     waiting = structs_after(s.pending || %{}, held)
-    {structs, ds} = merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
-    encode_decoded(structs, ds)
+    merge_decoded([{structs, ds}, {waiting, s.pending_ds || %{}}])
   end
 
   @doc "Appends the store's delete set (v1) to `acc`, in one pass over it."
