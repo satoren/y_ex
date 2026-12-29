@@ -77,7 +77,7 @@ defmodule Yex.LocalDoc do
     XmlText
   }
 
-  alias Yex.Pure.{Decode, JsonPath, Ops, Snapshot, Store, Txn, Types, Undo, Update}
+  alias Yex.Pure.{Decode, Heap, JsonPath, Ops, Snapshot, Store, Txn, Types, Undo, Update}
   alias Yex.Pure.{UpdateV2, Weak}
 
   defstruct [:store]
@@ -385,24 +385,29 @@ defmodule Yex.LocalDoc do
           {:ok, t()} | {:error, term()}
   def apply_update(%__MODULE__{} = doc, update, version \\ :v1, opts \\ []) do
     max_steps = max_steps!(Keyword.get(opts, :max_steps))
-    decode = if version == :v2, do: &UpdateV2.decode/1, else: &Update.decode/1
 
-    Decode.guard(update, fn ->
-      {:ok,
-       Ops.write(doc, fn s ->
-         Store.limited(%{s | txn: %{s.txn | local: false}}, max_steps, fn s ->
-           # a v1 sync message usually goes in as it is read
-           case if(version == :v2, do: :fallback, else: Update.apply_direct(s, update)) do
-             {:ok, s} ->
-               s
+    write = fn s ->
+      Store.limited(%{s | txn: %{s.txn | local: false}}, max_steps, &take_in(&1, update, version))
+    end
 
-             :fallback ->
-               {structs, ds, _rest} = Weak.check_update!(decode.(update))
-               Update.apply(s, structs, ds)
-           end
-         end)
-       end)}
+    Heap.with_room(update, fn ->
+      Decode.guard(update, fn -> {:ok, Ops.write(doc, write)} end)
     end)
+  end
+
+  # a v1 update usually goes in as it is read
+  defp take_in(s, update, :v1) do
+    case Update.apply_direct(s, update) do
+      {:ok, s} -> s
+      :fallback -> apply_decoded(s, Update.decode(update))
+    end
+  end
+
+  defp take_in(s, update, :v2), do: apply_decoded(s, UpdateV2.decode(update))
+
+  defp apply_decoded(s, decoded) do
+    {structs, ds, _rest} = Weak.check_update!(decoded)
+    Update.apply(s, structs, ds)
   end
 
   @doc false

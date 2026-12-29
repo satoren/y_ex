@@ -30,6 +30,24 @@ defmodule Yex.Pure.ClockIndex do
     end
   end
 
+  @doc "Adds starts past all that it has, the largest first."
+  def append(idx, starts), do: starts |> :lists.reverse() |> append_up(idx)
+
+  defp append_up([], idx), do: idx
+
+  defp append_up([k | rest], {tree, buckets}) do
+    b = k >>> @shift
+    {list, rest} = same_bucket(rest, (b + 1) <<< @shift, [k])
+
+    case buckets do
+      %{^b => old} -> append_up(rest, {tree, %{buckets | b => list ++ old}})
+      _ -> append_up(rest, {:gb_trees.insert(-b, true, tree), Map.put(buckets, b, list)})
+    end
+  end
+
+  defp same_bucket([k | rest], stop, list) when k < stop, do: same_bucket(rest, stop, [k | list])
+  defp same_bucket(rest, _stop, list), do: {list, rest}
+
   defp insert_desc([h | _] = l, k) when k > h, do: [k | l]
   defp insert_desc([k | _] = l, k), do: l
   defp insert_desc([h | t], k), do: [h | insert_desc(t, k)]
@@ -49,6 +67,31 @@ defmodule Yex.Pure.ClockIndex do
         idx
     end
   end
+
+  @doc "delete/2 for many starts, the largest first."
+  def delete_all(idx, []), do: idx
+
+  def delete_all({tree, buckets} = idx, [k | _] = starts) do
+    b = k >>> @shift
+    {gone, rest} = Enum.split_while(starts, &(&1 >>> @shift == b))
+
+    case buckets do
+      %{^b => list} ->
+        case without(list, gone) do
+          [] -> delete_all({:gb_trees.delete_any(-b, tree), Map.delete(buckets, b)}, rest)
+          left -> delete_all({tree, %{buckets | b => left}}, rest)
+        end
+
+      _ ->
+        delete_all(idx, rest)
+    end
+  end
+
+  # (both descending)
+  defp without([k | list], [k | gone]), do: without(list, gone)
+  defp without([h | list], [k | _] = gone) when h > k, do: [h | without(list, gone)]
+  defp without(list, [_ | gone]), do: without(list, gone)
+  defp without(list, []), do: list
 
   @doc "Largest start <= k, or nil."
   def floor({tree, buckets}, k) do
