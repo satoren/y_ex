@@ -98,10 +98,16 @@ defmodule Yex.LocalContentTest do
     assert yrs_list(LocalDoc.encode_state_as_update!(doc)) == values
   end
 
+  # values that JSON has not (NaN as it is read, whatever atom stands for it)
+  defp beyond_json do
+    {nan, <<>>} = Yex.Pure.Lib0.read_any(<<123, 0x7FF8000000000000::64>>)
+    %{"bytes" => Yex.Buffer.from(<<0, 255>>), "none" => :undefined, "nan" => nan}
+  end
+
   test "v2 keeps the embeds and formats that v1 cannot hold while something waits" do
     # (v1 writes both as JSON)
     t = LocalDoc.text("t")
-    values = %{"bytes" => Yex.Buffer.from(<<0, 255>>), "none" => :undefined, "nan" => :nan}
+    values = beyond_json()
 
     write = fn doc, index ->
       doc
@@ -146,7 +152,7 @@ defmodule Yex.LocalContentTest do
 
   test "a document at a snapshot, in v2, keeps the embeds and formats that v1 cannot hold" do
     t = LocalDoc.text("t")
-    values = %{"bytes" => Yex.Buffer.from(<<0, 255>>), "none" => :undefined, "nan" => :nan}
+    values = beyond_json()
 
     old =
       LocalDoc.new(client_id: 1, skip_gc: true)
