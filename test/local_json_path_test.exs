@@ -138,8 +138,13 @@ defmodule Yex.LocalJsonPathTest do
     paths = [
       {".." <> String.duplicate("$k", 200), ["v"]},
       {String.duplicate("$..*", 200) <> "$.m.k", ["v"]},
-      {"..*$*$*$" <> String.duplicate("$k", 23) <> "$", []}
+      {"..*$*$*$" <> String.duplicate("$k", 23) <> "$", []},
+      {"$.nested" <> String.duplicate("['z','z']", 30) <> "$.m.k", ["v"]},
+      {"$.nested" <> String.duplicate("['z','z']", 30) <> ".none$.m.k", []}
     ]
+
+    nested = Enum.reduce(1..30, 1, fn _, inner -> %{"z" => inner} end)
+    local = LocalDoc.Map.set(local, LocalDoc.map("nested"), "z", nested)
 
     task =
       Task.async(fn ->

@@ -160,14 +160,38 @@ defmodule Yex.Pure.JsonPath do
 
   defp eval(s, tokens, desc) do
     {part, rest} = Enum.split_while(tokens, &(&1 != :root))
-    matches = run(s, List.to_tuple(part), 0, :root, desc)
+    toks = List.to_tuple(part)
 
     case rest do
       # (the document itself is no value, so a path that ends there has no match, as in yrs)
-      [] -> Enum.reject(matches, &(&1 == :root))
-      [:root | _] when matches == [] -> []
-      # a '..' also counts for the parts after it
-      [:root | rest] -> eval(s, rest, desc or :descend in part)
+      [] ->
+        s |> run(toks, 0, :root, desc) |> Enum.reject(&(&1 == :root))
+
+      [:root | rest] ->
+        # a '..' also counts for the parts after it
+        if reaches_end?(s, toks, 0, :root, desc),
+          do: eval(s, rest, desc or :descend in part),
+          else: []
+    end
+  end
+
+  # Whether `run/5` has any match. A union can name the same value twice, which leads to
+  # nothing new.
+  defp reaches_end?(_s, toks, i, _cur, _desc) when i == tuple_size(toks), do: true
+
+  defp reaches_end?(s, toks, i, cur, desc) do
+    tok = elem(toks, i)
+
+    case step(s, tok, cur) do
+      {:one, v} ->
+        reaches_end?(s, toks, i + 1, v, desc)
+
+      {:many, vs} ->
+        vs = if match?({_, _}, tok), do: Enum.uniq(vs), else: vs
+        Enum.any?(vs, &reaches_end?(s, toks, i + 1, &1, desc or tok == :descend))
+
+      :none ->
+        desc and Enum.any?(children(s, cur) || [], &reaches_end?(s, toks, i, &1, desc))
     end
   end
 
