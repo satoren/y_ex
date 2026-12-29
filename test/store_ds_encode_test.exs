@@ -94,4 +94,24 @@ defmodule Yex.StoreDsEncodeTest do
       assert Store.ds_from_store(short.store) == Store.ds_from_walk(short.store)
     end
   end
+
+  # The second update names the struct {1, 2} as a neighbour that is another one here: its text
+  # ends up in the map's entries, still there when the map is collected.
+  test "a struct that is collected with a type it does not belong to counts as deleted" do
+    updates = [
+      <<1, 4, 1, 1, 7, 1, 1, 97, 1, 40, 0, 1, 0, 1, 113, 1, 125, 1, 4, 1, 1, 116, 6, 195, 169,
+        240, 159, 152, 128, 68, 1, 2, 2, 98, 99, 0>>,
+      <<1, 4, 1, 0, 7, 1, 1, 97, 1, 40, 0, 1, 0, 1, 113, 1, 125, 1, 4, 1, 1, 116, 6, 195, 169,
+        240, 159, 152, 128, 68, 1, 2, 2, 98, 99, 0>>,
+      <<0, 1, 1, 1, 0, 2>>
+    ]
+
+    doc =
+      Enum.reduce(updates, LocalDoc.new(client_id: 9), fn update, doc ->
+        {:ok, doc} = LocalDoc.apply_update(doc, update)
+        doc
+      end)
+
+    assert Store.ds_from_store(doc.store) == Store.ds_from_walk(doc.store)
+  end
 end

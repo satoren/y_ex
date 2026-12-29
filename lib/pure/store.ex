@@ -1723,9 +1723,11 @@ defmodule Yex.Pure.Store do
             itm(it, :deleted) ->
               gc_item(s, it, true)
 
+            # (only a malformed update puts one that is still there into a type that is gone)
             true ->
               {c, k} = itm(it, :id)
-              s |> note_deleted(c, k, itm(it, :len)) |> gc_item(it, true)
+              it = itm(it, deleted: true)
+              s |> put_item(it) |> note_deleted(c, k, itm(it, :len)) |> gc_item(it, true)
           end
 
         gc_chain(s, next, dir)
