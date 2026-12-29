@@ -118,7 +118,7 @@ defmodule Yex.LocalDocServer do
 
   alias Yex.{LocalAwareness, LocalDoc}
   alias Yex.LocalDocServer.State
-  alias Yex.Pure.{Protocol, Update}
+  alias Yex.Pure.{Heap, Protocol, Update}
 
   require Logger
 
@@ -387,8 +387,11 @@ defmodule Yex.LocalDocServer do
   @impl true
   def handle_cast({__MODULE__, :update, payload, origin}, state) do
     case Protocol.payload(payload) do
-      {:ok, update} -> state |> client_update(update, origin) |> noreply()
-      {:error, reason} -> state |> log_failure(reason, origin) |> noreply()
+      {:ok, update} ->
+        update |> Heap.with_room(fn -> client_update(state, update, origin) end) |> noreply()
+
+      {:error, reason} ->
+        state |> log_failure(reason, origin) |> noreply()
     end
   end
 
@@ -563,10 +566,15 @@ defmodule Yex.LocalDocServer do
   defp run_callback(state, _fun, nil, _origin), do: state
 
   defp run_callback(state, fun, arg, origin) do
-    queue = Process.get({__MODULE__, :queue})
-    Process.put({__MODULE__, :queue}, :queue.in({fun, arg, origin}, queue || :queue.new()))
+    case Process.get({__MODULE__, :queue}) do
+      nil ->
+        Process.put({__MODULE__, :queue}, :queue.new())
+        state |> call_back(fun, arg, origin) |> drain()
 
-    if queue, do: state, else: drain(state)
+      queue ->
+        Process.put({__MODULE__, :queue}, :queue.in({fun, arg, origin}, queue))
+        state
+    end
   end
 
   defp drain(state) do
