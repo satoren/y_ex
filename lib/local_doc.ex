@@ -107,10 +107,10 @@ defmodule Yex.LocalDoc do
 
   @typedoc """
   What reading an entry gives: a nested shared type as its struct, a sub document, or a
-  plain value. Integers are read as floats, as in JavaScript. Its `NaN`, `Infinity` and
-  `-Infinity`, which are no floats in Elixir, are `:nan`, `:infinity` and `:neg_infinity`,
-  to read and to write. (In an embed, a format or an awareness state they become nil, as in
-  JSON.)
+  plain value. Integers are read as floats, as in JavaScript. Its `Infinity`, `-Infinity` and
+  `NaN`, which are no floats in Elixir, are `:inf`, `:"-inf"` and `:NaN`, to read and to
+  write. (In an awareness state they become nil, as in JSON. So does one in an embed or a
+  format in an update in the v1 format.)
   """
   @type value ::
           shared_type()
@@ -118,9 +118,9 @@ defmodule Yex.LocalDoc do
           | nil
           | boolean()
           | :undefined
-          | :nan
-          | :infinity
-          | :neg_infinity
+          | :inf
+          | :"-inf"
+          | :NaN
           | number()
           | String.t()
           | Yex.Buffer.t()

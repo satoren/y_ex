@@ -55,9 +55,9 @@ defmodule Yex.Pure.Lib0 do
   end
 
   # numbers of JavaScript that no float of Erlang holds, written as lib0 does
-  def any(:nan), do: <<123, 0x7FF8000000000000::64>>
-  def any(:infinity), do: <<124, 0x7F800000::32>>
-  def any(:neg_infinity), do: <<124, 0xFF800000::32>>
+  def any(:NaN), do: <<123, 0x7FF8000000000000::64>>
+  def any(:inf), do: <<124, 0x7F800000::32>>
+  def any(:"-inf"), do: <<124, 0xFF800000::32>>
 
   def any(s) when is_binary(s) do
     if String.valid?(s), do: [<<119>>, var_string(s)], else: [<<116>>, var_buf(s)]
@@ -222,9 +222,9 @@ defmodule Yex.Pure.Lib0 do
   defp read_any(<<>>, _), do: throw({:end_of_buffer, 1})
   defp read_any(_, _), do: throw(:unexpected_value)
 
-  defp no_float(0, 0), do: :infinity
-  defp no_float(1, 0), do: :neg_infinity
-  defp no_float(_sign, _mantissa), do: :nan
+  defp no_float(0, 0), do: :inf
+  defp no_float(1, 0), do: :"-inf"
+  defp no_float(_sign, _mantissa), do: :NaN
 
   def read_n(bin, n, fun), do: read_n(bin, n, fun, [])
   defp read_n(bin, 0, _fun, acc), do: {Enum.reverse(acc), bin}

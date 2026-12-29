@@ -6,7 +6,7 @@ defmodule Yex.NonFiniteNumberTest do
   """
   use ExUnit.Case, async: true
 
-  alias Yex.{Array, Awareness, Doc, Map, SharedType, Text, XmlText}
+  alias Yex.{Array, Awareness, Doc, LocalDoc, Map, SharedType, Text, XmlText}
 
   # getMap('m').set('x', value)
   @map_values %{
@@ -193,6 +193,16 @@ defmodule Yex.NonFiniteNumberTest do
       for atom <- [:nan, :infinity, :neg_infinity] do
         assert_raise ErlangError, ~r/invalid_variant/, fn -> Map.set(map, "x", atom) end
       end
+    end
+  end
+
+  test "Yex.LocalDoc reads and writes the same values" do
+    for {value, hex} <- @map_values do
+      {:ok, local} = LocalDoc.apply_update(LocalDoc.new(), bin(hex))
+      assert {:ok, value} == LocalDoc.Map.fetch(local, LocalDoc.map("m"), "x")
+
+      written = LocalDoc.new(client_id: 7) |> LocalDoc.Map.set(LocalDoc.map("m"), "x", value)
+      assert bin(hex) == LocalDoc.encode_state_as_update!(written)
     end
   end
 

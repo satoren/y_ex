@@ -350,7 +350,7 @@ defmodule Yex.LocalDocEdgesTest do
 
   describe "XML" do
     test "values as their attributes and in their texts" do
-      values = [nil: "null", undefined: "undefined", nan: "NaN", infinity: "Infinity"]
+      values = [nil: "null", undefined: "undefined", NaN: "NaN", inf: "Infinity"]
       {doc, p} = XmlFragment.insert_and_get(doc(), @x, 0, XmlElementPrelim.empty("p"))
 
       for {value, string} <- values do

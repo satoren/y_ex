@@ -478,7 +478,7 @@ defmodule Yex.Pure.Content do
 
   defp to_json_term({:buffer, b}), do: :binary.bin_to_list(b)
   # (JSON has none of these)
-  defp to_json_term(v) when v in [:undefined, :nan, :infinity, :neg_infinity], do: nil
+  defp to_json_term(v) when v in [:undefined, :NaN, :inf, :"-inf"], do: nil
   defp to_json_term(l) when is_list(l), do: Enum.map(l, &to_json_term/1)
 
   defp to_json_term(m) when is_map(m),
