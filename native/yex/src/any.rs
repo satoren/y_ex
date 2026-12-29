@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::atoms;
 use crate::wrap::{make_list, make_map, NifStr, NifWrap};
 use rustler::dynamic::TermType;
 use rustler::types;
@@ -33,7 +34,10 @@ pub(crate) fn encode<'a>(env: Env<'a>, any: &Any) -> Term<'a> {
         Any::Null => types::atom::nil().to_term(env),
         Any::Undefined => types::atom::undefined().to_term(env),
         Any::Bool(b) => b.encode(env),
-        Any::Number(Number::Float(f)) => f.encode(env),
+        Any::Number(Number::Float(f)) if f.is_finite() => f.encode(env),
+        // `enif_make_double` cannot make these: it returns an invalid term, which aborts the VM
+        // when an observer sends it in a message.
+        Any::Number(Number::Float(f)) => non_finite_atom(*f).to_term(env),
         // Integers within the safe range are exposed as floats, matching how Yjs treats numbers.
         Any::Number(Number::Int(n))
             if (Number::I64_MIN_SAFE_INTEGER..=Number::I64_MAX_SAFE_INTEGER).contains(n) =>
@@ -45,6 +49,16 @@ pub(crate) fn encode<'a>(env: Env<'a>, any: &Any) -> Term<'a> {
         Any::Buffer(b) => encode_buffer(env, b),
         Any::Array(a) => encode_list(env, a),
         Any::Map(m) => encode_nested_map(env, m),
+    }
+}
+
+fn non_finite_atom(f: f64) -> types::atom::Atom {
+    if f.is_nan() {
+        atoms::nan()
+    } else if f > 0.0 {
+        atoms::inf()
+    } else {
+        atoms::neg_inf()
     }
 }
 
@@ -98,6 +112,15 @@ fn decode<'a>(term: Term<'a>) -> NifResult<Any> {
             }
             if atom == types::atom::undefined() {
                 return Ok(Any::Undefined);
+            }
+            if atom == atoms::inf() {
+                return Ok(Any::Number(Number::Float(f64::INFINITY)));
+            }
+            if atom == atoms::neg_inf() {
+                return Ok(Any::Number(Number::Float(f64::NEG_INFINITY)));
+            }
+            if atom == atoms::nan() {
+                return Ok(Any::Number(Number::Float(f64::NAN)));
             }
 
             Err(rustler::Error::BadArg)

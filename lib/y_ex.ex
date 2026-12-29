@@ -10,6 +10,11 @@ defmodule Yex do
   require Yex.Doc
   import Yex.Doc, only: [cur_txn: 1]
 
+  @typedoc """
+  A plain value. JavaScript's `Infinity`, `-Infinity` and `NaN`, which are no floats in
+  Elixir, are `:inf`, `:"-inf"` and `:NaN`, to read and to write. (In an awareness state they
+  become nil, as in JSON. So does one in an embed or a format in an update in the v1 format.)
+  """
   @type any_type ::
           binary
           | Yex.Buffer.t()
@@ -17,6 +22,9 @@ defmodule Yex do
           | list
           | integer
           | float
+          | :inf
+          | :"-inf"
+          | :NaN
           | boolean
           | nil
   @type input_type ::
