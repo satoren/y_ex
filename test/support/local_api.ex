@@ -6,7 +6,7 @@ defmodule Yex.LocalApi do
   #
   # `Yex.LocalApi.Text.insert(text, 0, "a")` is `Yex.LocalDoc.Text.insert(doc, type, 0, "a")`,
   # and so on: the types take the functions of their `Yex.LocalDoc` module.
-  alias Yex.{LocalDoc, LocalDocEvents}
+  alias Yex.{LocalDoc, LocalDocEvents, LocalDocUndo}
 
   defmodule Doc do
     @moduledoc false
@@ -178,13 +178,13 @@ defmodule Yex.LocalApi do
   def sticky_index_offset(doc, sticky), do: LocalDoc.sticky_index_offset(value(doc), sticky)
 
   def undo_manager(%{doc: doc, type: type}, opts),
-    do: change(doc, &LocalDoc.undo_manager(&1, type, opts))
+    do: change(doc, &LocalDocUndo.new(&1, type, opts))
 
-  @doc "Runs a `LocalDoc.undo_*` function, or undo or redo, on the manager."
+  @doc "Runs a function of `Yex.LocalDocUndo` on the manager."
   def undo(doc, fun, um, args \\ []) do
     args = Enum.map(args, &with(%{doc: %Doc{}, type: type} <- &1, do: type))
 
-    case apply(LocalDoc, fun, [value(doc), um | args]) do
+    case apply(LocalDocUndo, fun, [value(doc), um | args]) do
       %LocalDoc{} = new -> change(doc, fn _ -> new end)
       {%LocalDoc{} = new, result} -> change(doc, fn _ -> {new, result} end)
       result -> result

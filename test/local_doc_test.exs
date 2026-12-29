@@ -1,6 +1,6 @@
 defmodule Yex.LocalDocTest do
   use ExUnit.Case, async: true
-  alias Yex.LocalDoc
+  alias Yex.{LocalDoc, LocalDocUndo}
   alias Yex.LocalDocEvents, as: Events
   doctest LocalDoc
   doctest LocalDoc.Text
@@ -315,7 +315,7 @@ defmodule Yex.LocalDocTest do
 
   test "undo tracks its scope and origins" do
     opts = %Yex.UndoManager.Options{tracked_origins: [:me], capture_timeout: 0}
-    {doc, um} = LocalDoc.undo_manager(LocalDoc.new(), @t, opts)
+    {doc, um} = LocalDocUndo.new(LocalDoc.new(), @t, opts)
     {doc, _} = Events.observe_undo(doc, um, :undo)
 
     doc =
@@ -323,27 +323,27 @@ defmodule Yex.LocalDocTest do
       |> LocalDoc.transaction(:me, &LocalDoc.Text.insert(&1, @t, 0, "mine"))
       |> LocalDoc.transaction(:other, &LocalDoc.Text.insert(&1, @t, 0, "theirs "))
 
-    assert LocalDoc.undo_stack_sizes(doc, um) == %{undo: 1, redo: 0}
+    assert LocalDocUndo.stack_sizes(doc, um) == %{undo: 1, redo: 0}
 
     assert {doc, [{:undo, %Yex.UndoManager.StackItemEvent{type: :added, item: item}, :me}]} =
              Events.take_events(doc)
 
-    {:ok, doc} = LocalDoc.undo_put_meta(doc, um, item, :cursor)
-    assert LocalDoc.undo_get_meta(doc, um, item) == {:ok, :cursor}
-    assert LocalDoc.undo_get_meta(doc, um, -1) == {:error, :not_found}
+    {:ok, doc} = LocalDocUndo.put_meta(doc, um, item, :cursor)
+    assert LocalDocUndo.get_meta(doc, um, item) == {:ok, :cursor}
+    assert LocalDocUndo.get_meta(doc, um, -1) == {:error, :not_found}
 
-    {undone, true} = LocalDoc.undo(doc, um)
+    {undone, true} = LocalDocUndo.undo(doc, um)
     assert LocalDoc.Text.to_string(undone, @t) == "theirs "
-    assert {^undone, false} = LocalDoc.undo(undone, um)
-    {redone, true} = LocalDoc.redo(undone, um)
+    assert {^undone, false} = LocalDocUndo.undo(undone, um)
+    {redone, true} = LocalDocUndo.redo(undone, um)
     assert LocalDoc.Text.to_string(redone, @t) == "theirs mine"
 
     # the document is a value: the one before the undo is untouched
     assert LocalDoc.Text.to_string(doc, @t) == "theirs mine"
-    assert LocalDoc.undo_clear(doc, um) |> LocalDoc.undo_stack_sizes(um) == %{undo: 0, redo: 0}
+    assert LocalDocUndo.clear(doc, um) |> LocalDocUndo.stack_sizes(um) == %{undo: 0, redo: 0}
 
     assert_raise Yex.TransactionAcqError, fn ->
-      LocalDoc.transaction(doc, fn d -> d |> LocalDoc.undo(um) |> elem(0) end)
+      LocalDoc.transaction(doc, fn d -> d |> LocalDocUndo.undo(um) |> elem(0) end)
     end
   end
 

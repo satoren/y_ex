@@ -105,12 +105,12 @@ defmodule Yex.Scenario do
       case what do
         :undo -> LocalApi.undo(doc, :undo, um)
         :redo -> LocalApi.undo(doc, :redo, um)
-        :stop -> LocalApi.undo(doc, :undo_stop_capturing, um)
-        :clear -> LocalApi.undo(doc, :undo_clear, um)
+        :stop -> LocalApi.undo(doc, :stop_capturing, um)
+        :clear -> LocalApi.undo(doc, :clear, um)
       end
 
     {st, effects} = drain(st)
-    %{undo: undos, redo: redos} = LocalApi.undo(doc, :undo_stack_sizes, um)
+    %{undo: undos, redo: redos} = LocalApi.undo(doc, :stack_sizes, um)
     sizes = {undos, redos}
     {st, {:undo, plain(r), sizes, effects}}
   end
@@ -160,8 +160,8 @@ defmodule Yex.Scenario do
   defp undo_manager(doc, mode) do
     [first | others] = for name <- ["t", "a", "m"], do: root(doc, name, kind_of(name))
     um = LocalApi.undo_manager(first, %Yex.UndoManager.Options{capture_timeout: 0})
-    for s <- others, do: LocalApi.undo(doc, :undo_expand_scope, um, [s])
-    if mode == :tracked, do: LocalApi.undo(doc, :undo_include_origin, um, [:me])
+    for s <- others, do: LocalApi.undo(doc, :expand_scope, um, [s])
+    if mode == :tracked, do: LocalApi.undo(doc, :include_origin, um, [:me])
     um
   end
 
