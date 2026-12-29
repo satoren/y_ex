@@ -111,6 +111,10 @@ defmodule Yex.LocalDoc do
   `NaN`, which are no floats in Elixir, are `:inf`, `:"-inf"` and `:NaN`, to read and to
   write. (In an awareness state they become nil, as in JSON. So does one in an embed or a
   format in an update in the v1 format.)
+
+  These are atoms, so a JSON encoder writes them as the strings `"inf"`, `"-inf"` and `"NaN"`,
+  not as `null` as `JSON.stringify` does. Replace them before encoding. They also compare
+  greater than any number.
   """
   @type value ::
           shared_type()
@@ -292,7 +296,12 @@ defmodule Yex.LocalDoc do
   @spec alive?(t(), shared_type()) :: boolean()
   def alive?(%__MODULE__{} = doc, type) when is_shared_type(type), do: Ops.alive?(doc, type)
 
-  @doc "The content of the shared type, and of everything nested in it, as a JSON value."
+  @doc """
+  The content of the shared type, and of everything nested in it, as a JSON value.
+
+  `Infinity`, `-Infinity` and `NaN` are atoms here too, which a JSON encoder writes as
+  strings: see `t:value/0`.
+  """
   @spec to_json(t(), shared_type()) :: term()
   def to_json(%__MODULE__{} = doc, type) when is_shared_type(type), do: Ops.to_json(doc, type)
 

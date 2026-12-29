@@ -14,6 +14,10 @@ defmodule Yex do
   A plain value. JavaScript's `Infinity`, `-Infinity` and `NaN`, which are no floats in
   Elixir, are `:inf`, `:"-inf"` and `:NaN`, to read and to write. (In an awareness state they
   become nil, as in JSON. So does one in an embed or a format in an update in the v1 format.)
+
+  These are atoms, so a JSON encoder writes them as the strings `"inf"`, `"-inf"` and `"NaN"`,
+  not as `null` as `JSON.stringify` does. Replace them before encoding. They also compare
+  greater than any number.
   """
   @type any_type ::
           binary

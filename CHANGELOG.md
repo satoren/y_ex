@@ -43,7 +43,9 @@ the commit history.
 - `Yex.LocalDoc.encode_state_from_snapshot/3` with `:v2` always lost these.
 - `Infinity`, `-Infinity` and `NaN`, which a Yjs client can store, read as `:inf`, `:"-inf"`
   and `:NaN`, and those atoms can be written. Before, reading one raised `ArgumentError`, and
-  one in an event of `observe` or `observe_deep` aborted the VM. ([#406])
+  one in an event of `observe` or `observe_deep` aborted the VM.
+  A JSON encoder writes these atoms as the strings `"inf"`, `"-inf"` and `"NaN"`, not as
+  `null` as `JSON.stringify` does: replace them before encoding. ([#406])
 
 ## [0.15.0] - 2026-12-14
 
