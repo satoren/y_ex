@@ -4,7 +4,7 @@ defmodule Yex.BulkApplyTest do
   # with the same store.
   use ExUnit.Case, async: true
 
-  alias Yex.LocalDoc
+  alias Yex.{LocalDoc, LocalDocEvents}
   alias Yex.LocalDoc.{Array, Map, Text, XmlFragment}
   alias Yex.Pure.{ClockIndex, Store, Update}
 
@@ -76,7 +76,7 @@ defmodule Yex.BulkApplyTest do
 
   defp pair(opts) do
     doc = LocalDoc.new([client_id: 77, guid: "g"] ++ opts)
-    {single, _id} = LocalDoc.subscribe(doc, %{kind: :none})
+    {single, _id} = LocalDocEvents.subscribe(doc, %{kind: :none})
     {doc, single}
   end
 

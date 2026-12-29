@@ -471,12 +471,7 @@ defmodule Yex.Pure.Ops do
     if index < 0 or length <= 0, do: nil, else: {index, length}
   end
 
-  # ------------------------------------------------------------------ observing
-
-  def subscribe(doc, type, sub) do
-    {_, bid} = open(doc.store, type)
-    LocalDoc.subscribe(doc, Map.put(sub, :target, bid))
-  end
+  # ------------------------------------------------------------------ undo
 
   def undo_manager(%LocalDoc{store: s} = doc, scope, opts) do
     LocalDoc.check_no_transaction!(doc)

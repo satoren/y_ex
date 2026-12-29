@@ -26,6 +26,7 @@ defmodule Yex.Pure.Store do
             pending: nil,
             pending_ds: nil,
             txn: nil,
+            # what records events, for the tests alone: Yex.LocalDocEvents (test/support) adds them
             subs: %{},
             next_sub: 1,
             # events of committed transactions, newest first: [{subscription, event, origin}].

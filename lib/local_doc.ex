@@ -617,14 +617,6 @@ defmodule Yex.LocalDoc do
     {%{current | store: s}, performed}
   end
 
-  @doc false
-  # Records the events of kind `sub.kind` in the store as they happen. The tests compare
-  # changes/3 and the rest with them.
-  def subscribe(%__MODULE__{store: s} = doc, sub) do
-    id = s.next_sub
-    {%{doc | store: %{s | subs: Elixir.Map.put(s.subs, id, sub), next_sub: id + 1}}, id}
-  end
-
   # ------------------------------------------------------------------ undo
   #
   # An undo manager kept in the document, which works as that of Yjs: the tests compare
