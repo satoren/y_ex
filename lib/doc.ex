@@ -17,12 +17,6 @@ defmodule Yex.Doc do
     worker takes one of those locks right after that check, they block until it is released, and
     they deadlock if that process then calls into this worker (for example a write to the parent
     from inside its open transaction on the subdocument).
-
-  > #### Goes away in the next major version {: .info}
-  >
-  > This module belongs to the implementation on yrs, which the next major version of y_ex
-  > removes in favour of `Yex.LocalDoc`. See
-  > [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
   """
 
   defmodule Options do

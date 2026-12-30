@@ -80,12 +80,6 @@ defmodule Yex.EventBuffer do
       until the event is taken.
     * Like messages, events are dropped when a transaction is committed without a process
       to report it to: when the process that held it open is killed.
-
-  > #### Goes away in the next major version {: .info}
-  >
-  > This module belongs to the implementation on yrs, which the next major version of y_ex
-  > removes in favour of `Yex.LocalDoc`. See
-  > [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
   """
 
   @typedoc """

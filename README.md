@@ -17,7 +17,7 @@ A demo using the phoenix framework can be found [here](https://github.com/satore
 ```elixir
 def deps do
   [
-    {:y_ex, "~> 0.15.0"}
+    {:y_ex, "~> 0.16.0"}
   ]
 end
 ```
@@ -38,14 +38,13 @@ doc = LocalDoc.Text.insert(LocalDoc.new(), text, 0, "Hello")
 
 `Yex.LocalAwareness`, `Yex.LocalSync`, `Yex.LocalDocServer` and `Yex.LocalSharedDoc` go with it.
 
-**The next major version removes `Yex.Doc` and everything else that runs on yrs, and keeps
-`Yex.LocalDoc`.** [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md) shows
-what to change.
+[Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md) shows what to change to
+try it.
 
 ## Feature parity
 
 
-|                                         |                  yjs <br/>(13.6)                  |               yrs<br/>(0.28)               |                y_ex<br/>(0.15)               | 
+|                                         |                  yjs <br/>(13.6)                  |               yrs<br/>(0.28)               |                y_ex<br/>(0.16)               | 
 |-----------------------------------------|:-------------------------------------------------:|:------------------------------------------:|:------------------------------------------:|
 | YText: insert/delete                    |                     &#x2705;                      |                  &#x2705;                  |                  &#x2705;                  |
 | YText: formatting attributes and deltas |                     &#x2705;                      |                  &#x2705;                  |                  &#x2705;                  |

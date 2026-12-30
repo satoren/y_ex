@@ -1,5 +1,9 @@
 defmodule Yex.LocalAwareness do
   @moduledoc """
+  ### ⚠️ Experimental
+
+  Like `Yex.LocalDoc`, this module may still change in incompatible ways.
+
   The awareness of y-protocols (who is connected, their cursors and the like) as a value,
   like `Yex.LocalDoc` for a document: no process, nothing sent anywhere. Each function
   returns the new awareness; one that applies or removes states also says what changed.

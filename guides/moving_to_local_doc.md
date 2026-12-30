@@ -7,8 +7,9 @@ y_ex has two implementations of Yjs documents:
 - `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalDocServer` and `Yex.LocalSharedDoc` are
   written in Elixir.
 
-**The next major version removes the first and keeps the second.** Until then both are
-there, `Yex.Doc` works as before, and nothing warns about using it.
+**The second is experimental in this version**: it may still change in incompatible ways.
+`Yex.Doc` works as before, and there is no need to move. This guide is for trying
+`Yex.LocalDoc`.
 
 Stored updates, clients and other servers need no change: both read and write the same Yjs
 updates (v1 and v2). So a project can move one place at a time, with the two exchanging

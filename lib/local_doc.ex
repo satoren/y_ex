@@ -2,6 +2,8 @@ defmodule Yex.LocalDoc do
   @moduledoc """
   ### ⚠️ Experimental
 
+  This module and those that go with it may still change in incompatible ways.
+
   A document held as a plain value instead of a process. Every function takes a
   `%Yex.LocalDoc{}` and the writing ones return a new one, so there is no message
   passing and no locking: the caller owns the document, like any other term.
@@ -11,8 +13,7 @@ defmodule Yex.LocalDoc do
   It is written in Elixir and calls no native code, unlike `Yex.Doc`, which is the Rust
   implementation (yrs). The two exchange updates, and their shared types are not
   interchangeable: a `Yex.LocalDoc.Text` is of no use to `Yex.Text`, nor the other way.
-  The next major version of y_ex removes `Yex.Doc` and keeps this one, see
-  [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
+  [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md) compares the two.
 
   ## Shared types
 

@@ -36,6 +36,10 @@ end
 
 defmodule Yex.LocalDocServer do
   @moduledoc """
+  ### ⚠️ Experimental
+
+  Like `Yex.LocalDoc`, this module may still change in incompatible ways.
+
   A sync server like `Yex.DocServer`, whose process holds the document as a `Yex.LocalDoc`
   value in its own state instead of a `Yex.Doc` (a document process of its own).
 

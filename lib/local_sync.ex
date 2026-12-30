@@ -1,5 +1,9 @@
 defmodule Yex.LocalSync do
   @moduledoc """
+  ### ⚠️ Experimental
+
+  Like `Yex.LocalDoc`, this module may still change in incompatible ways.
+
   Reads and writes the messages of y-protocols, which Yjs providers exchange.
   `Yex.LocalDocServer` handles them by itself; this is for a client or a server of your own.
 

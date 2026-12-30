@@ -12,13 +12,7 @@ the commit history.
 
 ## [Unreleased]
 
-### Deprecated
-
-- **The implementation on yrs goes away in the next major version**: `Yex.Doc`, its shared
-  types, `Yex.Awareness`, `Yex.UndoManager`, `Yex.DocServer` and `Yex.Sync.SharedDoc`.
-  `Yex.LocalDoc` and what goes with it take their place. Nothing changes until then, and
-  the compiler does not warn. See
-  [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md). ([#397])
+## [0.16.0] - 2026-12-30
 
 ### Added
 
@@ -26,7 +20,8 @@ the commit history.
   `Yex.LocalSharedDoc` (experimental): documents and awareness as plain values, and servers
   that hold them, written in Elixir and without native code. They exchange
   updates with `Yex.Doc`, which stays on yrs. Where yrs and Yjs differ, they behave as
-  Yjs does. ([#397])
+  Yjs does. They are experimental in this version and may still change in incompatible
+  ways. See [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md). ([#397])
 - A limit for updates made to be slow: the option `:max_steps` of `Yex.LocalDoc.apply_update/4`,
   and `:max_update_steps` of `Yex.LocalDocServer` and `Yex.LocalSharedDoc`. It counts what an
   update costs beyond its size, and is off by default. ([#414])
@@ -36,11 +31,6 @@ the commit history.
 - `Yex.Text.as_prelim/1` and `Yex.XmlText.as_prelim/1` copy an embedded shared
   type as a prelim, so the result can be inserted; before, inserting it raised
   `:invalid_variant`. ([#396])
-- `Yex.LocalDoc.json_path/2` took exponential time and memory for a path with many `$` after
-  a `..` or `*`. What follows a `$` now matches once, not once for each way to it.
-- `Yex.LocalDoc.encode_state_as_update/3` with `:v2` lost binaries, `:undefined` and NaN in
-  embeds and in the values of formats while received updates waited for missing ones.
-- `Yex.LocalDoc.encode_state_from_snapshot/3` with `:v2` always lost these.
 - `Infinity`, `-Infinity` and `NaN`, which a Yjs client can store, read as `:inf`, `:"-inf"`
   and `:NaN`, and those atoms can be written. Before, reading one raised `ArgumentError`, and
   one in an event of `observe` or `observe_deep` aborted the VM.
@@ -610,7 +600,8 @@ Releases 0.3.2, 0.3.3 and 0.3.4 (2024-07-23) contain build fixes.
 - Initial releases (0.0.3 to 0.0.5): precompiled NIFs with
   `rustler_precompiled`.
 
-[Unreleased]: https://github.com/satoren/y_ex/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/satoren/y_ex/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/satoren/y_ex/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/satoren/y_ex/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/satoren/y_ex/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/satoren/y_ex/compare/v0.12.1...v0.13.0
