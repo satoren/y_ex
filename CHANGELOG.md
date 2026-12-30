@@ -41,6 +41,11 @@ the commit history.
 - `Yex.LocalDoc.encode_state_as_update/3` with `:v2` lost binaries, `:undefined` and NaN in
   embeds and in the values of formats while received updates waited for missing ones.
 - `Yex.LocalDoc.encode_state_from_snapshot/3` with `:v2` always lost these.
+- `Infinity`, `-Infinity` and `NaN`, which a Yjs client can store, read as `:inf`, `:"-inf"`
+  and `:NaN`, and those atoms can be written. Before, reading one raised `ArgumentError`, and
+  one in an event of `observe` or `observe_deep` aborted the VM.
+  A JSON encoder writes these atoms as the strings `"inf"`, `"-inf"` and `"NaN"`, not as
+  `null` as `JSON.stringify` does: replace them before encoding. ([#406])
 
 ## [0.15.0] - 2026-12-14
 
@@ -770,5 +775,6 @@ Releases 0.3.2, 0.3.3 and 0.3.4 (2024-07-23) contain build fixes.
 [#392]: https://github.com/satoren/y_ex/pull/392
 [#396]: https://github.com/satoren/y_ex/pull/396
 [#397]: https://github.com/satoren/y_ex/pull/397
+[#406]: https://github.com/satoren/y_ex/issues/406
 [#414]: https://github.com/satoren/y_ex/pull/414
 [#401]: https://github.com/satoren/y_ex/pull/401

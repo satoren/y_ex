@@ -335,6 +335,10 @@ defmodule Yex.Map do
   Converts the map to a JSON-compatible format.
   This is useful for serialization or when you need to transfer the map's contents.
 
+  `Infinity`, `-Infinity` and `NaN` are the atoms `:inf`, `:"-inf"` and `:NaN` here too. A
+  JSON encoder writes them as the strings `"inf"`, `"-inf"` and `"NaN"`, not as `null` as
+  `JSON.stringify` does. Replace them before encoding, see `t:Yex.any_type/0`.
+
   ## Examples
       iex> doc = Yex.Doc.new()
       iex> map = Yex.Doc.get_map(doc, "map")

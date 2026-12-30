@@ -33,6 +33,10 @@ rustler::atoms! {
     deleted,
     untyped,
     unsupported,
+    // numbers of JavaScript that no float of Erlang holds
+    inf,
+    neg_inf = "-inf",
+    nan = "NaN",
 
 // messages types
   sync,

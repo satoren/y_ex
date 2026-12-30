@@ -375,6 +375,10 @@ defmodule Yex.Array do
   @doc """
   Convert to json-compatible format.
 
+  `Infinity`, `-Infinity` and `NaN` are the atoms `:inf`, `:"-inf"` and `:NaN` here too. A
+  JSON encoder writes them as the strings `"inf"`, `"-inf"` and `"NaN"`, not as `null` as
+  `JSON.stringify` does. Replace them before encoding, see `t:Yex.any_type/0`.
+
   ## Examples adds a few items to an array and returns as Elixir List
       iex> doc = Yex.Doc.new()
       iex> array = Yex.Doc.get_array(doc, "array")
