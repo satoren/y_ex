@@ -2,6 +2,8 @@ defmodule Yex.LocalDoc do
   @moduledoc """
   ### ⚠️ Experimental
 
+  This module and those that go with it may still change in incompatible ways.
+
   A document held as a plain value instead of a process. Every function takes a
   `%Yex.LocalDoc{}` and the writing ones return a new one, so there is no message
   passing and no locking: the caller owns the document, like any other term.

@@ -1,5 +1,9 @@
 defmodule Yex.LocalSharedDoc do
   @moduledoc """
+  ### ⚠️ Experimental
+
+  Like `Yex.LocalDoc`, this module may still change in incompatible ways.
+
   A process that shares one document between its observers, like `Yex.Sync.SharedDoc`,
   but holding it as a `Yex.LocalDoc` (it is a `Yex.LocalDocServer`).
 

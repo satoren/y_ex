@@ -10,6 +10,9 @@ y_ex has two implementations of Yjs documents:
 **The next major version removes the first and keeps the second.** Until then both are
 there, `Yex.Doc` works as before, and nothing warns about using it.
 
+**`Yex.LocalDoc` and what goes with it are experimental in this version**: they may still
+change in incompatible ways.
+
 Stored updates, clients and other servers need no change: both read and write the same Yjs
 updates (v1 and v2). So a project can move one place at a time, with the two exchanging
 updates in between.
