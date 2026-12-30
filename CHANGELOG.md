@@ -14,14 +14,6 @@ the commit history.
 
 ## [0.16.0] - 2026-12-30
 
-### Deprecated
-
-- **The implementation on yrs goes away in the next major version**: `Yex.Doc`, its shared
-  types, `Yex.Awareness`, `Yex.UndoManager`, `Yex.DocServer` and `Yex.Sync.SharedDoc`.
-  `Yex.LocalDoc` and what goes with it, experimental in this version, take their place. Nothing changes until then, and
-  the compiler does not warn. See
-  [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md). ([#397])
-
 ### Added
 
 - `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalSync`, `Yex.LocalDocServer` and
@@ -29,7 +21,7 @@ the commit history.
   that hold them, written in Elixir and without native code. They exchange
   updates with `Yex.Doc`, which stays on yrs. Where yrs and Yjs differ, they behave as
   Yjs does. They are experimental in this version and may still change in incompatible
-  ways. ([#397])
+  ways. See [Moving from Yex.Doc to Yex.LocalDoc](guides/moving_to_local_doc.md). ([#397])
 - A limit for updates made to be slow: the option `:max_steps` of `Yex.LocalDoc.apply_update/4`,
   and `:max_update_steps` of `Yex.LocalDocServer` and `Yex.LocalSharedDoc`. It counts what an
   update costs beyond its size, and is off by default. ([#414])

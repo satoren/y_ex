@@ -163,12 +163,6 @@ defmodule Yex.UndoManager do
 
   Unlike Yjs, dropping the redo stack because of a new change emits no
   `Yex.UndoManager.StackClearedEvent`; `redo_stack_size/1` reports it.
-
-  > #### Goes away in the next major version {: .info}
-  >
-  > This module belongs to the implementation on yrs, which the next major version of y_ex
-  > removes in favour of `Yex.LocalDoc`. See
-  > [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md).
   """
   defstruct [:reference, :doc]
 
