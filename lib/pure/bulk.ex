@@ -56,10 +56,14 @@ defmodule Yex.Pure.Bulk do
          {:ok, left} <- left_item(o, ctx, items, k, acc),
          {:ok, right} <- right_item(ro, ctx, items, k),
          {:ok, parent, key} <- parent(left, right, st),
+         # equal ids as one tuple (see Store.find_start/2)
+         parent = if(parent == bid, do: bid, else: parent),
          {branches, b} <-
            if(parent == bid, do: {branches, b}, else: switch(branches, bid, b, parent, items)),
          true <- fits?(key, left, right, ro, b) do
       lid = if left != nil, do: itm(left, :id)
+      o = if o == lid, do: lid, else: o
+      ro = if right != nil, do: itm(right, :id)
       ulen = Store.string_bytes(content)
 
       it =

@@ -1065,7 +1065,7 @@ defmodule Yex.Pure.Update do
         left: left,
         right: right,
         # clean_end left the origin as the last unit of `left`
-        origin: left && st.origin,
+        origin: left && shared(st.origin, left),
         right_origin: right,
         parent: parent,
         parent_sub: parent_sub,
@@ -1082,6 +1082,10 @@ defmodule Yex.Pure.Update do
 
     s
   end
+
+  # the origin as the id of `left` when it is the same, which then takes no memory of its own
+  defp shared(origin, left) when origin == left, do: left
+  defp shared(origin, _left), do: origin
 
   defp left_of(s, nil), do: {s, nil, nil}
   defp left_of(s, origin), do: Store.clean_end_item(s, origin)

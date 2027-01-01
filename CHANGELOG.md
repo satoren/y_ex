@@ -12,6 +12,11 @@ the commit history.
 
 ## [Unreleased]
 
+### Changed
+
+- `Yex.LocalDoc` takes less memory: about 15% less for a text with many edits. What remains of
+  a long text or a large update no longer keeps all of it in memory.
+
 ## [0.16.0] - 2026-12-30
 
 ### Added

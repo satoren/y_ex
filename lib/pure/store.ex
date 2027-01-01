@@ -291,9 +291,16 @@ defmodule Yex.Pure.Store do
 
   def item(s, id), do: Map.fetch!(s.items, id)
 
-  @doc "Start id of the struct that contains `{client, clock}`, or nil."
+  @doc """
+  Start id of the struct that contains `{client, clock}`, or nil. It is the tuple that the
+  struct itself has as its `id`, not a copy: nearly half of what a struct takes in memory are
+  ids of others, and a neighbour that is kept as this very tuple takes none.
+  """
   def find_start(%{items: items} = s, {client, clock} = id) do
-    if Map.has_key?(items, id), do: id, else: find_start_tree(s, client, clock)
+    case items do
+      %{^id => itm(id: own)} -> own
+      _ -> find_start_tree(s, client, clock)
+    end
   end
 
   defp find_start_tree(s, client, clock) do
@@ -309,8 +316,7 @@ defmodule Yex.Pure.Store do
   defp start_covering(_items, _client, nil, _clock), do: nil
 
   defp start_covering(items, client, k, clock) do
-    start = {client, k}
-    itm(len: len) = Map.fetch!(items, start)
+    itm(id: start, len: len) = Map.fetch!(items, {client, k})
     if k + len > clock, do: start
   end
 
@@ -371,6 +377,7 @@ defmodule Yex.Pure.Store do
     }
   end
 
+  def last_id(itm(id: id, len: 1)), do: id
   def last_id(itm(id: {c, k}, len: len)), do: {c, k + len - 1}
 
   @doc "Ordered list of the structs of a client (start ids)."
@@ -486,6 +493,7 @@ defmodule Yex.Pure.Store do
     s = charge_split(s, left, diff)
     {lc, rc} = Content.split(itm(left, :content), diff, len)
     s = if broken?(itm(left, :content), lc, rc), do: broke(s, left, lc, rc), else: s
+    {lc, rc} = {Content.own(lc), Content.own(rc)}
     lu = Content.ulen(lc)
     ru = Content.ulen(rc)
 
@@ -495,7 +503,7 @@ defmodule Yex.Pure.Store do
         len: len - diff,
         ulen: ru,
         left: itm(left, :id),
-        origin: {c, k + diff - 1},
+        origin: last_id(itm(left, len: diff)),
         content: rc,
         redone:
           case itm(left, :redone) do
@@ -579,8 +587,8 @@ defmodule Yex.Pure.Store do
   @doc "clean_start/2 that also returns the item: `{s, start_id, item, split?}`."
   def clean_start_item(%{items: items} = s, id) do
     case items do
-      %{^id => it} ->
-        {s, id, it, false}
+      %{^id => itm(id: own) = it} ->
+        {s, own, it, false}
 
       _ ->
         {s, sid} = clean_start(s, id)
@@ -591,8 +599,8 @@ defmodule Yex.Pure.Store do
   @doc "clean_end/2 that also returns the item: `{s, start_id, item}`."
   def clean_end_item(%{items: items} = s, id) do
     case items do
-      %{^id => itm(len: 1) = it} ->
-        {s, id, it}
+      %{^id => itm(id: own, len: 1) = it} ->
+        {s, own, it}
 
       _ ->
         {s, lid} = clean_end(s, id)

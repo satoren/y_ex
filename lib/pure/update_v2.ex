@@ -512,7 +512,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp rd_str(d) do
     {u, c} = str_read(d.str)
-    {u, %{d | str: c}}
+    {Lib0.own(u), %{d | str: c}}
   end
 
   defp rd_str16(d) do

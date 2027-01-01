@@ -135,6 +135,10 @@ defmodule Yex.Pure.Content do
     {{:string, a <> "\uFFFD"}, {:string, "\uFFFD" <> rest}}
   end
 
+  @doc "Content that was split, for the document to keep (see Lib0.own/1)."
+  def own({:string, s}), do: {:string, Lib0.own(s)}
+  def own(c), do: c
+
   @doc """
   What `split/2` has on the right, for content of `len` units, found from the end: a
   keystroke goes out as the last unit of all the text it was merged into.
@@ -190,6 +194,11 @@ defmodule Yex.Pure.Content do
   def mergeable?({:gc}, {:gc}), do: true
   def mergeable?(_, _), do: false
 
+  # (`<>` leaves room to append more, outside of the heap and 256 bytes at least: too much for
+  # a word. Up to 64 bytes this makes a binary on the heap.)
+  def merge({:string, a}, {:string, b}) when byte_size(a) + byte_size(b) <= 64,
+    do: {:string, IO.iodata_to_binary([a, b])}
+
   def merge({:string, a}, {:string, b}), do: {:string, a <> b}
   def merge({:deleted}, {:deleted}), do: {:deleted}
   def merge({:gc}, {:gc}), do: {:gc}
@@ -240,7 +249,10 @@ defmodule Yex.Pure.Content do
   defp len16(_, n), do: n
 
   @doc "A decoded string content and its length: `{content, len}`. One pass checks the UTF-8 and counts."
-  def string_content(s), do: {{:string, s}, valid_len16(s, 0)}
+  def string_content(s) do
+    len = valid_len16(s, 0)
+    {{:string, Lib0.own(s)}, len}
+  end
 
   # UTF-16 length of a valid UTF-8 string, throws otherwise (same rules as String.valid?/1).
   # ASCII goes seven bytes at a time (what fits in a small integer).
@@ -415,7 +427,7 @@ defmodule Yex.Pure.Content do
 
   def decode(3, bin, _) do
     {b, rest} = Lib0.read_var_buf(bin)
-    {{:binary, b}, 1, rest}
+    {{:binary, Lib0.own(b)}, 1, rest}
   end
 
   def decode(4, bin, _) do

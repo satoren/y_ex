@@ -167,6 +167,17 @@ defmodule Yex.Pure.Lib0 do
 
   def read_var_buf(bin), do: read_var_string(bin)
 
+  @doc """
+  `bin` for the document to keep. What is cut out of a binary refers to all of it: the
+  smallest text would hold on to the whole update that it came with. So it is copied, unless
+  it is at least half of what it is cut out of.
+  """
+  def own(bin) do
+    if :binary.referenced_byte_size(bin) > 2 * byte_size(bin),
+      do: :binary.copy(bin),
+      else: bin
+  end
+
   @doc "`String.valid?/1`, with ASCII seven bytes at a time (what fits in a small integer)."
   def valid_utf8?(<<x::56, rest::binary>>) when (x &&& 0x80808080808080) == 0,
     do: valid_utf8?(rest)
@@ -177,8 +188,8 @@ defmodule Yex.Pure.Lib0 do
 
   @doc "Like read_var_string/1 for what must be UTF-8, as text is for Yjs, which cannot read it otherwise."
   def read_text(bin) do
-    {s, _rest} = read = read_var_string(bin)
-    if valid_utf8?(s), do: read, else: throw(:invalid_utf8)
+    {s, rest} = read_var_string(bin)
+    if valid_utf8?(s), do: {own(s), rest}, else: throw(:invalid_utf8)
   end
 
   def read_any(bin), do: read_any(bin, 0)
@@ -224,7 +235,7 @@ defmodule Yex.Pure.Lib0 do
 
   defp read_any(<<116, rest::binary>>, _) do
     {b, rest} = read_var_buf(rest)
-    {{:buffer, b}, rest}
+    {{:buffer, own(b)}, rest}
   end
 
   defp read_any(<<>>, _), do: throw({:end_of_buffer, 1})
