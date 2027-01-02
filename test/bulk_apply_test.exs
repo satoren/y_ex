@@ -64,7 +64,9 @@ defmodule Yex.BulkApplyTest do
   # what later results depend on
   defp view(%LocalDoc{store: s}) do
     index = Elixir.Map.new(s.index, fn {c, index} -> {c, ClockIndex.to_list(index)} end)
-    {s.items, s.branches, s.sv, index, Store.ds_from_store(s), s.pending, s.pending_ds, s.extra}
+    # (:dsb keeps the encoded delete set, for the next update to compare with)
+    extra = Elixir.Map.delete(s.extra, :dsb)
+    {s.items, s.branches, s.sv, index, Store.ds_from_store(s), s.pending, s.pending_ds, extra}
   end
 
   defp apply_both({bulk, single}, update) do

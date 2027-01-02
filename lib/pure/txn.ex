@@ -111,6 +111,22 @@ defmodule Yex.Pure.Txn do
 
   defp cleanup_formats(s, _t, _quiet, _after_state), do: {s, nil}
 
+  @doc """
+  The formatting cleanup that follows a load in one native pass (Update.load_into_empty/3),
+  where every struct is new: all texts with formats are cleaned, when one of them is a root.
+  """
+  def cleanup_loaded(%Store{branches: branches} = s) do
+    texts = for {bid, %{fmt: true}} <- branches, do: bid
+    s = if texts == [], do: s, else: Store.note_formats(s)
+
+    if not is_map_key(s.extra, :no_format_cleanup) and Enum.any?(texts, &match?({:root, _}, &1)) do
+      s = s |> begin(nil, make_ref()) |> Yex.Pure.Text.cleanup_formats(texts)
+      s |> commit(false) |> elem(0)
+    else
+      s
+    end
+  end
+
   defp notify_committed(s, kinds, _t, _after_state, _update) when kinds == %{}, do: s
 
   defp notify_committed(s, kinds, t, after_state, update) do

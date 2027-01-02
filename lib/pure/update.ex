@@ -3,7 +3,7 @@ defmodule Yex.Pure.Update do
   # Yjs update format v1: decoding, encoding and integration.
   import Bitwise
   import Yex.Pure.Item
-  alias Yex.Pure.{Bulk, Content, Lib0, Store, Weak}
+  alias Yex.Pure.{Bulk, ClockIndex, Content, Lib0, Native, Store, Txn, Weak}
   @compile {:inline, read_id: 1, gc_item?: 1, missing_id: 2, read_parent: 2}
   @compile {:inline, left_of: 2, right_of: 2, info: 4, flag: 2}
   @compile {:inline, packed: 1, bits: 1, packed_id: 2, put_whole: 3, put_between: 6, put_id: 2}
@@ -17,8 +17,21 @@ defmodule Yex.Pure.Update do
     {structs, ds, rest}
   end
 
-  @doc "Decodes an update into {structs_by_client, delete_set}. Throws on malformed input."
-  def decode(bin) do
+  @doc """
+  Decodes an update into {structs_by_client, delete_set}. Throws on malformed input.
+  With `known` (the receiver's encoded delete set, see ds_bin/2) a delete set equal to
+  it comes back as `%{}`: applying it would change nothing.
+  """
+  def decode(bin, known \\ "") do
+    case Native.decode_v1(bin, known) do
+      {:ok, decoded} -> decoded
+      :fallback -> decode_elixir(bin, known)
+    end
+  end
+
+  @doc false
+  # The Elixir decoder: the reference for the NIF, and what runs when it falls back.
+  def decode_elixir(bin, known \\ "") do
     {n, rest} = Lib0.read_var_uint(bin)
 
     {clients, rest} =
@@ -30,7 +43,7 @@ defmodule Yex.Pure.Update do
         {Map.update(acc, client, structs, &(&1 ++ structs)), r}
       end)
 
-    {ds, rest} = decode_ds(rest)
+    {ds, rest} = decode_ds(rest, known)
     {clients, ds, rest}
   end
 
@@ -232,11 +245,20 @@ defmodule Yex.Pure.Update do
   end
 
   defp direct_ds(s, r, rest) do
-    case decode_ds(r) do
-      {ds, _rest} when ds == %{} and rest == [] -> s
-      {ds, _rest} -> general_apply(s, Map.new(rest), ds)
+    case new_ds(s, r) do
+      {ds, s} when ds == %{} and rest == [] -> s
+      {ds, s} -> general_apply(s, Map.new(rest), ds)
     end
     |> Store.forget_rows()
+  end
+
+  # An update's delete set, not read when it is the store's own: a peer in sync sends its
+  # whole delete set with every update (see ds_bin/2). Not worth a look for a short one.
+  defp new_ds(s, r) when byte_size(r) < 64, do: {elem(decode_ds(r), 0), s}
+
+  defp new_ds(s, r) do
+    {known, s} = ds_bin(s)
+    {elem(decode_ds(r, known), 0), s}
   end
 
   # `{store, what follows the structs, those that cannot go in yet}`
@@ -338,6 +360,13 @@ defmodule Yex.Pure.Update do
     read_ranges(r, m - 1, if(l > 0, do: [{k, l} | acc], else: acc))
   end
 
+  # The delete set at the start of `bin`, or `%{}` when it is the encoded one in `known`.
+  defp decode_ds(bin, known) do
+    if known != "" and String.starts_with?(bin, known),
+      do: {%{}, binary_part(bin, byte_size(known), byte_size(bin) - byte_size(known))},
+      else: decode_ds(bin)
+  end
+
   def decode_sv(bin) do
     {n, rest} = Lib0.read_var_uint(bin)
     read_sv(rest, n, [])
@@ -368,6 +397,57 @@ defmodule Yex.Pure.Update do
   end
 
   def encode_ds(ds) do
+    case Native.encode_ds(ds, [], false) do
+      {:ok, bin} -> bin
+      :fallback -> encode_ds_elixir(ds)
+    end
+  end
+
+  @doc "Delete set bytes of the whole store (v1, or v2 with `v2: true`)."
+  def store_ds_bin(s, v2 \\ false)
+
+  # nothing deleted: a zero count in both formats
+  def store_ds_bin(%Store{dsx: {ds, []}}, _v2) when ds == %{}, do: <<0>>
+
+  # the cache from ds_bin/2 holds while the delete set is the same term
+  def store_ds_bin(%Store{dsx: dsx, extra: %{dsb: {dsx, b1, _}}}, false) when b1 != nil, do: b1
+  def store_ds_bin(%Store{dsx: dsx, extra: %{dsb: {dsx, _, b2}}}, true) when b2 != nil, do: b2
+
+  def store_ds_bin(%Store{dsx: {ds, pend}} = s, v2) do
+    case Native.encode_ds(ds, pend, v2) do
+      {:ok, bin} ->
+        bin
+
+      :fallback ->
+        if v2, do: Yex.Pure.UpdateV2.store_ds(s), else: put_store_ds(<<>>, s)
+    end
+  end
+
+  @doc """
+  The store's encoded delete set (v1 or v2), and the store caching it. Every update
+  carries the sender's whole delete set, so a peer in sync sends and receives the same
+  bytes again and again: encode them once, and let decode/2 skip an equal one. It is kept in
+  `extra` (`dsb: {dsx, v1 binary | nil, v2 binary | nil}`), as every edit copies the store
+  several times and a field of its own would add to that.
+  """
+  def ds_bin(s, v2 \\ false)
+  def ds_bin(%Store{dsx: {ds, []}} = s, _v2) when ds == %{}, do: {<<0>>, s}
+
+  def ds_bin(%Store{dsx: dsx, extra: extra} = s, v2) do
+    bin = store_ds_bin(s, v2)
+
+    {b1, b2} =
+      case extra do
+        %{dsb: {^dsx, b1, b2}} -> {b1, b2}
+        _ -> {nil, nil}
+      end
+
+    dsb = if v2, do: {dsx, b1, bin}, else: {dsx, bin, b2}
+    {bin, %{s | extra: Map.put(extra, :dsb, dsb)}}
+  end
+
+  @doc false
+  def encode_ds_elixir(ds) do
     entries =
       ds
       |> Enum.map(fn {c, r} -> {c, Store.merge_ranges(r)} end)
@@ -391,7 +471,9 @@ defmodule Yex.Pure.Update do
   for missing structs goes along, as in Yjs, so that a saved or relayed state loses nothing.
   """
   def encode_state_as_update(%Store{pending: nil, pending_ds: nil} = s, remote_sv) do
-    put_store_ds(encode_structs(s, remote_sv), s)
+    structs = encode_structs(s, remote_sv)
+    # (Elixir built that by appending: it has room for more, and is not copied)
+    <<structs::binary, store_ds_bin(s)::binary>>
   end
 
   def encode_state_as_update(%Store{} = s, remote_sv) do
@@ -426,30 +508,82 @@ defmodule Yex.Pure.Update do
   # place, which is cheaper than building and flattening an iolist of small pieces.
   def encode_structs(s, remote_sv), do: encode_specs(s, client_specs(s, remote_sv))
 
+  # The NIF first goes over the clock index to find its structs, however few they are:
+  # not worth it for the diff of some edits. So a client's structs are written from here
+  # as long as they are few, and by the NIF when there turn out to be more.
+  @native_structs 16
+  # (a small integer: comparing it with an atom at every struct took a tenth longer)
+  @no_limit 0xFFFFFFFFFFFF
+
   defp encode_specs(s, specs) do
-    Enum.reduce(specs, put_uint(<<>>, length(specs)), fn {c, clock}, acc ->
-      {n, bin} = walk_client(s, c, clock)
-      <<acc |> put_uint(n) |> put_id({c, clock})::binary, bin::binary>>
+    limit = if Native.enabled?(), do: @native_structs, else: @no_limit
+
+    with :many <- encode_walk(s, specs, limit),
+         :fallback <- encode_native(s, specs) do
+      encode_walk(s, specs, @no_limit)
+    else
+      {:ok, bin} -> bin
+      bin -> bin
+    end
+  end
+
+  defp encode_native(s, specs),
+    do: Native.encode_structs(s.items, s.index, native_specs(s, specs), wanted(s, specs))
+
+  @doc "The Elixir encoder for `encode_structs/2`: the reference for the NIF, and its fallback."
+  def encode_structs_elixir(s, specs), do: encode_walk(s, specs, @no_limit)
+
+  # :many when there are more than `limit` structs to send
+  defp encode_walk(s, specs, limit),
+    do: encode_walk(specs, s, limit, put_uint(<<>>, length(specs)))
+
+  defp encode_walk([], _s, _limit, acc), do: acc
+
+  defp encode_walk([{c, clock} | rest], s, limit, acc) do
+    with {n, bin} <- walk_client(s, c, clock, limit) do
+      acc = <<acc |> put_uint(n) |> put_id({c, clock})::binary, bin::binary>>
+      encode_walk(rest, s, limit - n, acc)
+    end
+  end
+
+  @doc "`specs` as the NIFs take them: `[{client, from_clock, start_of_the_struct_holding_it}]`."
+  def native_specs(s, specs) do
+    Enum.map(specs, fn {c, clock} ->
+      {_, k} = Store.find_start(s, {c, clock})
+      {c, clock, k}
     end)
   end
 
+  @doc "Whether `specs` ask for so little that the NIF is not worth its call."
+  def few?(s, specs), do: clocks(s, specs) <= @native_structs
+
+  @doc "`{clocks, most}`: how many clocks `specs` ask for, and whether it is most of them all."
+  def wanted(%{sv: sv} = s, specs) do
+    clocks = clocks(s, specs)
+    {clocks, 2 * clocks >= Enum.reduce(sv, 0, fn {_, k}, n -> n + k end)}
+  end
+
+  defp clocks(%{sv: sv}, specs),
+    do: Enum.reduce(specs, 0, fn {c, k}, n -> n + Map.get(sv, c, 0) - k end)
+
   # The client's structs from `clock` on, written as they are found by stepping from one
-  # to the next by clock (they tile the clocks). `{count, bytes}`.
-  defp walk_client(s, c, clock) do
+  # to the next by clock (they tile the clocks). `{count, bytes}`, or :many past `limit`.
+  defp walk_client(s, c, clock, limit) do
     {_, k} = id = Store.find_start(s, {c, clock})
     itm(len: len) = it = :erlang.map_get(id, s.items)
-    walk_structs(s, c, k + len, Store.get_state(s, c), put_item(<<>>, it, clock - k), 1)
+    walk_structs(s, c, k + len, Store.get_state(s, c), put_item(<<>>, it, clock - k), 1, limit)
   end
 
   # the ones that start in `[k, stop)`, after the `n` in `acc`
-  defp walk_structs(%{items: items}, c, k, stop, acc, n),
-    do: walk_items(items, {c, packed(c), bits(c)}, k, stop, acc, n)
+  defp walk_structs(%{items: items}, c, k, stop, acc, n, limit),
+    do: walk_items(items, {c, packed(c), bits(c)}, k, stop, acc, n, limit)
 
-  defp walk_items(_items, _own, k, stop, acc, n) when k >= stop, do: {n, acc}
+  defp walk_items(_items, _own, k, stop, acc, n, _limit) when k >= stop, do: {n, acc}
+  defp walk_items(_items, _own, _k, _stop, _acc, n, limit) when n >= limit, do: :many
 
-  defp walk_items(items, {c, _, _} = own, k, stop, acc, n) do
+  defp walk_items(items, {c, _, _} = own, k, stop, acc, n, limit) do
     itm(len: len) = it = :erlang.map_get({c, k}, items)
-    walk_items(items, own, k + len, stop, put_whole(acc, it, own), n + 1)
+    walk_items(items, own, k + len, stop, put_whole(acc, it, own), n + 1, limit)
   end
 
   # An unsigned varint as one integer of so many bits. Every append to a binary costs the
@@ -686,7 +820,7 @@ defmodule Yex.Pure.Update do
 
   defp put_txn_structs(s, c, before, state, it, offset, k) do
     first = put_one(<<>>, it, offset)
-    {n, bytes} = walk_structs(s, c, k, state, first, 1)
+    {n, bytes} = walk_structs(s, c, k, state, first, 1, @no_limit)
 
     <<1, packed(n)::size(bits(n)), packed(c)::size(bits(c)), packed(before)::size(bits(before)),
       bytes::binary>>
@@ -776,6 +910,80 @@ defmodule Yex.Pure.Update do
     do: write_fields(st.origin, st.right_origin, st.parent, st.parent_sub, st.content, st.len)
 
   # ------------------------------------------------------------------ applying
+
+  @doc """
+  Applies update `bin` (v1, or v2 with `version` :v2) to a store with no structs and no open
+  transaction in one native pass: the same store as `Txn.begin |> apply |> Txn.commit` would
+  give, when nothing in that commit is observable (no subscriptions, undo managers or sub
+  documents). Returns `{:ok, store}` or `:fallback`.
+  """
+  def load_into_empty(%Store{} = s, bin, version \\ :v1) do
+    with true <- Native.enabled?() and loadable?(s),
+         {:ok, {items, index, sv, branches, dsx}} <- load(s, bin, version) do
+      index = Map.new(index, fn {c, buckets} -> {c, ClockIndex.from_buckets(buckets)} end)
+
+      s = %{
+        s
+        | items: items,
+          index: index,
+          sv: sv,
+          branches: branches,
+          dsx: {dsx, []},
+          marks: %{}
+      }
+
+      {:ok, Txn.cleanup_loaded(s)}
+    else
+      _ -> :fallback
+    end
+  end
+
+  defp load(s, bin, version) do
+    roots = for {{:root, name}, b} <- s.branches, do: {name, b.kind, b.tag}
+    load = if version == :v2, do: &Native.load_v2/4, else: &Native.load_v1/4
+    with_heap_for(bin, version, fn -> load.(bin, roots, s.offset_kind == :utf16, s.skip_gc) end)
+  end
+
+  # The loaded store is one big term (about 3 words per v1 byte, 6 per v2 byte).
+  # Growing the heap to fit it ahead saves the series of collections that would
+  # otherwise copy it again and again as the heap grows step by step. The estimate can be far
+  # too high (one long binary takes a few words), so a process with a limit on its heap, which
+  # would be killed for it, goes without.
+  @max_heap_hint 32_000_000
+  defp with_heap_for(bin, version, fun) do
+    case Process.info(self(), :max_heap_size) do
+      {:max_heap_size, %{size: 0}} -> with_big_heap(bin, version, fun)
+      _ -> fun.()
+    end
+  end
+
+  defp with_big_heap(bin, version, fun) do
+    est = min(byte_size(bin) * if(version == :v2, do: 8, else: 4), @max_heap_hint)
+    old = Process.flag(:min_heap_size, est)
+
+    # a small process collects cheaply: this only sets up the big heap (a process
+    # already that big has the room)
+    case Process.info(self(), :total_heap_size) do
+      {:total_heap_size, h} when h < est -> :erlang.garbage_collect()
+      _ -> :ok
+    end
+
+    try do
+      fun.()
+    after
+      Process.flag(:min_heap_size, old)
+    end
+  end
+
+  defp loadable?(s) do
+    s.txn == nil and s.items == %{} and s.pending == nil and s.pending_ds == nil and
+      s.subs == %{} and not is_map_key(s.extra, :undo) and
+      s.dsx == {%{}, []} and
+      Enum.all?(s.branches, fn
+        {{:root, _}, %{start: nil, map: m, len: 0, ilen: 0, item: nil}} -> m == %{}
+        _ -> false
+      end)
+  end
 
   @doc """
   Integrates decoded structs and a delete set into the state (which must have an open

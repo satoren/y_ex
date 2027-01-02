@@ -364,6 +364,9 @@ defmodule Yex.LocalDocServer do
 
   @impl true
   def handle_call({__MODULE__, :step1, payload}, _from, state) do
+    # every reply carries the whole delete set: encoded once, kept until it changes
+    state = %{state | doc: LocalDoc.cache_delete_set(state.doc, :v1)}
+
     reply =
       with {:ok, sv} <-
              Protocol.payload(payload),

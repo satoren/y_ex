@@ -5,7 +5,7 @@ y_ex has two implementations of Yjs documents:
 - `Yex.Doc` with its shared types, `Yex.Awareness`, `Yex.UndoManager`, `Yex.DocServer` and
   `Yex.Sync.SharedDoc` run on [yrs](https://github.com/y-crdt/y-crdt), a native library.
 - `Yex.LocalDoc`, `Yex.LocalAwareness`, `Yex.LocalDocServer` and `Yex.LocalSharedDoc` are
-  written in Elixir.
+  written in Elixir. A small Rust library of their own makes them faster where it is there.
 
 **The second is experimental in this version**: it may still change in incompatible ways.
 `Yex.Doc` works as before, and there is no need to move. This guide is for trying

@@ -98,7 +98,7 @@ defmodule Yex.MixProject do
           Yex.Awareness
         ],
         Server: [Yex.DocServer, Yex.DocServer.State],
-        "Local documents (pure Elixir)": [
+        "Local documents": [
           Yex.LocalDoc,
           ~r/^Yex\.LocalDoc\./,
           Yex.LocalAwareness,
@@ -147,6 +147,9 @@ defmodule Yex.MixProject do
         "native/yex/Cargo.*",
         "native/yex/Cross.*",
         "native/yex/README.md",
+        "native/yex_pure/src",
+        "native/yex_pure/Cargo.*",
+        "native/yex_pure/Cross.*",
         "guides",
         "README.md",
         "CHANGELOG.md",

@@ -383,6 +383,31 @@ defmodule Yex.YjsCompatTest do
              }) == v1
     end
 
+    test "the Rust decoders read Yjs updates like the Elixir ones", %{bridge: bridge} do
+      # Yjs reuses keys (format attributes, XML tags) through the v2 key clock column
+      [v1, v2] =
+        Yjs.eval!(bridge, ~S"""
+        const d = new Y.Doc(); d.clientID = 9
+        const t = d.getText('text')
+        t.insert(0, 'hello world 😀 again')
+        t.format(0, 3, { bold: true }); t.format(5, 3, { bold: true, color: 'red' })
+        t.format(9, 2, { bold: null }); t.insertEmbed(2, { image: 'x.png' })
+        const x = d.getXmlFragment('xml')
+        x.insert(0, [new Y.XmlElement('p'), new Y.XmlElement('p'), new Y.XmlElement('div')])
+        x.get(1).setAttribute('class', 'a')
+        d.getArray('a').insert(0, [1, 2.5, 'str', { k: [true, null] }, new Uint8Array([1, 2])])
+        t.delete(1, 3)
+        return [Y.encodeStateAsUpdate(d), Y.encodeStateAsUpdateV2(d)]
+        """)
+
+      if Yex.Pure.Native.enabled?() do
+        assert {:ok, decoded} = Yex.Pure.Native.decode_v1(v1)
+        assert decoded == Yex.Pure.Update.decode_elixir(v1)
+        assert {:ok, decoded} = Yex.Pure.Native.decode_v2(v2)
+        assert decoded == Yex.Pure.UpdateV2.decode_elixir(v2)
+      end
+    end
+
     test "update utilities agree with Yjs", %{bridge: bridge} do
       updates =
         Yjs.eval!(bridge, ~S"""

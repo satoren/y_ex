@@ -40,7 +40,10 @@ updates
 |> Enum.sort_by(fn {_, update} -> byte_size(update) end)
 |> Enum.take_every(6)
 |> Enum.with_index(fn {flag, update}, i -> <<flag ||| rem(i, 8) <<< 1, update::binary>> end)
-|> then(&write.("update", &1 ++ resent))
+|> then(fn updates ->
+  write.("update", updates ++ resent)
+  write.("native", updates)
+end)
 
 write.("codecs", [
   <<0, 0, 0, 1, 0>>,
