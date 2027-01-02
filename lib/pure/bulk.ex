@@ -58,9 +58,12 @@ defmodule Yex.Pure.Bulk do
          {:ok, parent, key} <- parent(left, right, st),
          {branches, b} <-
            if(parent == bid, do: {branches, b}, else: switch(branches, bid, b, parent, items)),
+         # equal ids as one tuple (see Store.find_start/2)
+         parent = b.bid,
          true <- fits?(key, left, right, ro, b) do
       lid = if left != nil, do: itm(left, :id)
-      ulen = Store.string_bytes(content)
+      o = if o == lid, do: lid, else: o
+      ro = if right != nil, do: itm(right, :id)
 
       it =
         itm(
@@ -72,8 +75,7 @@ defmodule Yex.Pure.Bulk do
           right_origin: ro,
           parent: parent,
           parent_sub: key,
-          content: content,
-          ulen: ulen
+          content: content
         )
 
       b = place(b, key, it, lid, elem(ctx, 0))
@@ -176,8 +178,8 @@ defmodule Yex.Pure.Bulk do
     branches = if bid != nil, do: Map.put(branches, bid, b), else: branches
 
     case branches do
-      %{^parent => %{item: nil} = b} -> {branches, b}
-      %{^parent => %{item: id} = b} -> if alive?(items, id), do: {branches, b}
+      %{^parent => %{bid: {:root, _}} = b} -> {branches, b}
+      %{^parent => %{bid: {:item, id}} = b} -> if alive?(items, id), do: {branches, b}
       _ -> nil
     end
   end
@@ -212,12 +214,13 @@ defmodule Yex.Pure.Bulk do
 
   defp add_content({:format, _, _}, itm(id: {_, k} = id) = it, branches, b, acc) do
     {starts, dels, gone, formats} = acc
-    b = if is_map_key(b, :fmt), do: b, else: Map.put(b, :fmt, true)
+    b = Store.with_formats(b)
     {it, branches, b, {[k | starts], dels, gone, [id | formats]}}
   end
 
   defp add_content({:type, kind, tag}, itm(id: {_, k} = id) = it, branches, b, acc) do
-    branches = Map.put_new(branches, {:item, id}, Store.new_branch(kind, tag, id))
+    bid = {:item, id}
+    branches = Map.put_new(branches, bid, Store.new_branch(bid, kind, tag))
     {it, branches, b, put_elem(acc, 0, [k | elem(acc, 0)])}
   end
 

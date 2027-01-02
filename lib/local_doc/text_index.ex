@@ -56,7 +56,7 @@ defmodule Yex.LocalDoc.Text.Index do
 
       str =
         case itm(it, :content) do
-          {:string, u} -> u
+          u when is_binary(u) -> u
           _ -> nil
         end
 

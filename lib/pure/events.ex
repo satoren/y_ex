@@ -647,7 +647,7 @@ defmodule Yex.Pure.Events do
     st =
       case itm(it, :content) do
         c when elem(c, 0) in [:type, :embed] -> walk_embed(s, it, change(t, it), st)
-        {:string, u} -> walk_string(s, it, u, change(t, it), st)
+        u when is_binary(u) -> walk_string(s, it, u, change(t, it), st)
         {:format, key, value} -> walk_format(s, it, key, value, change(t, it), st)
         _ -> st
       end

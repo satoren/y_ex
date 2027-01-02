@@ -4,7 +4,9 @@ defmodule Yex.Pure.Item do
   # field reads are `elem/2`, and an update copies one small tuple.
   #
   #   {:item, id, len, left, right, origin, right_origin, parent, parent_sub,
-  #    content, ulen, deleted, keep, redone}
+  #    content, deleted, redone}
+  #
+  # A document has very many of them: every field is a word for each.
 
   require Record
 
@@ -18,10 +20,7 @@ defmodule Yex.Pure.Item do
     parent: nil,
     parent_sub: nil,
     content: nil,
-    # UTF-8 byte length of string content, so text walks need not recount it
-    ulen: nil,
     deleted: false,
-    keep: false,
     redone: nil
   )
 

@@ -56,6 +56,7 @@ defmodule Yex.Pure.Revert do
             c when from == ok and to == ok + olen -> c
             c -> c |> Content.split(from - ok) |> elem(1) |> Content.split(to - from) |> elem(0)
           end
+          |> Content.own()
 
         it = itm(it, id: {c, from}, len: to - from, content: content)
         it = if match?({:item, _}, itm(it, :parent)), do: keep_links(old, ds, it), else: it
@@ -263,6 +264,7 @@ defmodule Yex.Pure.Revert do
       content = itm(o, :content)
       content = if a > ok, do: content |> Content.split(a - ok) |> elem(1), else: content
       content = if b < ok + olen, do: content |> Content.split(b - a) |> elem(0), else: content
+      content = Content.own(content)
       {a, content, o}
     end
   end
@@ -296,7 +298,7 @@ defmodule Yex.Pure.Revert do
     if Content.len(content) != len do
       s
     else
-      it = itm(it, content: content, ulen: Content.ulen(content))
+      it = itm(it, content: content)
 
       # a struct inside a deleted type lost its place to the garbage collection too
       it =

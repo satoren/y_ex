@@ -36,7 +36,7 @@ defmodule Yex.Pure.Debug do
   defp parent(nil), do: nil
 
   defp content({:deleted}), do: "deleted"
-  defp content({:string, s}), do: ["string ", value(s)]
+  defp content(s) when is_binary(s), do: ["string ", value(s)]
   defp content({:binary, b}), do: ["binary ", value({:buffer, b})]
   defp content({:embed, v}), do: ["embed ", value(v)]
   defp content({:format, k, v}), do: ["format ", value(k), ?\s, value(v)]

@@ -619,10 +619,9 @@ defmodule Yex.Pure.Undo do
         right: right,
         origin: origin,
         right_origin: right,
-        parent: parent_bid,
+        parent: Store.own_bid(s, parent_bid),
         parent_sub: itm(it, :parent_sub),
-        content: itm(it, :content),
-        ulen: Store.string_bytes(itm(it, :content))
+        content: itm(it, :content)
       )
 
     s = Store.put_redone(s, Store.item(s, itm(it, :id)), next_id)

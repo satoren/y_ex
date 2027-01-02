@@ -13,8 +13,7 @@ defmodule Yex.Pure.Text do
 
   def index_len(s, it) do
     case it do
-      itm(content: {:string, _}, ulen: n) when is_integer(n) -> n
-      itm(content: {:string, u}) -> str_len(s, u)
+      itm(content: u) when is_binary(u) -> str_len(s, u)
       _ -> itm(it, :len)
     end
   end
@@ -23,8 +22,10 @@ defmodule Yex.Pure.Text do
   def str_len(_s, u), do: byte_size(u)
 
   # clock offset inside a string item for an index offset
-  defp block_offset(%{offset_kind: :utf16}, _u, n), do: n
-  defp block_offset(_s, u, n), do: Content.utf16_offset_for_bytes(u, n)
+  defp block_offset(%{offset_kind: :utf16}, _u, _len, n), do: n
+  # (as many bytes as units: all of it is ASCII)
+  defp block_offset(_s, u, len, n) when byte_size(u) == len, do: min(n, len)
+  defp block_offset(_s, u, _len, n), do: Content.utf16_offset_for_bytes(u, n)
 
   # visible length in offset-kind units, kept up to date by Store.integrate / delete
   def length(s, bid) do
@@ -51,7 +52,7 @@ defmodule Yex.Pure.Text do
 
     acc =
       case it do
-        itm(deleted: false, content: {:string, u}) -> [u | acc]
+        itm(deleted: false, content: u) when is_binary(u) -> [u | acc]
         _ -> acc
       end
 
@@ -170,7 +171,7 @@ defmodule Yex.Pure.Text do
         pos
       else
         case itm(it, :content) do
-          {:string, _} -> %{pos | index: pos.index + index_len(s, it)}
+          u when is_binary(u) -> %{pos | index: pos.index + index_len(s, it)}
           {:embed, _} -> %{pos | index: pos.index + itm(it, :len)}
           {:type, _, _} -> %{pos | index: pos.index + itm(it, :len)}
           {:format, k, v} -> %{pos | attrs: update_attrs(pos.attrs, k, v)}
@@ -199,15 +200,15 @@ defmodule Yex.Pure.Text do
 
   defp insert_plain(s, bid, %{left: left, right: right, index: at} = pos, u) do
     marks = Store.marks(s, bid)
-    before = length(s, bid)
 
-    case Store.extend_own_string(s, bid, left, right, u) do
+    case Store.extend_own(s, bid, left, right, u) do
       nil ->
+        before = length(s, bid)
         {s, id} = Types.create_item(s, bid, left, right, {:string, u})
         shift_marks(s, bid, marks, at, length(s, bid) - before, {at, id, pos.attrs})
 
       s ->
-        shift_marks(s, bid, marks, at, length(s, bid) - before, nil)
+        shift_marks(s, bid, marks, at, str_len(s, u), nil)
     end
   end
 
@@ -371,7 +372,7 @@ defmodule Yex.Pure.Text do
   defp split_at(s, it, n) do
     off =
       case itm(it, :content) do
-        {:string, u} -> block_offset(s, u, n)
+        u when is_binary(u) -> block_offset(s, u, itm(it, :len), n)
         _ -> n
       end
 
@@ -594,7 +595,7 @@ defmodule Yex.Pure.Text do
       delta_loop(s, itm(it, :right), attrs, buf, ops)
     else
       case itm(it, :content) do
-        {:string, u} ->
+        u when is_binary(u) ->
           delta_loop(s, itm(it, :right), attrs, [u | buf], ops)
 
         {:format, k, v} ->
@@ -644,7 +645,7 @@ defmodule Yex.Pure.Text do
       raw_loop(s, itm(it, :right), attrs, buf, ops)
     else
       case itm(it, :content) do
-        {:string, u} ->
+        u when is_binary(u) ->
           raw_loop(s, itm(it, :right), attrs, [u | buf], ops)
 
         {:format, k, v} ->
@@ -700,7 +701,7 @@ defmodule Yex.Pure.Text do
     diff_loop(s, itm(it, :right), hi, lo, acc)
   end
 
-  defp diff_item(_s, it, {:string, u}, hi, lo, acc) do
+  defp diff_item(_s, it, u, hi, lo, acc) when is_binary(u) do
     acc = if hi == nil, do: acc, else: diff_change(it, hi, lo, acc)
     %{acc | buf: [u | acc.buf]}
   end
@@ -886,13 +887,13 @@ defmodule Yex.Pure.Text do
 
   defp fmt_gap_end(s, id, fmts) do
     case Store.item(s, id) do
-      it when not itm(it, :deleted) and elem(itm(it, :content), 0) != :format ->
+      itm(deleted: false, content: {:format, k, _}) = it ->
+        fmt_gap_end(s, itm(it, :right), Map.put(fmts, k, id))
+
+      itm(deleted: false) = it ->
         if Store.countable?(it),
           do: {id, fmts},
           else: fmt_gap_end(s, itm(it, :right), fmts)
-
-      itm(deleted: false, content: {:format, k, _}) = it ->
-        fmt_gap_end(s, itm(it, :right), Map.put(fmts, k, id))
 
       it ->
         fmt_gap_end(s, itm(it, :right), fmts)

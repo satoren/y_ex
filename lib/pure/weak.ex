@@ -156,7 +156,7 @@ defmodule Yex.Pure.Weak do
     |> Enum.flat_map(fn
       {it, from, n} ->
         case itm(it, :content) do
-          {:string, u} -> [Content.slice16(u, from, n)]
+          u when is_binary(u) -> [Content.slice16(u, from, n)]
           _ -> []
         end
     end)
