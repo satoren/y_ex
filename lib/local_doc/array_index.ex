@@ -32,7 +32,7 @@ defmodule Yex.LocalDoc.Array.Index do
         part =
           case itm(it, :content) do
             {kind, _, _} when kind in [:type, :doc] -> {:item, it}
-            {:string, _} = c -> {:chars, List.to_tuple(Content.values(c))}
+            c when is_binary(c) -> {:chars, List.to_tuple(Content.values(c))}
             c -> {:values, List.to_tuple(Content.values(c))}
           end
 

@@ -31,7 +31,7 @@ defmodule Yex.Pure.Sticky do
   defp at_found({:at, {c, k} = id, rel}, s, _bid, assoc) do
     off =
       case itm(Store.item(s, id), :content) do
-        {:string, u} when s.offset_kind != :utf16 ->
+        u when is_binary(u) and s.offset_kind != :utf16 ->
           # :before stepped one byte back, which may land inside a multi-byte
           # character: snap to its start, like yrs
           Content.utf16_offset_for_bytes(u, char_start(u, rel))
@@ -64,8 +64,11 @@ defmodule Yex.Pure.Sticky do
 
       off =
         case itm(it, :content) do
-          {:string, u} when s.offset_kind != :utf16 -> Content.utf16_offset_for_bytes(u, rel)
-          _ -> rel
+          u when is_binary(u) and s.offset_kind != :utf16 ->
+            Content.utf16_offset_for_bytes(u, rel)
+
+          _ ->
+            rel
         end
 
       {c, k + off}
@@ -180,7 +183,7 @@ defmodule Yex.Pure.Sticky do
 
     case itm(it, :content) do
       _ when itm(it, :deleted) -> 0
-      {:string, u} -> units_to_index(s, u, st)
+      u when is_binary(u) -> units_to_index(s, u, st)
       _ -> if Store.countable?(it), do: st, else: 0
     end
   end

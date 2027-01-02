@@ -21,7 +21,7 @@ defmodule Yex.ContentTailTest do
 
   test "tail/3 is the right side of split/2" do
     for s <- ["abcdef", "aéb", "日本語テキスト", "a😀b日😀😀é", "😀", "é", "👨‍👩‍👧x"] do
-      check({:string, s})
+      check(s)
     end
 
     check({:any, [1, "two", nil, 4]})
@@ -45,7 +45,7 @@ defmodule Yex.ContentTailTest do
       end
 
       for s <- [String.duplicate("a", 3000), String.duplicate("日😀", 1000)] do
-        assert Content.split({:string, s}, offset, 3000) == Content.split({:string, s}, offset)
+        assert Content.split(s, offset, 3000) == Content.split(s, offset)
       end
     end
   end

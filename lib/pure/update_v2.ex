@@ -335,7 +335,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp write_content(e, {:binary, b}, _), do: rest(e, Lib0.var_buf(b))
   # a string item's length is its UTF-16 length, so the string column need not recount it
-  defp write_content(e, {:string, u}, len), do: push(e, :str, {u, len})
+  defp write_content(e, u, len) when is_binary(u), do: push(e, :str, {u, len})
   defp write_content(e, {:embed, v}, _), do: rest(e, Lib0.any(v))
   defp write_content(e, {:format, k, v}, _), do: e |> write_key(k) |> rest(Lib0.any(v))
 
@@ -659,7 +659,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp read_content(d, 4) do
     {u, d} = rd_str16(d)
-    {{:string, u}, Content.len16(u), d}
+    {u, Content.len16(u), d}
   end
 
   defp read_content(d, 5) do

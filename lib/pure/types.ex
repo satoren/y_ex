@@ -4,7 +4,7 @@ defmodule Yex.Pure.Types do
   import Yex.Pure.Item
   @compile {:inline, input_content: 2}
   alias Yex.LocalDoc
-  alias Yex.Pure.{Content, Store, Subdocs}
+  alias Yex.Pure.{Content, Names, Store, Subdocs}
 
   # ------------------------------------------------------------------ inputs
 
@@ -139,7 +139,7 @@ defmodule Yex.Pure.Types do
     case itm(it, :content) do
       {:type, _, _} -> out_type(s, {:item, itm(it, :id)})
       {:doc, guid, opts} -> Subdocs.value(guid, opts)
-      {:string, _} -> Enum.at(Content.values(itm(it, :content)), i)
+      u when is_binary(u) -> Enum.at(Content.values(itm(it, :content)), i)
       c -> c |> Content.values() |> Enum.at(i) |> out_any()
     end
   end
@@ -176,6 +176,7 @@ defmodule Yex.Pure.Types do
     origin = if left, do: Store.last_id(Store.item(s, left)), else: nil
 
     {content, rest} = input_content(s, input)
+    {s, parent_sub, content} = Names.share(s, parent_sub, content)
 
     it =
       itm(
@@ -185,10 +186,9 @@ defmodule Yex.Pure.Types do
         right: right,
         origin: origin,
         right_origin: right,
-        parent: bid,
+        parent: Store.own_bid(s, bid),
         parent_sub: parent_sub,
-        content: content,
-        ulen: Store.string_bytes(content)
+        content: content
       )
 
     {s, id} = Store.integrate(s, it)
@@ -197,7 +197,7 @@ defmodule Yex.Pure.Types do
   end
 
   # {content, what to fill the new type with}
-  defp input_content(_s, {:string, _} = content), do: {content, nil}
+  defp input_content(_s, {:string, u}), do: {u, nil}
   defp input_content(_s, {:any, v}), do: {{:any, [v]}, nil}
   defp input_content(_s, {:any_list, vs}), do: {{:any, vs}, nil}
   defp input_content(_s, {:embed, _} = content), do: {content, nil}

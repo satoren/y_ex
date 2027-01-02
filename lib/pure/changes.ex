@@ -144,7 +144,7 @@ defmodule Yex.Pure.Changes do
       {content, _} = if len < olen - (k - ok), do: Content.split(rest, len), else: {rest, nil}
 
       s
-      |> Store.put_item(itm(it, content: content, ulen: Content.ulen(content)))
+      |> Store.put_item(itm(it, content: content))
       |> put_old_branch(old, {:item, {c, k}}, content)
     else
       _ -> s

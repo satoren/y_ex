@@ -3,7 +3,7 @@ defmodule Yex.Pure.Update do
   # Yjs update format v1: decoding, encoding and integration.
   import Bitwise
   import Yex.Pure.Item
-  alias Yex.Pure.{Bulk, Content, Lib0, Store, Weak}
+  alias Yex.Pure.{Bulk, Content, Lib0, Names, Store, Weak}
   @compile {:inline, read_id: 1, gc_item?: 1, missing_id: 2, read_parent: 2}
   @compile {:inline, left_of: 2, right_of: 2, info: 4, flag: 2}
   @compile {:inline, packed: 1, bits: 1, packed_id: 2, put_whole: 3, put_between: 6, put_id: 2}
@@ -188,7 +188,9 @@ defmodule Yex.Pure.Update do
   defp direct_struct(s, r, client, _state, st), do: direct_general(s, r, client, st)
 
   defp direct_general(s, r, client, st) do
-    case direct_loop(s, [st], -1) do
+    {s, structs} = Names.share_all(s, [st])
+
+    case direct_loop(s, structs, -1) do
       {s, [], _} -> direct_ds(s, r, [])
       {s, left, _} -> direct_ds(s, r, [{client, left}])
     end
@@ -245,6 +247,8 @@ defmodule Yex.Pure.Update do
   defp direct_structs(s, r, n, at_once, client, clock, prev) do
     case read_new(r, n, client, clock, Store.get_state(s, client), at_once, []) do
       {structs, r, n, clock} ->
+        {s, structs} = Names.share_all(s, structs)
+
         case direct_loop(s, structs, prev) do
           {s, [], prev} -> direct_structs(s, r, n, at_once, client, clock, prev)
           {s, left, _} -> direct_left(s, left, read_new(r, n, client, clock, 0, :infinity, []))
@@ -485,8 +489,8 @@ defmodule Yex.Pure.Update do
 
   # A whole struct. The bytes of its own client are at hand: typing makes mostly strings whose
   # origins are of the same client.
-  defp put_whole(acc, itm(content: {:string, s}, origin: o, right_origin: ro) = it, own)
-       when o != nil or ro != nil,
+  defp put_whole(acc, itm(content: s, origin: o, right_origin: ro) = it, own)
+       when is_binary(s) and (o != nil or ro != nil),
        do: put_between(acc, 4, it, own, byte_size(s), s)
 
   defp put_whole(acc, itm(content: {:deleted}, origin: o, right_origin: ro, len: len) = it, own)
@@ -547,7 +551,7 @@ defmodule Yex.Pure.Update do
   defp put_parent(acc, nil, key), do: put_str(<<acc::binary, 1, 0>>, key)
 
   defp put_content(acc, {:deleted}, len), do: put_uint(acc, len)
-  defp put_content(acc, {:string, str}, _len), do: put_str(acc, str)
+  defp put_content(acc, str, _len) when is_binary(str), do: put_str(acc, str)
 
   defp put_content(acc, {:any, values}, len),
     do: Enum.reduce(values, put_uint(acc, len), &put_any(&2, &1))
@@ -706,7 +710,7 @@ defmodule Yex.Pure.Update do
   defp put_one(acc, it, 0), do: put_item(acc, it, 0)
 
   defp put_one(acc, itm(id: {c, k}, len: len, right_origin: ro, content: content) = it, offset)
-       when elem(content, 0) in [:string, :any, :any_chunks] do
+       when is_binary(content) or elem(content, 0) in [:any, :any_chunks] do
     {rc, rcs, rk, rks} = packed_id(ro, nil)
     ok = k + offset - 1
 
@@ -794,7 +798,9 @@ defmodule Yex.Pure.Update do
       |> Map.keys()
       |> Enum.sort(:desc)
       |> Enum.reduce({s, []}, fn c, {s, rest} ->
-        case direct_loop(s, Map.fetch!(structs_by_client, c), -1) do
+        {s, structs} = Names.share_all(s, Map.fetch!(structs_by_client, c))
+
+        case direct_loop(s, structs, -1) do
           {s, [], _} -> {s, rest}
           {s, left, _} -> {s, [{c, left} | rest]}
         end
@@ -1069,8 +1075,7 @@ defmodule Yex.Pure.Update do
         right_origin: right,
         parent: parent,
         parent_sub: parent_sub,
-        content: st.content,
-        ulen: Store.string_bytes(st.content)
+        content: st.content
       )
 
     # the struct is new here (it starts past the state) and its neighbours
@@ -1107,7 +1112,7 @@ defmodule Yex.Pure.Update do
   defp struct_parent(s, {:id, pid}, key, _near) do
     with itm(content: {:type, _, _}, id: start) <- Store.get_item(s, pid),
          true <- is_map_key(s.branches, {:item, start}) do
-      {s, {:item, start}, key}
+      {s, Store.own_bid(s, {:item, start}), key}
     else
       _ -> {s, nil, nil}
     end

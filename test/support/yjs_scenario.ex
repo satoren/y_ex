@@ -195,10 +195,17 @@ defmodule Yex.YjsScenario do
        when lk + ll == rk do
     if r.origin == {c, lk + ll - 1} and r.right_origin == l.right_origin do
       case {l.content, r.content} do
-        {{:string, a}, {:string, b}} -> [%{l | len: ll + r.len, content: {:string, a <> b}} | acc]
-        {{:any, a}, {:any, b}} -> [%{l | len: ll + r.len, content: {:any, a ++ b}} | acc]
-        {{:deleted}, {:deleted}} -> [%{l | len: ll + r.len} | acc]
-        _ -> [r, l | acc]
+        {{:any, a}, {:any, b}} ->
+          [%{l | len: ll + r.len, content: {:any, a ++ b}} | acc]
+
+        {{:deleted}, {:deleted}} ->
+          [%{l | len: ll + r.len} | acc]
+
+        {a, b} when is_binary(a) and is_binary(b) ->
+          [%{l | len: ll + r.len, content: a <> b} | acc]
+
+        _ ->
+          [r, l | acc]
       end
     else
       [r, l | acc]

@@ -1,13 +1,13 @@
 defmodule Yex.Pure.Content do
   @moduledoc false
-  # Item contents. Strings are kept as UTF-16BE binaries so that clocks (UTF-16 code units,
-  # as in Yjs) map directly to byte offsets.
+  # Item contents. Text, which most items have, is a plain binary: a tuple around it would take
+  # as much memory as a short text. All others are tuples.
   #
   #   {:gc}                      GC struct (no parent)
   #   {:deleted}                 ContentDeleted (length in the item)
   #   {:json, [term]}            ContentJSON
   #   {:binary, bin}             ContentBinary
-  #   {:string, utf8}            ContentString (valid UTF-8; clock length = UTF-16 units)
+  #   utf8 (a binary)            ContentString (valid UTF-8; clock length = UTF-16 units)
   #   {:embed, term}             ContentEmbed
   #   {:format, key, term}       ContentFormat
   #   {:type, kind, tag}         ContentType (branch lives in state.branches)
@@ -26,7 +26,7 @@ defmodule Yex.Pure.Content do
   def ref({:json, _}), do: 2
   def ref({:json_chunks, _, _}), do: 2
   def ref({:binary, _}), do: 3
-  def ref({:string, _}), do: 4
+  def ref(s) when is_binary(s), do: 4
   def ref({:embed, _}), do: 5
   def ref({:format, _, _}), do: 6
   def ref({:type, _, _}), do: 7
@@ -39,7 +39,7 @@ defmodule Yex.Pure.Content do
   def countable?({:gc}), do: false
   def countable?(_), do: true
 
-  def len({:string, s}), do: len16(s)
+  def len(s) when is_binary(s), do: len16(s)
   def len({:any, l}), do: length(l)
   def len({:any_chunks, _, n}), do: n
   def len({:json, l}), do: length(l)
@@ -55,9 +55,9 @@ defmodule Yex.Pure.Content do
   end: a text that is cut into pieces from its end would otherwise be read whole each time.
   Lists put what is in front of the place into chunks, for the same reason.
   """
-  def split({:string, s}, offset, len) when byte_size(s) == len, do: cut({:ok, offset}, s)
+  def split(s, offset, len) when is_binary(s) and byte_size(s) == len, do: cut({:ok, offset}, s)
 
-  def split({:string, s}, offset, len) when 4 * (len - offset) < offset,
+  def split(s, offset, len) when is_binary(s) and 4 * (len - offset) < offset,
     do: s |> byte_from_end(len - offset, byte_size(s)) |> cut(s)
 
   # (merges can leave many short chunks)
@@ -71,7 +71,7 @@ defmodule Yex.Pure.Content do
   def split(c, offset, _len), do: split(c, offset)
 
   # Splits at `offset` (offset in clock units). Deleted/gc length lives in the item.
-  def split({:string, s}, offset), do: s |> byte_at16(offset) |> cut(s)
+  def split(s, offset) when is_binary(s), do: s |> byte_at16(offset) |> cut(s)
 
   def split({:any, l}, offset) when offset > @long do
     {chunks, rest} = chunks(l, offset, [])
@@ -125,31 +125,30 @@ defmodule Yex.Pure.Content do
   end
 
   defp cut({:ok, b}, s) do
-    {a, rest} = :erlang.split_binary(s, b)
-    {{:string, a}, {:string, rest}}
+    :erlang.split_binary(s, b)
   end
 
   # the offset falls inside a surrogate pair: both halves become U+FFFD (as yrs does)
   defp cut({:mid, b}, s) do
     {a, <<_::binary-size(4), rest::binary>>} = :erlang.split_binary(s, b)
-    {{:string, a <> "\uFFFD"}, {:string, "\uFFFD" <> rest}}
+    {a <> "\uFFFD", "\uFFFD" <> rest}
   end
 
   @doc "Content that was split, for the document to keep (see Lib0.own/1)."
-  def own({:string, s}), do: {:string, Lib0.own(s)}
+  def own(s) when is_binary(s), do: Lib0.own(s)
   def own(c), do: c
 
   @doc """
   What `split/2` has on the right, for content of `len` units, found from the end: a
   keystroke goes out as the last unit of all the text it was merged into.
   """
-  def tail({:string, s}, offset, len) when byte_size(s) == len,
-    do: {:string, binary_part(s, offset, len - offset)}
+  def tail(s, offset, len) when is_binary(s) and byte_size(s) == len,
+    do: binary_part(s, offset, len - offset)
 
-  def tail({:string, s} = c, offset, len) do
+  def tail(s, offset, len) when is_binary(s) do
     case byte_from_end(s, len - offset, byte_size(s)) do
-      {:ok, b} -> {:string, binary_part(s, b, byte_size(s) - b)}
-      {:mid, _} -> elem(split(c, offset), 1)
+      {:ok, b} -> binary_part(s, b, byte_size(s) - b)
+      {:mid, _} -> elem(split(s, offset), 1)
     end
   end
 
@@ -182,7 +181,7 @@ defmodule Yex.Pure.Content do
 
   defp last_values([{len, chunk} | _], n, acc), do: Enum.drop(chunk, len - n) ++ acc
 
-  def mergeable?({:string, _}, {:string, _}), do: true
+  def mergeable?(a, b) when is_binary(a) or is_binary(b), do: is_binary(a) and is_binary(b)
 
   def mergeable?(a, b) when elem(a, 0) in [:any, :any_chunks],
     do: elem(b, 0) in [:any, :any_chunks]
@@ -196,10 +195,10 @@ defmodule Yex.Pure.Content do
 
   # (`<>` leaves room to append more, outside of the heap and 256 bytes at least: too much for
   # a word. Up to 64 bytes this makes a binary on the heap.)
-  def merge({:string, a}, {:string, b}) when byte_size(a) + byte_size(b) <= 64,
-    do: {:string, IO.iodata_to_binary([a, b])}
+  def merge(a, b) when is_binary(a) and byte_size(a) + byte_size(b) <= 64,
+    do: IO.iodata_to_binary([a, b])
 
-  def merge({:string, a}, {:string, b}), do: {:string, a <> b}
+  def merge(a, b) when is_binary(a), do: a <> b
   def merge({:deleted}, {:deleted}), do: {:deleted}
   def merge({:gc}, {:gc}), do: {:gc}
 
@@ -225,7 +224,7 @@ defmodule Yex.Pure.Content do
   def values({:binary, b}), do: [{:buffer, b}]
   def values({:embed, e}), do: [e]
 
-  def values({:string, s}),
+  def values(s) when is_binary(s),
     do:
       s |> String.codepoints() |> Enum.flat_map(&if(byte_size(&1) == 4, do: [&1, ""], else: [&1]))
 
@@ -251,7 +250,7 @@ defmodule Yex.Pure.Content do
   @doc "A decoded string content and its length: `{content, len}`. One pass checks the UTF-8 and counts."
   def string_content(s) do
     len = valid_len16(s, 0)
-    {{:string, Lib0.own(s)}, len}
+    {Lib0.own(s), len}
   end
 
   # UTF-16 length of a valid UTF-8 string, throws otherwise (same rules as String.valid?/1).
@@ -330,14 +329,9 @@ defmodule Yex.Pure.Content do
 
   @doc "Substring by UTF-16 units (from, count)."
   def slice16(s, from, n) do
-    {_, rest} = split16(s, from)
-    {taken, _} = split16(rest, n)
+    {_, rest} = split(s, from)
+    {taken, _} = split(rest, n)
     taken
-  end
-
-  defp split16(s, n) do
-    {{:string, a}, {:string, b}} = split({:string, s}, n)
-    {a, b}
   end
 
   @doc "UTF-8 bytes of the first `n` UTF-16 units (a pair cut in two counts whole, as in yrs)."
@@ -365,10 +359,6 @@ defmodule Yex.Pure.Content do
   defp ufb(<<_, _::binary>>, nb, u) when nb > 0, do: u + 1
   defp ufb(_, _, u), do: u
 
-  @doc "UTF-8 byte length of string content (nil for other content)."
-  def ulen({:string, s}), do: byte_size(s)
-  def ulen(_), do: nil
-
   def utf16_offset_for_bytes(s, byte_off), do: units_for_bytes(s, byte_off)
 
   # ---- encoding (v1) ----
@@ -380,7 +370,7 @@ defmodule Yex.Pure.Content do
 
   def encode({:json_chunks, _, _} = c), do: encode({:json, values(c)})
   def encode({:binary, b}), do: Lib0.var_buf(b)
-  def encode({:string, s}), do: Lib0.var_string(s)
+  def encode(s) when is_binary(s), do: Lib0.var_string(s)
   # (JSON has no undefined, which peers take only in a ContentJSON)
   def encode({:embed, e}), do: Lib0.var_string(embed_json(e))
   def encode({:format, k, v}), do: [Lib0.var_string(k), Lib0.var_string(embed_json(v))]

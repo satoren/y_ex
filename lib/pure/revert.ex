@@ -296,7 +296,7 @@ defmodule Yex.Pure.Revert do
     if Content.len(content) != len do
       s
     else
-      it = itm(it, content: content, ulen: Content.ulen(content))
+      it = itm(it, content: content)
 
       # a struct inside a deleted type lost its place to the garbage collection too
       it =

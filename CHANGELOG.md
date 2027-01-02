@@ -14,8 +14,9 @@ the commit history.
 
 ### Changed
 
-- `Yex.LocalDoc` takes less memory: about 15% less for a text with many edits. What remains of
-  a long text or a large update no longer keeps all of it in memory.
+- `Yex.LocalDoc` takes less memory: between a fifth and a quarter less for texts
+  with many edits, paragraphs of an editor and arrays of maps. What remains of a long text
+  or a large update no longer keeps all of it in memory.
 
 ## [0.16.0] - 2026-12-30
 

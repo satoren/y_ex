@@ -37,6 +37,8 @@ defmodule Yex.Pure.Store do
             extra: %{},
             # delete set of the whole store: {normalized, pending ranges}, see ds_from_store/1
             dsx: {%{}, []},
+            # names that occur often, each by itself, see Names
+            names: %{},
             # how many characters were split in two, see marks/2
             breaks: 0,
             # search markers: bid => [{index, item_id, attrs}], see marker/3
@@ -46,10 +48,36 @@ defmodule Yex.Pure.Store do
 
   # ---------------------------------------------------------------- branches
 
-  def new_branch(kind, tag \\ nil, item \\ nil),
-    do: %{start: nil, map: %{}, len: 0, ilen: 0, kind: kind, tag: tag, item: item}
+  def new_branch(bid, kind, tag \\ nil),
+    do: %{start: nil, map: %{}, len: 0, ilen: 0, kind: kind, tag: tag, bid: bid}
+
+  @doc "The branch of a type that has held formats."
+  # (Written out so that all such branches have their keys in common. Map.put/3 would make
+  # each one a tuple of its own for them.)
+  def with_formats(%{fmt: true} = b), do: b
+
+  def with_formats(%{start: start, map: map, len: len, ilen: ilen} = b) do
+    %{
+      start: start,
+      map: map,
+      len: len,
+      ilen: ilen,
+      kind: b.kind,
+      tag: b.tag,
+      bid: b.bid,
+      fmt: true
+    }
+  end
 
   def branch(s, bid), do: Map.get(s.branches, bid)
+
+  @doc "`bid` as the tuple that the branch itself has, for items to keep (see find_start/2)."
+  def own_bid(%{branches: branches}, bid) do
+    case branches do
+      %{^bid => %{bid: own}} -> own
+      _ -> bid
+    end
+  end
 
   # ---------------------------------------------------------------- search markers
   #
@@ -220,11 +248,13 @@ defmodule Yex.Pure.Store do
 
   def clear_marks(s, _bid), do: s
 
-  def put_branch(s, bid, b), do: %{s | branches: Map.put(s.branches, bid, b)}
+  # (Map.put/3 takes the key it is given for the one it had: that is to stay the tuple that
+  # the items have as their parent)
+  def put_branch(s, _bid, %{bid: bid} = b), do: %{s | branches: Map.put(s.branches, bid, b)}
 
   def update_branch(s, bid, fun) do
     case s.branches do
-      %{^bid => b} -> %{s | branches: Map.put(s.branches, bid, fun.(b))}
+      %{^bid => b} -> put_branch(s, bid, fun.(b))
       _ -> s
     end
   end
@@ -237,13 +267,13 @@ defmodule Yex.Pure.Store do
       %{^bid => %{kind: k} = b} ->
         if kind != :undefined and (k == :undefined or k != kind) do
           b = %{b | kind: kind, tag: tag || b.tag}
-          {put_branch(s, bid, b), bid}
+          {put_branch(s, b.bid, b), b.bid}
         else
-          {s, bid}
+          {s, b.bid}
         end
 
       _ ->
-        {put_branch(s, bid, new_branch(kind, tag)), bid}
+        {put_branch(s, bid, new_branch(bid, kind, tag)), bid}
     end
   end
 
@@ -445,13 +475,17 @@ defmodule Yex.Pure.Store do
 
   # What Content.split/3 goes through: a string from the nearer end (in ASCII the place is
   # known), a list from its start, and chunks from their end.
-  defp charge_split(s, itm(len: len, ulen: len), _diff), do: s
+  defp charge_split(s, itm(len: len, content: u), _diff)
+       when is_binary(u) and byte_size(u) == len,
+       do: s
 
-  defp charge_split(s, itm(len: len, content: content), diff) when len > @units_per_step do
+  defp charge_split(s, itm(len: len, content: u), diff)
+       when is_binary(u) and len > @units_per_step,
+       do: charge(s, div(min(diff, len - diff), @units_per_step))
+
+  defp charge_split(s, itm(len: len, content: content), diff)
+       when is_tuple(content) and len > @units_per_step do
     case elem(content, 0) do
-      :string ->
-        charge(s, div(min(diff, len - diff), @units_per_step))
-
       kind when kind in [:any, :json] ->
         charge(s, div(diff, @units_per_step))
 
@@ -494,14 +528,11 @@ defmodule Yex.Pure.Store do
     {lc, rc} = Content.split(itm(left, :content), diff, len)
     s = if broken?(itm(left, :content), lc, rc), do: broke(s, left, lc, rc), else: s
     {lc, rc} = {Content.own(lc), Content.own(rc)}
-    lu = Content.ulen(lc)
-    ru = Content.ulen(rc)
 
     right =
       itm(left,
         id: {c, k + diff},
         len: len - diff,
-        ulen: ru,
         left: itm(left, :id),
         origin: last_id(itm(left, len: diff)),
         content: rc,
@@ -512,7 +543,7 @@ defmodule Yex.Pure.Store do
           end
       )
 
-    left = itm(left, len: diff, right: itm(right, :id), content: lc, ulen: lu)
+    left = itm(left, len: diff, right: itm(right, :id), content: lc)
 
     s =
       s
@@ -539,13 +570,13 @@ defmodule Yex.Pure.Store do
     {s, itm(left, :id), itm(right, :id)}
   end
 
-  defp broken?({:string, u}, {:string, a}, {:string, b}),
+  defp broken?(u, a, b) when is_binary(u),
     do: byte_size(u) != byte_size(a) + byte_size(b)
 
   defp broken?(_, _, _), do: false
 
   # a character cut in two became two U+FFFD, which are longer in bytes
-  defp broke(s, itm(parent: bid, content: {:string, u}) = it, {:string, a}, {:string, b}) do
+  defp broke(s, itm(parent: bid, content: u) = it, a, b) do
     grown = Yex.Pure.Text.str_len(s, a <> b) - Yex.Pure.Text.str_len(s, u)
 
     s =
@@ -624,14 +655,13 @@ defmodule Yex.Pure.Store do
 
   # ---------------------------------------------------------------- integrate
 
-  # the `ulen` of a new item
-  def string_bytes({:string, str}), do: byte_size(str)
-  def string_bytes(_content), do: nil
-
   def countable?(it), do: Content.countable?(itm(it, :content))
 
+  defguardp extendable(content)
+            when is_binary(content) or elem(content, 0) in [:any, :any_chunks]
+
   @doc """
-  Typing fast path: appends `content` (`{:string, u}` or `{:any, values}`) to `lid`, the
+  Typing fast path: appends `content` (text or `{:any, values}`) to `lid`, the
   client's own last struct, instead of integrating a new struct right after it. The
   result is exactly what the commit merge would make of the new struct, minus the
   work. Returns nil when that does not hold (or when observers / undo managers want
@@ -661,7 +691,7 @@ defmodule Yex.Pure.Store do
             right_origin: ^right
           ) = l
       }
-      when elem(lc, 0) in [:string, :any, :any_chunks] ->
+      when extendable(lc) ->
         if Map.get(s.sv, c, 0) == k + len and Content.mergeable?(lc, content) and
              parent_alive?(s, bid),
            do: extend_struct(s, bid, l, content)
@@ -692,7 +722,7 @@ defmodule Yex.Pure.Store do
            right: ^right,
            right_origin: ^right
          ) = l
-         when elem(lc, 0) in [:string, :any, :any_chunks] <- item(s, lid),
+         when extendable(lc) <- item(s, lid),
          true <- Content.mergeable?(lc, content) and parent_alive?(s, bid) do
       s = s |> clear_marks(bid) |> extend_struct(bid, l, content)
       # (what took something in looks at the struct before it again, see try_merge_left/2)
@@ -705,29 +735,25 @@ defmodule Yex.Pure.Store do
   def extend_received(_s, _c, _clock, _right, _content), do: nil
 
   # `content` goes onto the end of struct `l`, the last of its client
-  defp extend_struct(s, bid, itm(id: {c, k} = id, len: len, ulen: ulen) = l, content) do
+  defp extend_struct(s, bid, itm(id: {c, k} = id, len: len) = l, content) do
     plen = Content.len(content)
-    pulen = Content.ulen(content)
-    ulen = if is_integer(ulen) and is_integer(pulen), do: ulen + pulen
     merged = Content.merge(itm(l, :content), content)
-    part = itm(content: content, len: plen, ulen: pulen)
+    part = itm(content: content, len: plen)
     b = branch(s, bid)
     b = %{b | len: b.len + plen, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
 
     %{
       touch(s, c)
-      | items: Map.put(s.items, id, itm(l, len: len + plen, content: merged, ulen: ulen)),
+      | items: Map.put(s.items, id, itm(l, len: len + plen, content: merged)),
         sv: Map.put(s.sv, c, k + len + plen),
-        branches: Map.put(s.branches, bid, b)
+        branches: Map.put(s.branches, b.bid, b)
     }
   end
 
-  def extend_own_string(s, bid, lid, right, u), do: extend_own(s, bid, lid, right, {:string, u})
-
   defp parent_alive?(s, bid) do
     case branch(s, bid) do
-      %{item: nil} -> true
-      %{item: pid} -> not itm(item(s, pid), :deleted)
+      %{bid: {:root, _}} -> true
+      %{bid: {:item, pid}} -> not itm(item(s, pid), :deleted)
       _ -> false
     end
   end
@@ -750,8 +776,7 @@ defmodule Yex.Pure.Store do
         left: left,
         origin: last_id(left_it),
         content: rc,
-        len: itm(it, :len) - offset,
-        ulen: Content.ulen(rc)
+        len: itm(it, :len) - offset
       )
 
     integrate(s, it, 0)
@@ -840,10 +865,9 @@ defmodule Yex.Pure.Store do
 
   # what a live struct adds to its list's length and index length, nil when nothing
   defp len_add(_s, itm(deleted: true)), do: nil
-  defp len_add(%{offset_kind: :utf16}, itm(content: {:string, _}, len: l)), do: {l, l}
+  defp len_add(%{offset_kind: :utf16}, itm(content: u, len: l)) when is_binary(u), do: {l, l}
 
-  defp len_add(_s, itm(content: {:string, _}, len: l, ulen: u)) when is_integer(u),
-    do: {l, u}
+  defp len_add(_s, itm(content: u, len: l)) when is_binary(u), do: {l, byte_size(u)}
 
   defp len_add(s, it) do
     if countable?(it), do: {itm(it, :len), Yex.Pure.Text.index_len(s, it)}
@@ -856,8 +880,8 @@ defmodule Yex.Pure.Store do
     if right_it, do: Map.put(items, itm(right_it, :id), itm(right_it, left: id)), else: items
   end
 
-  defp branch_deleted?(_s, %{item: nil}), do: false
-  defp branch_deleted?(s, %{item: pid}), do: itm(item(s, pid), :deleted)
+  defp branch_deleted?(_s, %{bid: {:root, _}}), do: false
+  defp branch_deleted?(s, %{bid: {:item, pid}}), do: itm(item(s, pid), :deleted)
 
   defp integrate_general(%{items: items} = s, it) do
     itm(id: id, parent: parent, parent_sub: key) = it
@@ -1134,7 +1158,7 @@ defmodule Yex.Pure.Store do
     bid = {:item, id}
 
     case branch(s, bid) do
-      nil -> s |> put_branch(bid, new_branch(kind, tag, id)) |> note_weak(kind, bid)
+      nil -> s |> put_branch(bid, new_branch(bid, kind, tag)) |> note_weak(kind, bid)
       _ -> s
     end
   end
@@ -1155,7 +1179,7 @@ defmodule Yex.Pure.Store do
     s =
       case s.branches do
         %{^p => %{fmt: true}} -> s
-        %{^p => b} -> s |> put_branch(p, Map.put(b, :fmt, true)) |> note_formats()
+        %{^p => b} -> s |> put_branch(p, with_formats(b)) |> note_formats()
         _ -> s
       end
 
@@ -1372,7 +1396,7 @@ defmodule Yex.Pure.Store do
   @doc "Whether the type `bid` was created since the state vector `before`, or is deleted."
   def created_here?(s, before, bid) do
     case branch(s, bid) do
-      %{item: {c, k} = pid} ->
+      %{bid: {:item, {c, k} = pid}} ->
         k >= Map.get(before, c, 0) or
           case find_start(s, pid) do
             nil -> false
@@ -1644,10 +1668,9 @@ defmodule Yex.Pure.Store do
         it = item(s, sid)
 
         s =
-          if itm(it, :deleted) and itm(it, :content) not in [{:gc}, {:deleted}] and
-               not itm(it, :keep),
-             do: gc_item(s, it, false),
-             else: s
+          if itm(it, :deleted) and itm(it, :content) not in [{:gc}, {:deleted}],
+            do: gc_item(s, it, false),
+            else: s
 
         next = k + itm(it, :len)
         if next < end_clock, do: gc_range(s, client, next, end_clock), else: s
@@ -1895,15 +1918,10 @@ defmodule Yex.Pure.Store do
   end
 
   defp merged(left, right) do
-    lu = itm(left, :ulen)
-    ru = itm(right, :ulen)
-
     itm(left,
       len: itm(left, :len) + itm(right, :len),
       content: Content.merge(itm(left, :content), itm(right, :content)),
-      ulen: if(lu && ru, do: lu + ru),
-      right: itm(right, :right),
-      keep: itm(left, :keep) or itm(right, :keep)
+      right: itm(right, :right)
     )
   end
 
