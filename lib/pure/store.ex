@@ -692,9 +692,10 @@ defmodule Yex.Pure.Store do
           ) = l
       }
       when extendable(lc) ->
-        if Map.get(s.sv, c, 0) == k + len and Content.mergeable?(lc, content) and
-             parent_alive?(s, bid),
-           do: extend_struct(s, bid, l, content)
+        b = branch(s, bid)
+
+        if get_state(s, c) == k + len and Content.mergeable?(lc, content) and alive?(s, b),
+          do: extend_struct(s, b, l, content)
 
       _ ->
         nil
@@ -723,8 +724,9 @@ defmodule Yex.Pure.Store do
            right_origin: ^right
          ) = l
          when extendable(lc) <- item(s, lid),
-         true <- Content.mergeable?(lc, content) and parent_alive?(s, bid) do
-      s = s |> clear_marks(bid) |> extend_struct(bid, l, content)
+         b = branch(s, bid),
+         true <- Content.mergeable?(lc, content) and alive?(s, b) do
+      s = s |> clear_marks(bid) |> extend_struct(b, l, content)
       # (what took something in looks at the struct before it again, see try_merge_left/2)
       if origin == {c, k - 1}, do: try_merge_left(s, lid), else: s
     else
@@ -734,13 +736,12 @@ defmodule Yex.Pure.Store do
 
   def extend_received(_s, _c, _clock, _right, _content), do: nil
 
-  # `content` goes onto the end of struct `l`, the last of its client
-  defp extend_struct(s, bid, itm(id: {c, k} = id, len: len) = l, content) do
+  # `content` goes onto the end of struct `l`, the last of its client, in the branch `b`
+  defp extend_struct(s, b, itm(id: {c, k} = id, len: len) = l, content) do
     plen = Content.len(content)
     merged = Content.merge(itm(l, :content), content)
-    part = itm(content: content, len: plen)
-    b = branch(s, bid)
-    b = %{b | len: b.len + plen, ilen: b.ilen + Yex.Pure.Text.index_len(s, part)}
+    units = if is_binary(content), do: Yex.Pure.Text.str_len(s, content), else: plen
+    b = %{b | len: b.len + plen, ilen: b.ilen + units}
 
     %{
       touch(s, c)
@@ -750,13 +751,9 @@ defmodule Yex.Pure.Store do
     }
   end
 
-  defp parent_alive?(s, bid) do
-    case branch(s, bid) do
-      %{bid: {:root, _}} -> true
-      %{bid: {:item, pid}} -> not itm(item(s, pid), :deleted)
-      _ -> false
-    end
-  end
+  # whether the type of a branch is there
+  defp alive?(_s, nil), do: false
+  defp alive?(s, b), do: not branch_deleted?(s, b)
 
   @doc """
   Integrates `it` (with left/right resolved to start ids or nil). Returns {s, id}.

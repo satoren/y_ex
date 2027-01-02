@@ -198,15 +198,15 @@ defmodule Yex.Pure.Text do
 
   defp insert_plain(s, bid, %{left: left, right: right, index: at} = pos, u) do
     marks = Store.marks(s, bid)
-    before = length(s, bid)
 
     case Store.extend_own(s, bid, left, right, u) do
       nil ->
+        before = length(s, bid)
         {s, id} = Types.create_item(s, bid, left, right, {:string, u})
         shift_marks(s, bid, marks, at, length(s, bid) - before, {at, id, pos.attrs})
 
       s ->
-        shift_marks(s, bid, marks, at, length(s, bid) - before, nil)
+        shift_marks(s, bid, marks, at, str_len(s, u), nil)
     end
   end
 
