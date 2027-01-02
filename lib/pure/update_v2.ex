@@ -432,65 +432,60 @@ defmodule Yex.Pure.UpdateV2 do
 
   # ================================================================== column decoders
 
-  defp dec_rle(bin), do: %{t: :rle, bin: bin, s: nil, count: 0}
-  defp dec_uint(bin), do: %{t: :uint, bin: bin, s: 0, count: 0}
-  defp dec_diff(bin), do: %{t: :diff, bin: bin, s: 0, count: 0, diff: 0}
+  # A column is {kind, bytes left, last value, how often it is still to come}, and for :diff
+  # the difference between two values behind that.
+  defp dec_rle(bin), do: {:rle, bin, nil, 0}
+  defp dec_uint(bin), do: {:uint, bin, 0, 0}
+  defp dec_diff(bin), do: {:diff, bin, 0, 0, 0}
 
-  defp col_read(%{t: :rle, count: 0, bin: bin} = d) do
-    case bin do
-      <<v, rest::binary>> ->
-        {count, rest} =
-          if rest == <<>>,
-            do: {-1, rest},
-            else: (fn {c, r} -> {c + 1, r} end).(Lib0.read_var_uint(rest))
+  defp col_read({:rle, <<v>>, _s, 0}), do: {v, {:rle, <<>>, v, -2}}
 
-        {v, %{d | s: v, count: count - 1, bin: rest}}
+  defp col_read({:rle, <<v, rest::binary>>, _s, 0}) do
+    {count, rest} = Lib0.read_var_uint(rest)
+    {v, {:rle, rest, v, count}}
+  end
 
-      <<>> ->
-        throw(:unexpected_end_of_buffer)
+  defp col_read({:rle, <<>>, _s, 0}), do: throw(:unexpected_end_of_buffer)
+
+  defp col_read({:uint, bin, _s, 0}) do
+    case read_var_int_signed(bin) do
+      {abs, false, rest} ->
+        {abs, {:uint, rest, abs, 0}}
+
+      {abs, true, rest} ->
+        {count, rest} = Lib0.read_var_uint(rest)
+        {abs, {:uint, rest, abs, count + 1}}
     end
   end
 
-  defp col_read(%{t: :rle} = d), do: {d.s, %{d | count: d.count - 1}}
+  defp col_read({kind, bin, s, count}), do: {s, {kind, bin, s, count - 1}}
 
-  defp col_read(%{t: :uint, count: 0, bin: bin} = d) do
-    {abs, neg, rest} = read_var_int_signed(bin)
-
-    {count, rest} =
-      if neg, do: (fn {c, r} -> {c + 2, r} end).(Lib0.read_var_uint(rest)), else: {1, rest}
-
-    {abs, %{d | s: abs, count: count - 1, bin: rest}}
-  end
-
-  defp col_read(%{t: :uint} = d), do: {d.s, %{d | count: d.count - 1}}
-
-  defp col_read(%{t: :diff, count: 0, bin: bin} = d) do
+  defp col_read({:diff, bin, s, 0, _diff}) do
     {v, rest} = read_var_int(bin)
-    has_count = (v &&& 1) == 1
-    diff = Integer.floor_div(v, 2)
+    diff = v >>> 1
+    s = s + diff
 
-    {count, rest} =
-      if has_count, do: (fn {c, r} -> {c + 2, r} end).(Lib0.read_var_uint(rest)), else: {1, rest}
-
-    s = d.s + diff
-    {s, %{d | s: s, diff: diff, count: count - 1, bin: rest}}
+    if (v &&& 1) == 1 do
+      {count, rest} = Lib0.read_var_uint(rest)
+      {s, {:diff, rest, s, count + 1, diff}}
+    else
+      {s, {:diff, rest, s, 0, diff}}
+    end
   end
 
-  defp col_read(%{t: :diff} = d) do
-    s = d.s + d.diff
-    {s, %{d | s: s, count: d.count - 1}}
-  end
+  defp col_read({:diff, bin, s, count, diff}),
+    do: {s + diff, {:diff, bin, s + diff, count - 1, diff}}
 
   defp dec_strings(bin) do
     {str, rest} = Lib0.read_text(bin)
-    %{t: :str, u: str, lens: dec_uint(rest)}
+    {str, dec_uint(rest)}
   end
 
   # takes the next string (its length is in UTF-16 units) off the column
-  defp str_read(%{t: :str} = d) do
-    {n, lens} = col_read(d.lens)
-    {slice, rest} = Content.take16(d.u, n)
-    {slice, %{d | u: rest, lens: lens}}
+  defp str_read({u, lens}) do
+    {n, lens} = col_read(lens)
+    {slice, rest} = Content.take16(u, n)
+    {Lib0.own(slice), {rest, lens}}
   end
 
   # ================================================================== decoder
@@ -535,7 +530,7 @@ defmodule Yex.Pure.UpdateV2 do
   defp consume(_d, _n),
     do: throw("payload exceeds the limit of elements allowed to be decoded")
 
-  for col <- [:key_clock, :client, :left, :right, :info, :parent, :type_ref, :len] do
+  for col <- [:key_clock, :client, :info, :parent, :type_ref, :len] do
     defp rd(%{unquote(col) => c} = d, unquote(col)) do
       {v, c} = col_read(c)
       {v, %{d | unquote(col) => c}}
@@ -544,7 +539,7 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp rd_str(d) do
     {u, c} = str_read(d.str)
-    {Lib0.own(u), %{d | str: c}}
+    {u, %{d | str: c}}
   end
 
   defp rd_rest(d, fun) do
@@ -558,17 +553,22 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   defp rd_left(d) do
-    {c, d} = rd_client(d)
-    {k, d} = rd(d, :left)
-    if k < 0, do: throw(:unexpected_value)
-    {{c, k}, d}
+    {id, cl, l} = read_id(d.client, d.left)
+    {id, %{d | client: cl, left: l}}
   end
 
   defp rd_right(d) do
-    {c, d} = rd_client(d)
-    {k, d} = rd(d, :right)
+    {id, cl, r} = read_id(d.client, d.right)
+    {id, %{d | client: cl, right: r}}
+  end
+
+  # an id, off the column of clients and one of clocks
+  defp read_id(clients, clocks) do
+    {c, clients} = col_read(clients)
+    c = Lib0.check_client!(c)
+    {k, clocks} = col_read(clocks)
     if k < 0, do: throw(:unexpected_value)
-    {{c, k}, d}
+    {{c, k}, clients, clocks}
   end
 
   defp rd_key(d) do
@@ -624,6 +624,22 @@ defmodule Yex.Pure.UpdateV2 do
           %{kind: :skip, id: {client, clock}, len: len} | acc
         ])
 
+      ref when (info &&& 0xC0) == 0xC0 and ref in [1, 4] ->
+        {origin, right_origin, content, len, d} = read_between(d, ref)
+
+        st = %{
+          kind: :item,
+          id: {client, clock},
+          len: len,
+          origin: origin,
+          right_origin: right_origin,
+          parent: nil,
+          parent_sub: nil,
+          content: content
+        }
+
+        read_structs(d, n - 1, client, Lib0.clock_end(clock, len), [st | acc])
+
       ref ->
         {origin, d} = if (info &&& 0x80) != 0, do: rd_left(d), else: {nil, d}
         {right_origin, d} = if (info &&& 0x40) != 0, do: rd_right(d), else: {nil, d}
@@ -643,6 +659,22 @@ defmodule Yex.Pure.UpdateV2 do
         }
 
         read_structs(d, n - 1, client, Lib0.clock_end(clock, len), [st | acc])
+    end
+  end
+
+  # Text or something deleted, with an origin on both sides, as most structs are: everything
+  # they read is taken off the columns with one update of `d`.
+  defp read_between(%{client: cl, left: l, right: r} = d, ref) do
+    {origin, cl, l} = read_id(cl, l)
+    {right_origin, cl, r} = read_id(cl, r)
+
+    if ref == 4 do
+      {u, str} = str_read(d.str)
+      d = %{d | client: cl, left: l, right: r, str: str}
+      {origin, right_origin, u, Content.len16(u), d}
+    else
+      {len, ln} = col_read(d.len)
+      {origin, right_origin, {:deleted}, len, %{d | client: cl, left: l, right: r, len: ln}}
     end
   end
 
