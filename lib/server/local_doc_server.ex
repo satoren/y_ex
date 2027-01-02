@@ -90,6 +90,16 @@ defmodule Yex.LocalDocServer do
   for it. In a server with `accept_update/4` they wait outside of `state.doc`, and are asked
   about with the origin that sent them once they would change the document.
 
+  ## Memory
+
+  Handling messages can leave several times the size of the document on the heap of the
+  process. A server that gets no message for 5 seconds hibernates, which frees that. The next
+  message then takes a little longer: some milliseconds for a document of a few megabytes.
+  `:hibernate_after`, an option of `GenServer.start_link/3`, sets another time, or
+  `:infinity` for never:
+
+      MyServer.start_link([], hibernate_after: 60_000)
+
   ## Updates made to be slow
 
   An update of a few hundred kilobytes can be made so that it takes seconds to apply. With
@@ -216,16 +226,27 @@ defmodule Yex.LocalDocServer do
       end
 
       def start_link(arg \\ [], opts \\ []),
-        do: GenServer.start_link(Yex.LocalDocServer, {__MODULE__, arg}, opts)
+        do: Yex.LocalDocServer.__start__(:start_link, {__MODULE__, arg}, opts)
 
       def start(arg \\ [], opts \\ []),
-        do: GenServer.start(Yex.LocalDocServer, {__MODULE__, arg}, opts)
+        do: Yex.LocalDocServer.__start__(:start, {__MODULE__, arg}, opts)
 
       def process_message_v1(server, message, origin \\ nil),
         do: Yex.LocalDocServer.process_message_v1(server, message, origin)
 
       defoverridable child_spec: 1
     end
+  end
+
+  # What handling messages leaves on the heap can be several times the size of the document,
+  # and stays there until the next garbage collection. Hibernating frees all of it. (Clients
+  # that do nothing still renew their awareness every 15 seconds: it has to be sooner.)
+  @hibernate_after 5_000
+
+  @doc false
+  def __start__(fun, init_arg, opts) when fun in [:start_link, :start] do
+    opts = Keyword.put_new(opts, :hibernate_after, @hibernate_after)
+    apply(GenServer, fun, [__MODULE__, init_arg, opts])
   end
 
   # ------------------------------------------------------------------ client side

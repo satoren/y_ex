@@ -236,6 +236,48 @@ defmodule Yex.LocalDocServerTest do
     assert GenServer.call(pid, :awareness) == %{}
   end
 
+  defp hibernates?(server) do
+    {:current_function, {_, name, _}} = Process.info(server, :current_function)
+    name in [:hibernate, :loop_hibernate]
+  end
+
+  defp wait_until_hibernating(server, tries \\ 500) do
+    cond do
+      hibernates?(server) -> :ok
+      tries == 0 -> flunk("does not hibernate")
+      true -> Process.sleep(10) && wait_until_hibernating(server, tries - 1)
+    end
+  end
+
+  test "hibernates when idle, and goes on after that" do
+    seed = String.duplicate("a", 100)
+
+    for start <- [&Server.start_link/2, &Server.start/2] do
+      {:ok, server} = start.([test: self(), seed: seed], hibernate_after: 20)
+      wait_until_hibernating(server)
+
+      {:ok, update} =
+        LocalDoc.new()
+        |> LocalDoc.Text.insert(LocalDoc.text("t"), 0, "b")
+        |> LocalDoc.encode_state_as_update()
+
+      assert :ok =
+               Server.process_message_v1(server, Yex.Pure.Protocol.sync_update(update), :client)
+
+      assert_receive {:update, _, :client, text}
+      assert String.length(text) == 101
+      wait_until_hibernating(server)
+      GenServer.stop(server)
+    end
+  end
+
+  test "hibernates after 5 seconds unless told otherwise" do
+    {:ok, default} = Server.start_link(test: self())
+    {:ok, never} = Server.start_link([test: self()], hibernate_after: :infinity)
+    wait_until_hibernating(default, 800)
+    refute hibernates?(never)
+  end
+
   test "takes Yex.Doc.Options or LocalDoc options" do
     assert GenServer.call(start(doc_option: %Doc.Options{client_id: 5}), :client_id) == 5
 
