@@ -22,8 +22,10 @@ defmodule Yex.Pure.Text do
   def str_len(_s, u), do: byte_size(u)
 
   # clock offset inside a string item for an index offset
-  defp block_offset(%{offset_kind: :utf16}, _u, n), do: n
-  defp block_offset(_s, u, n), do: Content.utf16_offset_for_bytes(u, n)
+  defp block_offset(%{offset_kind: :utf16}, _u, _len, n), do: n
+  # (as many bytes as units: all of it is ASCII)
+  defp block_offset(_s, u, len, n) when byte_size(u) == len, do: min(n, len)
+  defp block_offset(_s, u, _len, n), do: Content.utf16_offset_for_bytes(u, n)
 
   # visible length in offset-kind units, kept up to date by Store.integrate / delete
   def length(s, bid) do
@@ -370,7 +372,7 @@ defmodule Yex.Pure.Text do
   defp split_at(s, it, n) do
     off =
       case itm(it, :content) do
-        u when is_binary(u) -> block_offset(s, u, n)
+        u when is_binary(u) -> block_offset(s, u, itm(it, :len), n)
         _ -> n
       end
 

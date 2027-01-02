@@ -345,18 +345,24 @@ defmodule Yex.Pure.Content do
   @doc "UTF-16 units in the first `nbytes` bytes (a partly covered character counts whole)."
   def units_for_bytes(s, nbytes), do: ufb(s, nbytes, 0)
 
-  defp ufb(<<c, rest::binary>>, nb, u) when c < 0x80 and nb >= 1, do: ufb(rest, nb - 1, u + 1)
-  defp ufb(<<c, _, rest::binary>>, nb, u) when c < 0xE0 and nb >= 2, do: ufb(rest, nb - 2, u + 1)
+  # The first bytes of characters are counted, and those of four bytes, which are two units,
+  # twice: that is right wherever a character is cut. Seven bytes at a time (what fits in a
+  # small integer), with a bit for each byte that counts, which `rem 255` adds up.
+  defp ufb(<<x::56, rest::binary>>, nb, u) when nb >= 7 and (x &&& 0x80808080808080) == 0,
+    do: ufb(rest, nb - 7, u + 7)
 
-  defp ufb(<<c, _, _, rest::binary>>, nb, u) when c < 0xF0 and nb >= 3,
-    do: ufb(rest, nb - 3, u + 1)
+  defp ufb(<<x::56, rest::binary>>, nb, u) when nb >= 7 do
+    high = x >>> 7 &&& 0x01010101010101
+    second = x >>> 6 &&& high
+    four = second &&& x >>> 5 &&& x >>> 4
+    ufb(rest, nb - 7, u + 7 - rem(high - second, 255) + rem(four, 255))
+  end
 
-  defp ufb(<<c, _, _, _, rest::binary>>, nb, u) when c >= 0xF0 and nb >= 4,
-    do: ufb(rest, nb - 4, u + 2)
+  defp ufb(<<c, rest::binary>>, nb, u) when nb > 0 and c >= 0x80 and c < 0xC0,
+    do: ufb(rest, nb - 1, u)
 
-  # an offset inside a character rounds up to the end of that character
-  defp ufb(<<c, _::binary>>, nb, u) when nb > 0 and c >= 0xF0, do: u + 2
-  defp ufb(<<_, _::binary>>, nb, u) when nb > 0, do: u + 1
+  defp ufb(<<c, rest::binary>>, nb, u) when nb > 0 and c < 0xF0, do: ufb(rest, nb - 1, u + 1)
+  defp ufb(<<_, rest::binary>>, nb, u) when nb > 0, do: ufb(rest, nb - 1, u + 2)
   defp ufb(_, _, u), do: u
 
   def utf16_offset_for_bytes(s, byte_off), do: units_for_bytes(s, byte_off)
