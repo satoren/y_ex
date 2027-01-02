@@ -12,6 +12,13 @@ the commit history.
 
 ## [Unreleased]
 
+### Changed
+
+- `Yex.LocalDoc` and what goes with it load, write and read updates and long texts faster, with
+  a small Rust library (`native/yex_pure`, no yrs). It is precompiled and optional: where there
+  is none, or it does not load, Elixir does the same work, and a warning says so.
+  `YEX_PURE_NIF=0` leaves it out. ([#398])
+
 ## [0.16.0] - 2026-12-30
 
 ### Added
@@ -766,6 +773,7 @@ Releases 0.3.2, 0.3.3 and 0.3.4 (2024-07-23) contain build fixes.
 [#392]: https://github.com/satoren/y_ex/pull/392
 [#396]: https://github.com/satoren/y_ex/pull/396
 [#397]: https://github.com/satoren/y_ex/pull/397
+[#398]: https://github.com/satoren/y_ex/pull/398
 [#406]: https://github.com/satoren/y_ex/issues/406
 [#414]: https://github.com/satoren/y_ex/pull/414
 [#401]: https://github.com/satoren/y_ex/pull/401

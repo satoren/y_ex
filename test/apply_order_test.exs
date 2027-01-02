@@ -86,6 +86,9 @@ defmodule Yex.ApplyOrderTest do
 
     defp uint(n), do: n |> Yex.Pure.Lib0.var_uint() |> IO.iodata_to_binary()
 
+    # a document that takes updates in without the loader in Rust, which is for empty ones
+    defp not_empty(), do: LocalDoc.Map.set(LocalDoc.new(), LocalDoc.map("other"), "x", 1)
+
     defp reductions(fun) do
       {:reductions, before} = Process.info(self(), :reductions)
       fun.()
@@ -110,7 +113,7 @@ defmodule Yex.ApplyOrderTest do
       [small, large] =
         for n <- [500, 4000] do
           update = chain(n)
-          reductions(fn -> {:ok, _} = LocalDoc.apply_update(LocalDoc.new(), update) end)
+          reductions(fn -> {:ok, _} = LocalDoc.apply_update(not_empty(), update) end)
         end
 
       # 8 times the clients: 8 to 10 times the work, and 64 times it if it were quadratic
@@ -143,7 +146,7 @@ defmodule Yex.ApplyOrderTest do
       [small, large] =
         for n <- [500, 4000] do
           update = <<1, entries(1, n)::binary, 0>>
-          reductions(fn -> {:ok, _} = LocalDoc.apply_update(LocalDoc.new(), update) end)
+          reductions(fn -> {:ok, _} = LocalDoc.apply_update(not_empty(), update) end)
         end
 
       assert large < 20 * small
@@ -189,7 +192,7 @@ defmodule Yex.ApplyOrderTest do
         [small, large] =
           for n <- [1000, 8000] do
             update = shape.(n)
-            reductions(fn -> {:ok, _} = LocalDoc.apply_update(LocalDoc.new(), update) end)
+            reductions(fn -> {:ok, _} = LocalDoc.apply_update(not_empty(), update) end)
           end
 
         assert large < 20 * small
@@ -251,25 +254,27 @@ defmodule Yex.ApplyOrderTest do
         {ones, clocks} = anywhere(1, 400, %{})
         {nines, _} = anywhere(9, 400, clocks)
 
-        {:ok, at_once} = LocalDoc.apply_update(LocalDoc.new(), update([{9, nines}, {1, ones}]))
+        for doc <- [LocalDoc.new(), not_empty()] do
+          {:ok, at_once} = LocalDoc.apply_update(doc, update([{9, nines}, {1, ones}]))
 
-        one_by_one =
-          for(
-            {client, structs} <- [{1, ones}, {9, nines}],
-            struct <- structs,
-            do: {client, struct}
-          )
-          |> Enum.reduce(LocalDoc.new(), fn {client, struct}, doc ->
-            {:ok, doc} = LocalDoc.apply_update(doc, update([{client, [struct]}]))
-            doc
-          end)
+          one_by_one =
+            for(
+              {client, structs} <- [{1, ones}, {9, nines}],
+              struct <- structs,
+              do: {client, struct}
+            )
+            |> Enum.reduce(doc, fn {client, struct}, doc ->
+              {:ok, doc} = LocalDoc.apply_update(doc, update([{client, [struct]}]))
+              doc
+            end)
 
-        assert LocalDoc.pending_update(at_once) == nil
-        a = LocalDoc.array("a")
-        assert Array.to_list(at_once, a) == Array.to_list(one_by_one, a)
+          assert LocalDoc.pending_update(at_once) == nil
+          a = LocalDoc.array("a")
+          assert Array.to_list(at_once, a) == Array.to_list(one_by_one, a)
 
-        assert LocalDoc.encode_state_as_update!(at_once) ==
-                 LocalDoc.encode_state_as_update!(one_by_one)
+          assert LocalDoc.encode_state_as_update!(at_once) ==
+                   LocalDoc.encode_state_as_update!(one_by_one)
+        end
       end
     end
   end

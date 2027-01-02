@@ -121,7 +121,7 @@ defmodule Yex.Pure.Snapshot do
 
     case version do
       :v1 -> encode_v1(clients, ds)
-      :v2 -> UpdateV2.encode_decoded(clients, ds, true)
+      :v2 -> UpdateV2.encode_decoded_elixir(clients, ds)
     end
   end
 

@@ -10,9 +10,11 @@ defmodule Yex.LocalDoc do
   This suits a process that already serializes access to a document, such as a
   GenServer per document in a sync server.
 
-  It is written in Elixir and calls no native code, unlike `Yex.Doc`, which is the Rust
-  implementation (yrs). The two exchange updates, and their shared types are not
-  interchangeable: a `Yex.LocalDoc.Text` is of no use to `Yex.Text`, nor the other way.
+  It is written in Elixir, unlike `Yex.Doc`, which is the Rust implementation (yrs). The two
+  exchange updates, and their shared types are not interchangeable: a `Yex.LocalDoc.Text` is
+  of no use to `Yex.Text`, nor the other way. A small Rust library reads and writes the
+  updates, and long texts, faster. Where there is none for the platform, Elixir does that too,
+  with the same results.
   [Moving from Yex.Doc to Yex.LocalDoc](moving_to_local_doc.md) compares the two.
 
   ## Shared types
@@ -379,6 +381,11 @@ defmodule Yex.LocalDoc do
   defp decode_sv(bin, :v1), do: Decode.guard(bin, fn -> {:ok, elem(Update.decode_sv(bin), 0)} end)
   defp decode_sv(bin, :v2), do: Decode.guard(bin, fn -> {:ok, UpdateV2.decode_sv_framed(bin)} end)
 
+  @doc false
+  # Encodes the delete set once for the updates that follow, see `Yex.Pure.Update.ds_bin/2`.
+  def cache_delete_set(%__MODULE__{store: s} = doc, version),
+    do: %{doc | store: elem(Update.ds_bin(s, version == :v2), 1)}
+
   @doc """
   Applies an update. The document is unchanged when this returns an error.
 
@@ -401,6 +408,13 @@ defmodule Yex.LocalDoc do
   def apply_update(%__MODULE__{} = doc, update, version \\ :v1, opts \\ []) do
     max_steps = max_steps!(Keyword.get(opts, :max_steps))
 
+    case Update.load_into_empty(doc.store, update, version) do
+      {:ok, s} -> {:ok, %{doc | store: s}}
+      :fallback -> integrate_update(doc, update, version, max_steps)
+    end
+  end
+
+  defp integrate_update(%__MODULE__{} = doc, update, version, max_steps) do
     write = fn s ->
       Store.limited(%{s | txn: %{s.txn | local: false}}, max_steps, &take_in(&1, update, version))
     end
@@ -414,14 +428,17 @@ defmodule Yex.LocalDoc do
   defp take_in(s, update, :v1) do
     case Update.apply_direct(s, update) do
       {:ok, s} -> s
-      :fallback -> apply_decoded(s, Update.decode(update))
+      :fallback -> take_in_decoded(s, update, :v1)
     end
   end
 
-  defp take_in(s, update, :v2), do: apply_decoded(s, UpdateV2.decode(update))
+  defp take_in(s, update, :v2), do: take_in_decoded(s, update, :v2)
 
-  defp apply_decoded(s, decoded) do
-    {structs, ds, _rest} = Weak.check_update!(decoded)
+  # a delete set equal to our own is skipped
+  defp take_in_decoded(s, update, version) do
+    {known, s} = if byte_size(update) < 64, do: {"", s}, else: Update.ds_bin(s, version == :v2)
+    decode = if version == :v2, do: &UpdateV2.decode/2, else: &Update.decode/2
+    {structs, ds, _rest} = Weak.check_update!(decode.(update, known))
     Update.apply(s, structs, ds)
   end
 

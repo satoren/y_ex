@@ -84,7 +84,7 @@ jobs:
           restore-keys: ${{ runner.os }}-mix-${{ matrix.pair.otp }}-${{ matrix.pair.elixir }}-
       - name: Install dependencies
         run: mix deps.get
-      # The tests always build the NIF (force_build in config/config.exs). Build it with
+      # The tests always build the NIFs (force_build in config/config.exs). Build it with
       # the Rust version in .tool-versions, which the release uses too.
       - name: Read the Rust version
         shell: bash
@@ -97,7 +97,9 @@ jobs:
       # the cache, so pull requests reuse it without evicting each other's entries.
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/yex
+          workspaces: |
+            native/yex
+            native/yex_pure
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -111,6 +113,13 @@ jobs:
         run: mix coveralls.github --parallel --flagname "${{ matrix.os }}-otp-${{ matrix.pair.otp }}-elixir-${{ matrix.pair.elixir }}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Yex.LocalDoc in Elixir alone, which is what runs where its Rust library is missing.
+      # One job also compiles without the library, the others only do not load it.
+      - name: Run tests without the Rust library of LocalDoc
+        run: mix test
+        env:
+          YEX_PURE_NIF: "0"
+          MIX_BUILD_PATH: ${{ matrix.pair.latest && matrix.os == 'ubuntu-latest' && '_build/without_pure_nif' || '_build/test' }}
 
   test_finish:
     if: ${{ always() }}
@@ -150,7 +159,9 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/yex
+          workspaces: |
+            native/yex
+            native/yex_pure
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: format check
         run: mix format --check-formatted
