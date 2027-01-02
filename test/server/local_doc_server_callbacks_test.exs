@@ -160,7 +160,7 @@ defmodule Yex.LocalDocServerCallbacksTest do
         pid = start(Running, update: &{:stop, :normal, &1})
         ref = Process.monitor(pid)
         assert GenServer.call(pid, {:run, reply}) == :hi
-        assert_receive {:DOWN, ^ref, _, _, :normal}, 5_000
+        assert_receive {:DOWN, ^ref, _, _, :normal}
         stop_supervised(Running)
       end
     end
@@ -169,7 +169,7 @@ defmodule Yex.LocalDocServerCallbacksTest do
       pid = start(Running, update: &{:stop, :normal, &1})
       ref = Process.monitor(pid)
       GenServer.cast(pid, {:run, &{:noreply, append(&1), 1000}})
-      assert_receive {:DOWN, ^ref, _, _, :normal}, 5_000
+      assert_receive {:DOWN, ^ref, _, _, :normal}
     end
 
     test "in init/2: the server does not start" do
