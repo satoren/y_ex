@@ -296,8 +296,8 @@ defmodule Yex.Pure.Store do
   defp touched_txn(txn, _c), do: txn
 
   @doc """
-  The client's structs from `clock` on, as `{item, offset}` (`offset` > 0 only in the first).
-  The items come along so that encoding looks each one up only once.
+  The client's structs from `clock` on, the first as `{item, offset}` and the others, which are
+  whole, as `item`. The items come along so that encoding looks each one up only once.
   """
   def client_entries_from(s, c, clock) do
     stop = get_state(s, c)
@@ -316,7 +316,7 @@ defmodule Yex.Pure.Store do
 
   defp items_up_to(items, c, k, stop, acc) do
     itm(len: len) = it = :erlang.map_get({c, k}, items)
-    items_up_to(items, c, k + len, stop, [{it, 0} | acc])
+    items_up_to(items, c, k + len, stop, [it | acc])
   end
 
   def item(s, id), do: Map.fetch!(s.items, id)

@@ -95,24 +95,41 @@ defmodule Yex.Pure.UpdateV2 do
 
   # strings: utf8 binaries
   defp enc_strings(strings) do
-    {bins, lens} = str_parts(strings, <<>>, [])
+    {bins, lens} = str_parts(strings, <<>>, 0, 0, <<>>)
 
     <<Lib0.var_uint(byte_size(bins)) |> IO.iodata_to_binary()::binary, bins::binary,
-      enc_uint_opt_rle(lens)::binary>>
+      lens::binary>>
   end
 
-  defp str_parts([], bins, lens), do: {bins, :lists.reverse(lens)}
+  # The strings one after another, and their lengths as enc_uint/4 writes them, which has
+  # written `out` and is at `count` times the length `s`.
+  defp str_parts([], bins, s, count, out), do: {bins, flush_uint(out, s, count)}
 
-  defp str_parts([{b, l} | t], bins, lens),
-    do: str_parts(t, <<bins::binary, b::binary>>, [l | lens])
+  defp str_parts([v | t], bins, s, count, out) do
+    bin = str_bin(v)
+    bins = <<bins::binary, bin::binary>>
 
-  defp str_parts([b | t], bins, lens),
-    do: str_parts(t, <<bins::binary, b::binary>>, [Content.len16(b) | lens])
+    case str_len(v) do
+      ^s -> str_parts(t, bins, s, count + 1, out)
+      len -> str_parts(t, bins, len, 1, flush_uint(out, s, count))
+    end
+  end
+
+  # (the length of an item is that of its string)
+  defp str_bin(itm(content: b)), do: b
+  defp str_bin({b, _}), do: b
+  defp str_bin(b), do: b
+
+  defp str_len(itm(len: l)), do: l
+  defp str_len({_, l}), do: l
+  defp str_len(b), do: Content.len16(b)
 
   # ================================================================== encoder
 
   # The encoder state is one list holding `value, column` pairs, newest first: a push is two
   # conses instead of an update of a map of columns. `finish/1` splits it into columns.
+  # The items there are most of (see write_struct/2) are one push, `item, :item`, instead of
+  # one for each of their values: that is most of the garbage that encoding makes.
   defp new_enc, do: []
 
   @compile {:inline, push: 3, rest: 2, left_id: 2, right_id: 2}
@@ -142,8 +159,18 @@ defmodule Yex.Pure.UpdateV2 do
 
   # walking the newest-first list and prepending leaves every column in write order
   # (ten columns in progress: held in a tuple they would be copied for every value)
-  # credo:disable-for-lines:33 Credo.Check.Refactor.FunctionArity
+  # credo:disable-for-lines:58 Credo.Check.Refactor.FunctionArity
   defp split([], kc, cl, l, r, i, st, p, t, ln, rs), do: {kc, cl, l, r, i, st, p, t, ln, rs}
+
+  defp split([it, :item | e], kc, cl, l, r, i, st, p, t, ln, rs) do
+    itm(origin: {c, k} = o, right_origin: {rc, rk} = ro, content: content) = it
+    i = [Update.info(Content.ref(content), o, ro, itm(it, :parent_sub)) | i]
+    cl = [c, rc | cl]
+
+    if is_binary(content),
+      do: split(e, kc, cl, [k | l], [rk | r], i, [it | st], p, t, ln, rs),
+      else: split(e, kc, cl, [k | l], [rk | r], i, st, p, t, [itm(it, :len) | ln], rs)
+  end
 
   defp split([v, :info | e], kc, cl, l, r, i, st, p, t, ln, rs),
     do: split(e, kc, cl, l, r, [v | i], st, p, t, ln, rs)
@@ -209,7 +236,8 @@ defmodule Yex.Pure.UpdateV2 do
   def encode_state_as_update(%Store{} = s, remote_sv) do
     structs =
       Map.new(Update.client_specs(s, remote_sv), fn {c, clock} ->
-        {c, for({it, off} <- Store.client_entries_from(s, c, clock), do: item_struct(it, off))}
+        [{it, off} | items] = Store.client_entries_from(s, c, clock)
+        {c, [item_struct(it, off) | Enum.map(items, &item_struct(&1, 0))]}
       end)
 
     {structs, ds} = Update.add_waiting(s, remote_sv, structs, Store.ds_from_store(s))
@@ -292,6 +320,10 @@ defmodule Yex.Pure.UpdateV2 do
   defp write_struct(e, {it, off}), do: write_struct(e, item_struct(it, off))
 
   defp write_struct(e, itm(content: {:gc}, len: len)), do: e |> push(:info, 0) |> push(:len, len)
+
+  defp write_struct(e, itm(origin: o, right_origin: ro, content: content) = it)
+       when o != nil and ro != nil and (is_binary(content) or content == {:deleted}),
+       do: push(e, :item, it)
 
   defp write_struct(e, itm() = it) do
     write_fields(
