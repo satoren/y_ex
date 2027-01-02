@@ -12,6 +12,10 @@ the commit history.
 
 ## [Unreleased]
 
+### Changed
+
+- `Yex.LocalDoc` takes up to a tenth less memory: it finds its structs by way of a smaller index.
+
 ## [0.16.1] - 2027-01-02
 
 ### Changed

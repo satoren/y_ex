@@ -1,167 +1,192 @@
 defmodule Yex.Pure.ClockIndex do
   @moduledoc false
-  # Ordered set of the struct start clocks of one client, tuned for how a CRDT
-  # store grows: starts arrive mostly in ascending order and the main query is
-  # "which struct contains this clock" (the largest start <= clock).
+  # Ordered set of the struct start clocks of one client. The main query is "which struct
+  # contains this clock" (the largest start <= clock).
   #
-  # Starts are grouped in buckets of 64 clocks: a map from bucket to its starts
-  # (descending list), plus a gb_tree of the non-empty buckets for predecessor
-  # search. Appending a start is a list prepend; the tree changes only when a
-  # bucket becomes non-empty or empty, so it sees far fewer rebalances than a
-  # tree holding every start.
+  # A document has as many starts as structs, so they are kept as bits: a start is one bit in
+  # the mask of its bucket of 32 clocks. A mask is a small integer, which takes no memory
+  # beside the word that refers to it. The buckets that have any start are themselves a set of
+  # numbers, kept the same way one level up, and so on:
+  #
+  #   [%{clock >>> 5 => mask}, %{clock >>> 10 => mask}, ...]
+  #
+  # No mask is 0. The last level has the bucket 0 alone. The empty set is [].
 
   import Bitwise
 
-  @shift 6
+  @shift 5
+  @low (1 <<< @shift) - 1
 
-  @type t :: {:gb_trees.tree(), %{non_neg_integer() => [non_neg_integer()]}}
+  @compile {:inline, bit: 1, upto: 1}
 
-  def new, do: {:gb_trees.empty(), %{}}
+  @type t :: [%{non_neg_integer() => pos_integer()}]
 
-  @doc "Adds a start known to be absent."
-  def insert({tree, buckets}, k) do
+  def new, do: []
+
+  @doc "Adds a start."
+  def insert(idx, k), do: add(idx, k >>> @shift, bit(k))
+
+  @doc "Adds many starts, the largest first."
+  def append(idx, []), do: idx
+
+  def append(idx, [k | rest]) do
     b = k >>> @shift
+    {mask, rest} = same_bucket(rest, b, bit(k))
+    idx |> add(b, mask) |> append(rest)
+  end
 
-    case buckets do
-      # the usual: past the bucket's largest start
-      %{^b => [h | _] = list} when k > h -> {tree, %{buckets | b => [k | list]}}
-      %{^b => list} -> {tree, %{buckets | b => insert_desc(list, k)}}
-      _ -> {:gb_trees.insert(-b, true, tree), Map.put(buckets, b, [k])}
+  def delete(idx, k), do: remove(idx, k >>> @shift, bit(k))
+
+  @doc "delete/2 for many starts, the largest first."
+  def delete_all(idx, []), do: idx
+
+  def delete_all(idx, [k | rest]) do
+    b = k >>> @shift
+    {mask, rest} = same_bucket(rest, b, bit(k))
+    idx |> remove(b, mask) |> delete_all(rest)
+  end
+
+  defp same_bucket([k | rest], b, mask) when k >>> @shift == b,
+    do: same_bucket(rest, b, mask ||| bit(k))
+
+  defp same_bucket(rest, _b, mask), do: {mask, rest}
+
+  # the bit of `k` in its mask, and the bits up to it
+  defp bit(k), do: 1 <<< (k &&& @low)
+  defp upto(k), do: (2 <<< (k &&& @low)) - 1
+
+  defp add([], b, mask), do: [%{b => mask} | levels_above(b)]
+
+  defp add([level | above], b, mask) do
+    case level do
+      %{^b => old} -> [%{level | b => old ||| mask} | above]
+      _ -> [Map.put(level, b, mask) | add_bucket(above, b)]
     end
   end
 
-  @doc "Adds starts past all that it has, the largest first."
-  def append(idx, starts), do: starts |> :lists.reverse() |> append_up(idx)
+  # the levels above one that has the bucket `b` alone
+  defp levels_above(0), do: []
+  defp levels_above(b), do: [%{(b >>> @shift) => bit(b)} | levels_above(b >>> @shift)]
 
-  defp append_up([], idx), do: idx
+  defp add_bucket([], 0), do: []
+  # (the level below was the last one, with the bucket 0)
+  defp add_bucket([], b), do: add([%{0 => 1}], b >>> @shift, bit(b))
+  defp add_bucket(above, b), do: add(above, b >>> @shift, bit(b))
 
-  defp append_up([k | rest], {tree, buckets}) do
-    b = k >>> @shift
-    {list, rest} = same_bucket(rest, (b + 1) <<< @shift, [k])
+  defp remove([], _b, _mask), do: []
 
-    case buckets do
-      %{^b => old} -> append_up(rest, {tree, %{buckets | b => list ++ old}})
-      _ -> append_up(rest, {:gb_trees.insert(-b, true, tree), Map.put(buckets, b, list)})
-    end
-  end
+  defp remove([level | above] = idx, b, mask) do
+    case level do
+      %{^b => old} when (old &&& bnot(mask)) != 0 ->
+        [%{level | b => old &&& bnot(mask)} | above]
 
-  defp same_bucket([k | rest], stop, list) when k < stop, do: same_bucket(rest, stop, [k | list])
-  defp same_bucket(rest, _stop, list), do: {list, rest}
+      %{^b => _} when map_size(level) == 1 ->
+        []
 
-  defp insert_desc([h | _] = l, k) when k > h, do: [k | l]
-  defp insert_desc([k | _] = l, k), do: l
-  defp insert_desc([h | t], k), do: [h | insert_desc(t, k)]
-  defp insert_desc([], k), do: [k]
-
-  def delete({tree, buckets} = idx, k) do
-    b = k >>> @shift
-
-    case buckets do
-      %{^b => list} ->
-        case List.delete(list, k) do
-          [] -> {:gb_trees.delete_any(-b, tree), Map.delete(buckets, b)}
-          l -> {tree, Map.put(buckets, b, l)}
-        end
+      %{^b => _} ->
+        [Map.delete(level, b) | remove(above, b >>> @shift, bit(b))]
 
       _ ->
         idx
     end
   end
 
-  @doc "delete/2 for many starts, the largest first."
-  def delete_all(idx, []), do: idx
+  @doc "Largest start <= k, or nil."
+  def floor([], _k), do: nil
+  def floor(idx, k), do: find(idx, k)
 
-  def delete_all({tree, buckets} = idx, [k | _] = starts) do
+  # (above the last level: of its buckets there is only 0)
+  defp find([], _k), do: 0
+
+  defp find([level | above], k) do
     b = k >>> @shift
-    {gone, rest} = Enum.split_while(starts, &(&1 >>> @shift == b))
 
-    case buckets do
-      %{^b => list} ->
-        case without(list, gone) do
-          [] -> delete_all({:gb_trees.delete_any(-b, tree), Map.delete(buckets, b)}, rest)
-          left -> delete_all({tree, %{buckets | b => left}}, rest)
+    case level do
+      %{^b => mask} ->
+        case mask &&& upto(k) do
+          0 -> find_before(level, above, b)
+          mask -> b <<< @shift ||| highest(mask)
         end
 
       _ ->
-        delete_all(idx, rest)
+        find_before(level, above, b)
     end
   end
 
-  # (both descending)
-  defp without([k | list], [k | gone]), do: without(list, gone)
-  defp without([h | list], [k | _] = gone) when h > k, do: [h | without(list, gone)]
-  defp without(list, [_ | gone]), do: without(list, gone)
-  defp without(list, []), do: list
+  # the last one in the buckets before `b`
+  defp find_before(_level, _above, 0), do: nil
+  defp find_before(level, above, b), do: last_of(level, find(above, b - 1))
 
-  @doc "Largest start <= k, or nil."
-  def floor({tree, buckets}, k) do
-    b = k >>> @shift
+  defp last_of(_level, nil), do: nil
+  defp last_of(level, b), do: b <<< @shift ||| highest(:erlang.map_get(b, level))
 
-    found =
-      case buckets do
-        %{^b => list} -> first_le(list, k)
-        _ -> nil
-      end
-
-    found || prev_bucket_max(tree, buckets, b)
-  end
-
-  defp first_le([h | _], k) when h <= k, do: h
-  defp first_le([_ | t], k), do: first_le(t, k)
-  defp first_le([], _k), do: nil
-
-  defp prev_bucket_max(_tree, _buckets, 0), do: nil
-
-  defp prev_bucket_max(tree, buckets, b) do
-    case :gb_trees.next(:gb_trees.iterator_from(-(b - 1), tree)) do
-      {negb, _, _} -> hd(Map.fetch!(buckets, -negb))
-      :none -> nil
-    end
-  end
+  # the number of the highest bit
+  defp highest(mask) when mask >= 0x10000, do: 16 + highest8(mask >>> 16)
+  defp highest(mask), do: highest8(mask)
+  defp highest8(mask) when mask >= 0x100, do: 8 + highest4(mask >>> 8)
+  defp highest8(mask), do: highest4(mask)
+  defp highest4(mask) when mask >= 0x10, do: 4 + highest2(mask >>> 4)
+  defp highest4(mask), do: highest2(mask)
+  defp highest2(mask) when mask >= 8, do: 3
+  defp highest2(mask) when mask >= 4, do: 2
+  defp highest2(mask) when mask >= 2, do: 1
+  defp highest2(_mask), do: 0
 
   @doc "Smallest start, or nil."
-  def min({tree, buckets}) do
-    if :gb_trees.is_empty(tree) do
-      nil
-    else
-      {negb, _} = :gb_trees.largest(tree)
-      List.last(Map.fetch!(buckets, -negb))
-    end
+  def min([]), do: nil
+  def min(idx), do: smallest(idx)
+
+  defp smallest([]), do: 0
+
+  defp smallest([level | above]) do
+    b = smallest(above)
+    mask = :erlang.map_get(b, level)
+    b <<< @shift ||| highest(mask &&& -mask)
   end
+
+  defp largest([]), do: 0
+  defp largest([level | above]), do: last_of(level, largest(above))
 
   @doc """
   Folds over the starts in descending order, beginning with the largest start
   <= `upper` (`nil` = from the largest). `fun` returns {:cont, acc} | {:halt, acc}.
   """
-  def fold_desc({tree, buckets}, upper, acc, fun) do
-    iter =
-      if upper == nil,
-        do: :gb_trees.iterator(tree),
-        else: :gb_trees.iterator_from(-(upper >>> @shift), tree)
+  def fold_desc([], _upper, acc, _fun), do: acc
 
-    walk(:gb_trees.next(iter), buckets, upper, acc, fun)
-  end
+  def fold_desc([level | above] = idx, upper, acc, fun) do
+    case if(upper == nil, do: largest(idx), else: find(idx, upper)) do
+      nil ->
+        acc
 
-  defp walk(:none, _buckets, _upper, acc, _fun), do: acc
-
-  defp walk({negb, _, iter}, buckets, upper, acc, fun) do
-    list = Map.fetch!(buckets, -negb)
-    list = if upper == nil, do: list, else: drop_above(list, upper)
-
-    case fold_list(list, acc, fun) do
-      {:halt, acc} -> acc
-      {:cont, acc} -> walk(:gb_trees.next(iter), buckets, nil, acc, fun)
+      k ->
+        b = k >>> @shift
+        fold_buckets(level, above, b, :erlang.map_get(b, level) &&& upto(k), acc, fun)
     end
   end
 
-  defp drop_above([k | t], upper) when k > upper, do: drop_above(t, upper)
-  defp drop_above(list, _upper), do: list
+  defp fold_buckets(level, above, b, mask, acc, fun) do
+    case fold_mask(mask, b <<< @shift, acc, fun) do
+      {:halt, acc} ->
+        acc
 
-  defp fold_list([], acc, _fun), do: {:cont, acc}
+      {:cont, acc} when b == 0 ->
+        acc
 
-  defp fold_list([k | t], acc, fun) do
-    case fun.(k, acc) do
-      {:cont, acc} -> fold_list(t, acc, fun)
+      {:cont, acc} ->
+        case find(above, b - 1) do
+          nil -> acc
+          b -> fold_buckets(level, above, b, :erlang.map_get(b, level), acc, fun)
+        end
+    end
+  end
+
+  defp fold_mask(0, _first, acc, _fun), do: {:cont, acc}
+
+  defp fold_mask(mask, first, acc, fun) do
+    n = highest(mask)
+
+    case fun.(first + n, acc) do
+      {:cont, acc} -> fold_mask(mask - (1 <<< n), first, acc, fun)
       halt -> halt
     end
   end
