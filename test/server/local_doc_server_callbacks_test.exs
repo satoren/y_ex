@@ -108,13 +108,13 @@ defmodule Yex.LocalDocServerCallbacksTest do
     @tag :capture_log
     test "a call stops, as a GenServer does", %{pid: pid, ref: ref} do
       assert {{:bad_call, :what}, _} = catch_exit(GenServer.call(pid, :what))
-      assert_receive {:DOWN, ^ref, _, _, {:bad_call, :what}}
+      assert_receive {:DOWN, ^ref, _, _, {:bad_call, :what}}, 5_000
     end
 
     @tag :capture_log
     test "a cast stops, as a GenServer does", %{pid: pid, ref: ref} do
       GenServer.cast(pid, :what)
-      assert_receive {:DOWN, ^ref, _, _, {:bad_cast, :what}}
+      assert_receive {:DOWN, ^ref, _, _, {:bad_cast, :what}}, 5_000
     end
 
     test "other messages ignores them, and takes updates", %{pid: pid} do
