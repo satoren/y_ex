@@ -401,12 +401,10 @@ defmodule Yex.LocalDoc do
   def apply_update(%__MODULE__{} = doc, update, version \\ :v1, opts \\ []) do
     max_steps = max_steps!(Keyword.get(opts, :max_steps))
 
-    write = fn s ->
-      Store.limited(%{s | txn: %{s.txn | local: false}}, max_steps, &take_in(&1, update, version))
-    end
+    write = fn s -> Store.limited(s, max_steps, &take_in(&1, update, version)) end
 
     Heap.with_room(update, fn ->
-      Decode.guard(update, fn -> {:ok, Ops.write(doc, write)} end)
+      Decode.guard(update, fn -> {:ok, Ops.write_received(doc, write)} end)
     end)
   end
 
@@ -478,8 +476,7 @@ defmodule Yex.LocalDoc do
   # Applies what take_waiting/1 returned as an update.
   def apply_waiting(%__MODULE__{} = doc, {structs, ds}, max_steps \\ :infinity) do
     {:ok,
-     Ops.write(doc, fn s ->
-       s = %{s | txn: %{s.txn | local: false}}
+     Ops.write_received(doc, fn s ->
        Store.limited(s, max_steps, &Update.apply(&1, structs, ds))
      end)}
   catch

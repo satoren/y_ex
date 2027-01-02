@@ -6,6 +6,7 @@ defmodule Yex.Pure.Update do
   alias Yex.Pure.{Bulk, Content, Lib0, Names, Store, Weak}
   @compile {:inline, read_id: 1, gc_item?: 1, missing_id: 2, read_parent: 2}
   @compile {:inline, left_of: 2, right_of: 2, info: 4, flag: 2}
+  @compile {:inline, item_struct: 6, less: 1, weak_link?: 1}
   @compile {:inline, packed: 1, bits: 1, packed_id: 2, put_whole: 3, put_between: 6, put_id: 2}
 
   # ------------------------------------------------------------------ decoding
@@ -26,7 +27,7 @@ defmodule Yex.Pure.Update do
         {num, r} = Lib0.read_var_uint(r)
         {client, r} = Lib0.read_client(r)
         {clock, r} = Lib0.read_var_uint(r)
-        {structs, r, _} = read_structs(r, num, client, clock, [])
+        {structs, r} = read_structs(r, num, client, clock)
         {Map.update(acc, client, structs, &(&1 ++ structs)), r}
       end)
 
@@ -34,14 +35,11 @@ defmodule Yex.Pure.Update do
     {clients, ds, rest}
   end
 
-  defp read_structs(r, 0, _client, clock, acc), do: {Enum.reverse(acc), r, clock}
-
-  defp read_structs(<<info, r::binary>>, n, client, clock, acc) do
-    {st, r} = read_struct(info, r, client, clock)
-    read_structs(r, n - 1, client, Lib0.clock_end(clock, st.len), [st | acc])
+  # all of them, those that are here already too
+  defp read_structs(r, n, client, clock) do
+    {structs, r, 0, _} = read_new(r, n, {client, -1}, clock, :infinity, [])
+    {structs, r}
   end
-
-  defp read_structs(<<>>, _n, _c, _k, _acc), do: throw(:unexpected_end)
 
   # a struct with an origin gets its parent (and key) from there
   defp read_parent(r, info) when (info &&& 0xC0) != 0, do: {nil, r}
@@ -56,29 +54,6 @@ defmodule Yex.Pure.Update do
         {id, r} = read_id(r)
         {{:id, id}, r}
     end
-  end
-
-  # The shape of typing: a string with an origin and/or a right origin. Its numbers are
-  # read in one go (see read_uints/3) instead of one {value, rest} at a time.
-  defp read_struct(info, r, client, clock) when (info &&& 0x1F) == 4 and (info &&& 0xC0) != 0 do
-    {origin, right_origin, slen, r} = read_ids_and_len(info &&& 0xC0, r)
-    if slen > byte_size(r), do: throw({:end_of_buffer, slen})
-
-    {str, r} = :erlang.split_binary(r, slen)
-    {content, len} = Content.string_content(str)
-
-    st = %{
-      kind: :item,
-      id: {client, clock},
-      len: len,
-      origin: origin,
-      right_origin: right_origin,
-      parent: nil,
-      parent_sub: nil,
-      content: content
-    }
-
-    {st, r}
   end
 
   defp read_struct(info, r, client, clock) do
@@ -113,21 +88,6 @@ defmodule Yex.Pure.Update do
     end
   end
 
-  defp read_ids_and_len(0xC0, r) do
-    {[len, rk, rc, k, c], r} = read_uints(r, 5, [])
-    {{Lib0.check_client!(c), k}, {Lib0.check_client!(rc), rk}, len, r}
-  end
-
-  defp read_ids_and_len(0x80, r) do
-    {[len, k, c], r} = read_uints(r, 3, [])
-    {{Lib0.check_client!(c), k}, nil, len, r}
-  end
-
-  defp read_ids_and_len(0x40, r) do
-    {[len, k, c], r} = read_uints(r, 3, [])
-    {nil, {Lib0.check_client!(c), k}, len, r}
-  end
-
   @at_once 64
 
   @doc """
@@ -148,7 +108,7 @@ defmodule Yex.Pure.Update do
     {clock, r} = Lib0.read_var_uint(r)
     state = Store.get_state(s, client)
 
-    case read_new(r, 1, client, clock, state, 1, []) do
+    case read_new(r, 1, {client, state}, clock, 1, []) do
       {[], r, 0, _} -> {:ok, direct_ds(s, r, [])}
       {[st], r, 0, _} -> {:ok, direct_struct(s, r, client, state, st)}
       :fallback -> :fallback
@@ -245,13 +205,13 @@ defmodule Yex.Pure.Update do
   defp direct_structs(s, r, 0, _at_once, _client, _clock, _prev), do: {s, r, []}
 
   defp direct_structs(s, r, n, at_once, client, clock, prev) do
-    case read_new(r, n, client, clock, Store.get_state(s, client), at_once, []) do
+    case read_new(r, n, {client, Store.get_state(s, client)}, clock, at_once, []) do
       {structs, r, n, clock} ->
         {s, structs} = Names.share_all(s, structs)
 
         case direct_loop(s, structs, prev) do
           {s, [], prev} -> direct_structs(s, r, n, at_once, client, clock, prev)
-          {s, left, _} -> direct_left(s, left, read_new(r, n, client, clock, 0, :infinity, []))
+          {s, left, _} -> direct_left(s, left, read_new(r, n, {client, 0}, clock, :infinity, []))
         end
 
       :fallback ->
@@ -262,24 +222,162 @@ defmodule Yex.Pure.Update do
   defp direct_left(s, left, {structs, r, 0, _clock}), do: {s, r, left ++ structs}
   defp direct_left(_s, _left, :fallback), do: :fallback
 
-  # read_structs/5 for `room` structs at most, without those that end before `state`: those
-  # are here. `{structs, what follows, how many that are, the clock there}`.
-  defp read_new(r, n, _client, clock, _state, room, acc) when n == 0 or room == 0,
+  # Up to `room` structs, without those that end before the client's `state`: those are here.
+  # `{structs, what follows, how many that are, the clock there}`, or `:fallback` at a weak
+  # link (with a `state` of -1 these come along too).
+  #
+  # Most structs refer to others, and are strings or deletions. They are read from here to
+  # read_on/7 and back in tail calls that hand on what is left of the update: that stays the
+  # one match context then, and nothing but the structs is made.
+  defp read_new(<<r::binary>>, n, _of, clock, room, acc) when n == 0 or room == 0,
     do: {:lists.reverse(acc), r, n, clock}
 
-  defp read_new(<<info, r::binary>>, n, client, clock, state, room, acc) do
-    {%{len: len} = st, r} = read_struct(info, r, client, clock)
+  # the ids of both origins, or of one
+  defp read_new(<<info, r::binary>>, n, of, clock, room, acc)
+       when info >= 0x40 and (info &&& 0x1F) not in [0, 10],
+       do: read_ids(r, if(info >= 0xC0, do: 4, else: 2), [info], n, of, clock, room, acc)
+
+  # (the id of the parent)
+  defp read_new(<<info, 0, r::binary>>, n, of, clock, room, acc)
+       when info < 0x40 and (info &&& 0x1F) not in [0, 10],
+       do: read_ids(r, 2, [info], n, of, clock, room, acc)
+
+  defp read_new(<<info, r::binary>>, n, {client, _} = of, clock, room, acc) do
+    {st, r} = read_struct(info, r, client, clock)
+    read_on(r, st, n, of, clock, room, acc)
+  end
+
+  defp read_new(<<>>, _n, _of, _clock, _room, _acc), do: throw(:unexpected_end)
+
+  # `left` unsigned varints, which go in front of `uints`, and then the rest of the struct
+  defp read_ids(<<0::1, a::7, r::binary>>, left, uints, n, of, clock, room, acc) when left > 0,
+    do: read_ids(r, left - 1, [a | uints], n, of, clock, room, acc)
+
+  defp read_ids(<<1::1, a::7, 0::1, b::7, r::binary>>, left, uints, n, of, clock, room, acc)
+       when left > 0,
+       do: read_ids(r, left - 1, [a ||| b <<< 7 | uints], n, of, clock, room, acc)
+
+  defp read_ids(
+         <<1::1, a::7, 1::1, b::7, 0::1, c::7, r::binary>>,
+         left,
+         uints,
+         n,
+         of,
+         clock,
+         room,
+         acc
+       )
+       when left > 0 do
+    uints = [a ||| b <<< 7 ||| c <<< 14 | uints]
+    read_ids(r, left - 1, uints, n, of, clock, room, acc)
+  end
+
+  defp read_ids(
+         <<1::1, a::7, 1::1, b::7, 1::1, c::7, 0::1, d::7, r::binary>>,
+         left,
+         uints,
+         n,
+         of,
+         clock,
+         room,
+         acc
+       )
+       when left > 0 do
+    uints = [a ||| b <<< 7 ||| c <<< 14 ||| d <<< 21 | uints]
+    read_ids(r, left - 1, uints, n, of, clock, room, acc)
+  end
+
+  # (the usual client id)
+  defp read_ids(
+         <<1::1, a::7, 1::1, b::7, 1::1, c::7, 1::1, d::7, 0::1, e::7, r::binary>>,
+         left,
+         uints,
+         n,
+         of,
+         clock,
+         room,
+         acc
+       )
+       when left > 0 do
+    uints = [a ||| b <<< 7 ||| c <<< 14 ||| d <<< 21 ||| e <<< 28 | uints]
+    read_ids(r, left - 1, uints, n, of, clock, room, acc)
+  end
+
+  defp read_ids(<<r::binary>>, left, uints, n, of, clock, room, acc) when left > 0 do
+    {v, r} = Lib0.read_var_uint(r)
+    read_ids(r, left - 1, [v | uints], n, of, clock, room, acc)
+  end
+
+  defp read_ids(<<r::binary>>, 0, uints, n, of, clock, room, acc),
+    do: read_content(r, fields(uints), n, of, clock, room, acc)
+
+  # `{info, origin, right origin, parent}`
+  defp fields([k2, c2, k, c, info]), do: {info, id(c, k), id(c2, k2), nil}
+  defp fields([k, c, info]) when info >= 0x80, do: {info, id(c, k), nil, nil}
+  defp fields([k, c, info]) when info >= 0x40, do: {info, nil, id(c, k), nil}
+  defp fields([k, c, info]), do: {info, nil, nil, {:id, id(c, k)}}
+
+  defp id(c, k), do: {Lib0.check_client!(c), k}
+
+  # short strings and deletions, whose length takes one byte
+  defp read_content(
+         <<0::1, size::7, str::binary-size(size), r::binary>>,
+         {info, _, _, _} = fields,
+         n,
+         of,
+         clock,
+         room,
+         acc
+       )
+       when info >= 0x40 and (info &&& 0x1F) == 4 do
+    {content, len} = Content.string_content(str)
+    read_on(r, item_struct(fields, of, clock, nil, content, len), n, of, clock, room, acc)
+  end
+
+  defp read_content(
+         <<0::1, len::7, r::binary>>,
+         {info, _, _, _} = fields,
+         n,
+         of,
+         clock,
+         room,
+         acc
+       )
+       when info >= 0x40 and (info &&& 0x1F) == 1 do
+    read_on(r, item_struct(fields, of, clock, nil, {:deleted}, len), n, of, clock, room, acc)
+  end
+
+  defp read_content(<<r::binary>>, {info, _, _, _} = fields, n, of, clock, room, acc) do
+    {key, r} = if (info &&& 0xE0) == 0x20, do: Lib0.read_text(r), else: {nil, r}
+    {content, len, r} = Content.decode(info &&& 0x1F, r, nil)
+    read_on(r, item_struct(fields, of, clock, key, content, len), n, of, clock, room, acc)
+  end
+
+  defp item_struct({_, origin, right_origin, parent}, {client, _}, clock, key, content, len) do
+    %{
+      kind: :item,
+      id: {client, clock},
+      len: len,
+      origin: origin,
+      right_origin: right_origin,
+      parent: parent,
+      parent_sub: key,
+      content: content
+    }
+  end
+
+  defp read_on(<<r::binary>>, %{len: len} = st, n, {_, state} = of, clock, room, acc) do
     next = Lib0.clock_end(clock, len)
 
     cond do
-      weak_link?(st) -> :fallback
-      next <= state and st.kind != :skip -> read_new(r, n - 1, client, next, state, room, acc)
-      room == :infinity -> read_new(r, n - 1, client, next, state, room, [st | acc])
-      true -> read_new(r, n - 1, client, next, state, room - 1, [st | acc])
+      state >= 0 and weak_link?(st) -> :fallback
+      next <= state and st.kind != :skip -> read_new(r, n - 1, of, next, room, acc)
+      true -> read_new(r, n - 1, of, next, less(room), [st | acc])
     end
   end
 
-  defp read_new(<<>>, _n, _client, _clock, _state, _room, _acc), do: throw(:unexpected_end)
+  defp less(:infinity), do: :infinity
+  defp less(room), do: room - 1
 
   # (these are checked before anything goes in, see Weak.check_update!/1)
   defp weak_link?(%{content: {:type, :weak_link, _}}), do: true

@@ -18,6 +18,8 @@ the commit history.
   with many edits, paragraphs of an editor and arrays of maps. What remains of a long text
   or a large update no longer keeps all of it in memory.
 - `Yex.LocalDoc` edits long texts faster when indexes are in bytes.
+- `Yex.LocalDoc` makes less garbage when it applies updates and is edited: about a quarter less
+  for stored texts.
 
 ## [0.16.0] - 2026-12-30
 

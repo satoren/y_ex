@@ -14,6 +14,16 @@ defmodule Yex.Pure.Ops do
 
   def write(%LocalDoc{store: s} = doc, fun), do: %{doc | store: fun.(s)}
 
+  # write/2 for what comes from an update: the transaction is no local one (any more)
+  def write_received(%LocalDoc{store: %{txn: nil} = s} = doc, fun),
+    do: %{doc | store: s |> Txn.begin(nil, make_ref(), false) |> fun.() |> Txn.commit()}
+
+  def write_received(%LocalDoc{store: %{txn: %{local: false}} = s} = doc, fun),
+    do: %{doc | store: fun.(s)}
+
+  def write_received(%LocalDoc{store: %{txn: txn} = s} = doc, fun),
+    do: %{doc | store: fun.(%{s | txn: %{txn | local: false}})}
+
   # `fun` returns {store, value}
   def write_value(%LocalDoc{store: %{txn: nil} = s} = doc, fun) do
     {s, value} = s |> Txn.begin(nil, make_ref()) |> fun.()

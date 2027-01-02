@@ -4,7 +4,8 @@ defmodule Yex.Pure.Txn do
   @compile {:inline, normalized: 1, collect: 2, wanted?: 3, merge_new: 5}
   alias Yex.Pure.{Store, Update, Events}
 
-  def begin(%Store{} = s, origin, ref) do
+  @doc "`local`: whether the changes are the document's own, not those of an update."
+  def begin(%Store{} = s, origin, ref, local \\ true) do
     %{
       s
       | txn: %{
@@ -30,7 +31,7 @@ defmodule Yex.Pure.Txn do
           steps_left: :infinity,
           subdocs_added: [],
           subdocs_removed: [],
-          local: true
+          local: local
         }
     }
   end
@@ -44,8 +45,7 @@ defmodule Yex.Pure.Txn do
 
   defp commit(%Store{txn: t} = s, want_update) do
     ds = normalized(t.ds)
-    t = %{t | ds: ds}
-    s = %{s | txn: t}
+    {s, t} = with_ds(s, t, ds)
     after_state = s.sv
 
     # only the touched clients can differ: comparing those beats comparing the whole maps
@@ -74,6 +74,14 @@ defmodule Yex.Pure.Txn do
     s = if changed?, do: notify_committed(s, kinds, t, after_state, update), else: s
     s = s |> Yex.Pure.Subdocs.after_commit(t) |> Store.compact_ds()
     commit_cleanup(s, cleanup, t, want_update, update)
+  end
+
+  # (most are normalized already)
+  defp with_ds(s, %{ds: ds} = t, ds), do: {s, t}
+
+  defp with_ds(s, t, ds) do
+    t = %{t | ds: ds}
+    {%{s | txn: t}, t}
   end
 
   defp commit_cleanup(s, nil, _t, _want_update, update), do: {s, update}

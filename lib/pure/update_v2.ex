@@ -12,16 +12,23 @@ defmodule Yex.Pure.UpdateV2 do
   # ================================================================== lib0 signed varint
 
   # returns {abs, negative?, rest}
-  defp read_var_int_signed(<<b, rest::binary>>) do
-    abs = b &&& 63
-    neg = (b &&& 0x40) != 0
+  # (up to four bytes in one match: clocks are rarely more apart)
+  defp read_var_int_signed(<<0::1, neg::1, a::6, rest::binary>>), do: {a, neg == 1, rest}
 
-    if (b &&& 0x80) == 0 do
-      {abs, neg, rest}
-    else
-      {more, rest} = read_rest(rest, 0, 0)
-      {abs ||| more <<< 6, neg, rest}
-    end
+  defp read_var_int_signed(<<1::1, neg::1, a::6, 0::1, b::7, rest::binary>>),
+    do: {a ||| b <<< 6, neg == 1, rest}
+
+  defp read_var_int_signed(<<1::1, neg::1, a::6, 1::1, b::7, 0::1, c::7, rest::binary>>),
+    do: {a ||| b <<< 6 ||| c <<< 13, neg == 1, rest}
+
+  defp read_var_int_signed(
+         <<1::1, neg::1, a::6, 1::1, b::7, 1::1, c::7, 0::1, d::7, rest::binary>>
+       ),
+       do: {a ||| b <<< 6 ||| c <<< 13 ||| d <<< 20, neg == 1, rest}
+
+  defp read_var_int_signed(<<1::1, neg::1, a::6, rest::binary>>) do
+    {more, rest} = read_rest(rest, 0, 0)
+    {a ||| more <<< 6, neg == 1, rest}
   end
 
   defp read_var_int_signed(<<>>), do: throw(:unexpected_end_of_buffer)
@@ -34,11 +41,6 @@ defmodule Yex.Pure.UpdateV2 do
   end
 
   defp read_rest(<<>>, _, _), do: throw(:unexpected_end_of_buffer)
-
-  defp read_var_int(bin) do
-    {abs, neg, rest} = read_var_int_signed(bin)
-    {if(neg, do: -abs, else: abs), rest}
-  end
 
   # ================================================================== column encoders
 
@@ -432,65 +434,59 @@ defmodule Yex.Pure.UpdateV2 do
 
   # ================================================================== column decoders
 
-  defp dec_rle(bin), do: %{t: :rle, bin: bin, s: nil, count: 0}
-  defp dec_uint(bin), do: %{t: :uint, bin: bin, s: 0, count: 0}
-  defp dec_diff(bin), do: %{t: :diff, bin: bin, s: 0, count: 0, diff: 0}
+  # A column is a tuple: what is left of it, the last value, and how many more times that (or
+  # its difference to the one before) comes. Every value read makes a new one, so it is small.
+  defp dec_rle(bin), do: {bin, nil, 0}
+  defp dec_uint(bin), do: {bin, 0, 0}
+  defp dec_diff(bin), do: {bin, 0, 0, 0}
 
-  defp col_read(%{t: :rle, count: 0, bin: bin} = d) do
-    case bin do
-      <<v, rest::binary>> ->
-        {count, rest} =
-          if rest == <<>>,
-            do: {-1, rest},
-            else: (fn {c, r} -> {c + 1, r} end).(Lib0.read_var_uint(rest))
+  defp rle_read({<<v>>, _, 0}), do: {v, {<<>>, v, -1}}
 
-        {v, %{d | s: v, count: count - 1, bin: rest}}
+  defp rle_read({<<v, rest::binary>>, _, 0}) do
+    {count, rest} = Lib0.read_var_uint(rest)
+    {v, {rest, v, count}}
+  end
 
-      <<>> ->
-        throw(:unexpected_end_of_buffer)
+  defp rle_read({<<>>, _, 0}), do: throw(:unexpected_end_of_buffer)
+  defp rle_read({bin, v, count}), do: {v, {bin, v, count - 1}}
+
+  defp uint_read({bin, _, 0}) do
+    case read_var_int_signed(bin) do
+      {v, false, rest} ->
+        {v, {rest, v, 0}}
+
+      {v, true, rest} ->
+        {count, rest} = Lib0.read_var_uint(rest)
+        {v, {rest, v, count + 1}}
     end
   end
 
-  defp col_read(%{t: :rle} = d), do: {d.s, %{d | count: d.count - 1}}
+  defp uint_read({bin, v, count}), do: {v, {bin, v, count - 1}}
 
-  defp col_read(%{t: :uint, count: 0, bin: bin} = d) do
+  defp diff_read({bin, last, 0, _diff}) do
     {abs, neg, rest} = read_var_int_signed(bin)
+    # the lowest bit says whether a count follows
+    n = if neg, do: -abs, else: abs
+    diff = n >>> 1
+    v = last + diff
 
-    {count, rest} =
-      if neg, do: (fn {c, r} -> {c + 2, r} end).(Lib0.read_var_uint(rest)), else: {1, rest}
-
-    {abs, %{d | s: abs, count: count - 1, bin: rest}}
+    if (n &&& 1) == 1 do
+      {count, rest} = Lib0.read_var_uint(rest)
+      {v, {rest, v, count + 1, diff}}
+    else
+      {v, {rest, v, 0, diff}}
+    end
   end
 
-  defp col_read(%{t: :uint} = d), do: {d.s, %{d | count: d.count - 1}}
-
-  defp col_read(%{t: :diff, count: 0, bin: bin} = d) do
-    {v, rest} = read_var_int(bin)
-    has_count = (v &&& 1) == 1
-    diff = Integer.floor_div(v, 2)
-
-    {count, rest} =
-      if has_count, do: (fn {c, r} -> {c + 2, r} end).(Lib0.read_var_uint(rest)), else: {1, rest}
-
-    s = d.s + diff
-    {s, %{d | s: s, diff: diff, count: count - 1, bin: rest}}
+  defp diff_read({bin, last, count, diff}) do
+    v = last + diff
+    {v, {bin, v, count - 1, diff}}
   end
 
-  defp col_read(%{t: :diff} = d) do
-    s = d.s + d.diff
-    {s, %{d | s: s, count: d.count - 1}}
-  end
-
+  # the strings as one, and the column of their lengths
   defp dec_strings(bin) do
     {str, rest} = Lib0.read_text(bin)
-    %{t: :str, u: str, lens: dec_uint(rest)}
-  end
-
-  # takes the next string (its length is in UTF-16 units) off the column
-  defp str_read(%{t: :str} = d) do
-    {n, lens} = col_read(d.lens)
-    {slice, rest} = Content.take16(d.u, n)
-    {slice, %{d | u: rest, lens: lens}}
+    {str, dec_uint(rest)}
   end
 
   # ================================================================== decoder
@@ -532,19 +528,28 @@ defmodule Yex.Pure.UpdateV2 do
   # takes `n` elements off the budget
   defp consume(%{elements: left} = d, n) when n <= left, do: %{d | elements: left - n}
 
-  defp consume(_d, _n),
-    do: throw("payload exceeds the limit of elements allowed to be decoded")
+  defp consume(_d, _n), do: too_many()
 
-  for col <- [:key_clock, :client, :left, :right, :info, :parent, :type_ref, :len] do
+  defp too_many, do: throw("payload exceeds the limit of elements allowed to be decoded")
+
+  for {col, read} <- [
+        key_clock: :diff_read,
+        client: :uint_read,
+        parent: :rle_read,
+        type_ref: :uint_read,
+        len: :uint_read
+      ] do
     defp rd(%{unquote(col) => c} = d, unquote(col)) do
-      {v, c} = col_read(c)
+      {v, c} = unquote(read)(c)
       {v, %{d | unquote(col) => c}}
     end
   end
 
-  defp rd_str(d) do
-    {u, c} = str_read(d.str)
-    {Lib0.own(u), %{d | str: c}}
+  # takes the next string (its length is in UTF-16 units) off the column
+  defp rd_str(%{str: {str, lens}} = d) do
+    {n, lens} = uint_read(lens)
+    {u, str} = Content.take16(str, n)
+    {Lib0.own(u), %{d | str: {str, lens}}}
   end
 
   defp rd_rest(d, fun) do
@@ -557,19 +562,17 @@ defmodule Yex.Pure.UpdateV2 do
     {Lib0.check_client!(c), d}
   end
 
-  defp rd_left(d) do
-    {c, d} = rd_client(d)
-    {k, d} = rd(d, :left)
+  # an id from the column of clients and one of clocks: `{id, clients, clocks}`
+  defp read_id(clients, clocks) do
+    {c, clients} = uint_read(clients)
+    Lib0.check_client!(c)
+    {k, clocks} = diff_read(clocks)
     if k < 0, do: throw(:unexpected_value)
-    {{c, k}, d}
+    {{c, k}, clients, clocks}
   end
 
-  defp rd_right(d) do
-    {c, d} = rd_client(d)
-    {k, d} = rd(d, :right)
-    if k < 0, do: throw(:unexpected_value)
-    {{c, k}, d}
-  end
+  defp read_id(false, clients, clocks), do: {nil, clients, clocks}
+  defp read_id(true, clients, clocks), do: read_id(clients, clocks)
 
   defp rd_key(d) do
     {kc, d} = rd(d, :key_clock)
@@ -606,27 +609,41 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp read_structs(d, 0, _c, clock, acc), do: {Enum.reverse(acc), d, clock}
 
-  defp read_structs(d, n, client, clock, acc) do
-    {info, d} = d |> consume(1) |> rd(:info)
+  defp read_structs(%{elements: left}, _n, _client, _clock, _acc) when left < 1, do: too_many()
+
+  # (`d` is large: what a struct takes from several columns goes back there at once)
+  defp read_structs(%{elements: left, info: infos} = d, n, client, clock, acc) do
+    {info, infos} = rle_read(infos)
 
     case info &&& 0x1F do
       0 ->
-        {len, d} = rd(d, :len)
+        {len, d} = rd(%{d | elements: left - 1, info: infos}, :len)
 
         read_structs(d, n - 1, client, Lib0.clock_end(clock, len), [
           %{kind: :gc, id: {client, clock}, len: len} | acc
         ])
 
       10 ->
-        {len, d} = rd_rest(d, &Lib0.read_var_uint/1)
+        {len, rest} = Lib0.read_var_uint(d.rest)
+        d = %{d | elements: left - 1, info: infos, rest: rest}
 
         read_structs(d, n - 1, client, Lib0.clock_end(clock, len), [
           %{kind: :skip, id: {client, clock}, len: len} | acc
         ])
 
       ref ->
-        {origin, d} = if (info &&& 0x80) != 0, do: rd_left(d), else: {nil, d}
-        {right_origin, d} = if (info &&& 0x40) != 0, do: rd_right(d), else: {nil, d}
+        {origin, clients, lefts} = read_id((info &&& 0x80) != 0, d.client, d.left)
+        {right_origin, clients, rights} = read_id((info &&& 0x40) != 0, clients, d.right)
+
+        d = %{
+          d
+          | elements: left - 1,
+            info: infos,
+            client: clients,
+            left: lefts,
+            right: rights
+        }
+
         {parent, d} = read_parent(d, info)
         {parent_sub, d} = if (info &&& 0xE0) == 0x20, do: rd_str(d), else: {nil, d}
         {content, len, d} = read_content(d, ref)
@@ -656,8 +673,8 @@ defmodule Yex.Pure.UpdateV2 do
         {{:root, name}, d}
 
       {_, d} ->
-        {id, d} = rd_left(d)
-        {{:id, id}, d}
+        {id, clients, lefts} = read_id(d.client, d.left)
+        {{:id, id}, %{d | client: clients, left: lefts}}
     end
   end
 

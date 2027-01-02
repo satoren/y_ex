@@ -14,22 +14,30 @@ defmodule Yex.Pure.Names do
 
   @doc "The decoded `structs` with the names in them shared: `{store, structs}`."
   def share_all(s, structs) do
-    {structs, names} = Enum.map_reduce(structs, s.names, &share_struct/2)
-    {put_names(s, names), structs}
+    if any_names?(structs), do: share_each(structs, s.names, [], s), else: {s, structs}
   end
 
-  defp share_struct(%{parent_sub: nil, content: content} = st, names)
-       when is_binary(content) or elem(content, 0) not in [:type, :format],
-       do: {st, names}
+  # (plain text has none: nothing is copied for it)
+  defp any_names?([st | rest]), do: names?(st) or any_names?(rest)
+  defp any_names?([]), do: false
 
-  defp share_struct(%{parent_sub: key, content: content} = st, names) do
-    {key, names} = share_name(key, names)
-    {content, names} = share_content(content, names)
-    {%{st | parent_sub: key, content: content}, names}
+  defp names?(%{parent_sub: nil, content: content}),
+    do: is_tuple(content) and elem(content, 0) in [:type, :format]
+
+  # (without a key: collected, or to be skipped)
+  defp names?(st), do: is_map_key(st, :parent_sub)
+
+  defp share_each([], names, acc, s), do: {put_names(s, names), :lists.reverse(acc)}
+
+  defp share_each([st | rest], names, acc, s) do
+    if names?(st) do
+      {key, names} = share_name(st.parent_sub, names)
+      {content, names} = share_content(st.content, names)
+      share_each(rest, names, [%{st | parent_sub: key, content: content} | acc], s)
+    else
+      share_each(rest, names, [st | acc], s)
+    end
   end
-
-  # (collected, or to be skipped)
-  defp share_struct(st, names), do: {st, names}
 
   @doc "The key and the content of a new item, shared: `{store, key, content}`."
   def share(s, key, content) do
