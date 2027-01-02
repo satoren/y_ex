@@ -15,9 +15,6 @@ the commit history.
 ### Changed
 
 - `Yex.LocalDoc` takes up to a tenth less memory: it finds its structs by way of a smaller index.
-- `Yex.LocalDocServer` and `Yex.LocalSharedDoc` hibernate after 5 seconds without a message, which
-  frees what handling messages left on the heap: often more than the document itself takes. The
-  option `:hibernate_after` of `start_link/2` sets another time, or `:infinity`.
 
 ## [0.16.1] - 2027-01-02
 
