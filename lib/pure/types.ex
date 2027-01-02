@@ -173,10 +173,11 @@ defmodule Yex.Pure.Types do
   @doc "Creates and integrates an item for `input` between left and right. Returns {s, id}."
   def create_item(s, bid, left, right, input, parent_sub \\ nil) do
     id = {s.client_id, Store.get_state(s, s.client_id)}
-    origin = if left, do: Store.last_id(Store.item(s, left)), else: nil
+    left_it = if left, do: Store.item(s, left)
+    origin = if left_it, do: Store.last_id(left_it)
 
     {content, rest} = input_content(s, input)
-    {s, parent_sub, content} = Names.share(s, parent_sub, content)
+    {s, parent_sub, content} = share_names(s, bid, left_it, parent_sub, content)
 
     it =
       itm(
@@ -195,6 +196,22 @@ defmodule Yex.Pure.Types do
     s = if rest, do: fill_prelim(s, {:item, id}, rest), else: s
     {s, id}
   end
+
+  # The table of names is for what many types have in common. A new value of a key has the key
+  # of the one before it, and the keys of a root type are mostly its own.
+  defp share_names(s, _bid, itm(parent_sub: own), key, content) when own == key,
+    do: share_content(s, own, content)
+
+  defp share_names(s, {:root, _}, _left_it, key, content), do: share_content(s, key, content)
+  defp share_names(s, _bid, _left_it, key, content), do: Names.share(s, key, content)
+
+  defp share_content(s, key, content)
+       when is_tuple(content) and elem(content, 0) in [:type, :format] do
+    {s, nil, content} = Names.share(s, nil, content)
+    {s, key, content}
+  end
+
+  defp share_content(s, key, content), do: {s, key, content}
 
   # {content, what to fill the new type with}
   defp input_content(_s, {:string, u}), do: {u, nil}

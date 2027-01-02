@@ -41,6 +41,28 @@ defmodule Yex.LocalMemoryTest do
     end
   end
 
+  test "a part of a v2 update does not keep the column or the update that it was in" do
+    short = String.duplicate("s", 100)
+
+    long =
+      L.new()
+      |> L.Text.insert(@text, 0, String.duplicate("x", 100_000))
+      |> L.Text.insert(L.text("short"), 0, short)
+      |> L.Text.insert_embed(L.text("embed"), 0, Yex.Buffer.from(short))
+
+    {:ok, update} = L.encode_state_as_update(long, nil, :v2)
+    {:ok, doc} = L.apply_update(L.new(), update, :v2)
+    assert kept(L.Text.delete(doc, @text, 0, 100_000)) <= 1_000
+  end
+
+  test "a new value of a key has the key of the one before" do
+    map = L.map("m")
+    key = fn -> String.duplicate("k", 9) end
+    doc = for i <- 1..3, reduce: L.new(), do: (d -> L.Map.set(d, map, key.(), i))
+    assert [first | rest] = keys(doc)
+    for other <- rest, do: assert(:erts_debug.same(first, other))
+  end
+
   test "what is left of a long text does not keep all of it" do
     doc =
       L.new()
@@ -51,10 +73,11 @@ defmodule Yex.LocalMemoryTest do
     for s <- strings(doc), do: assert(:binary.referenced_byte_size(s) <= 200)
   end
 
-  test "a word typed letter by letter takes no more than its bytes" do
+  test "a word typed letter by letter is no binary outside of the heap" do
     doc = for i <- 0..19, reduce: L.new(), do: (d -> L.Text.insert(d, @text, i, "a"))
     assert [word] = strings(doc)
-    assert :binary.referenced_byte_size(word) == 20
+    assert byte_size(word) == 20
+    assert kept(word) == 0
   end
 
   test "structs share the ids of their neighbours" do
@@ -100,17 +123,16 @@ defmodule Yex.LocalMemoryTest do
   end
 
   test "the table of names does not grow without end" do
-    map = L.map("m")
     long = String.duplicate("long", 100)
-    doc = for i <- 1..1_000, reduce: L.new(), do: (d -> L.Map.set(d, map, "k#{i}", i))
-    doc = L.Map.set(doc, map, long, 1)
+    map = for i <- 1..1_000, into: %{long => 1}, do: {"k#{i}", i}
+    doc = L.Array.push(L.new(), L.array("a"), Yex.MapPrelim.from(map))
     {:ok, update} = L.encode_state_as_update(doc)
     {:ok, loaded} = L.apply_update(L.new(), update)
 
     for d <- [doc, loaded] do
       assert map_size(d.store.names) == 256
       refute is_map_key(d.store.names, long)
-      assert map_size(L.Map.to_map(d, map)) == 1_001
+      assert length(keys(d)) == 1_001
     end
   end
 
@@ -173,8 +195,6 @@ defmodule Yex.LocalMemoryTest do
     doc = L.Array.push(L.new(), L.array("a"), Yex.MapPrelim.from(%{key => 1}))
     assert Map.keys(doc.store.names) |> Enum.filter(&is_binary/1) == ["title"]
 
-    for name <- Map.values(doc.store.names), is_binary(name) do
-      assert :binary.referenced_byte_size(name) == 5
-    end
+    assert kept(doc.store.names) == 0
   end
 end

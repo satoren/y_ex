@@ -515,11 +515,6 @@ defmodule Yex.Pure.UpdateV2 do
     {Lib0.own(u), %{d | str: c}}
   end
 
-  defp rd_str16(d) do
-    {u, c} = str_read(d.str)
-    {u, %{d | str: c}}
-  end
-
   defp rd_rest(d, fun) do
     {v, r} = fun.(d.rest)
     {v, %{d | rest: r}}
@@ -654,11 +649,11 @@ defmodule Yex.Pure.UpdateV2 do
 
   defp read_content(d, 3) do
     {b, d} = rd_rest(d, &Lib0.read_var_buf/1)
-    {{:binary, b}, 1, d}
+    {{:binary, Lib0.own(b)}, 1, d}
   end
 
   defp read_content(d, 4) do
-    {u, d} = rd_str16(d)
+    {u, d} = rd_str(d)
     {u, Content.len16(u), d}
   end
 

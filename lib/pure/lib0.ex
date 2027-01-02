@@ -174,6 +174,7 @@ defmodule Yex.Pure.Lib0 do
   part goes on referring to all of it, the other part is a small one: little is held twice.
   And a text that is cut again and again is not copied each time.)
   """
+  # (OTP 27 gives the size of a binary on the heap in bits: those are copied for nothing)
   def own(bin) do
     if 3 * :binary.referenced_byte_size(bin) > 4 * byte_size(bin),
       do: :binary.copy(bin),
