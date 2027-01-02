@@ -128,4 +128,53 @@ defmodule Yex.LocalMemoryTest do
     assert alone - :erts_debug.size({one, two}) >= 1 + 8 - 3
     assert one |> Map.keys() |> length() == 8
   end
+
+  # the bytes of the binaries outside of the heap that `term` refers to
+  defp kept(term) do
+    Task.await(
+      Task.async(fn -> receive(do: ({:term, term} -> kept_here(term))) end)
+      |> tap(&send(&1.pid, {:term, term}))
+    )
+  end
+
+  defp kept_here(term) do
+    :erlang.garbage_collect()
+    {:binary, list} = Process.info(self(), :binary)
+    # (used after the collection, so that it is still there)
+    :erlang.phash2(term)
+    list |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+  end
+
+  test "a long text that is cut in two is not held twice" do
+    doc = L.Text.insert(L.new(), @text, 0, String.duplicate("0123456789", 10_000))
+
+    for at <- [1_000, 24_000, 25_000, 50_000, 75_000, 99_000] do
+      assert kept(L.Text.delete(doc, @text, at, 100)) <= 135_000
+    end
+  end
+
+  test "the undo history of a long text keeps what was deleted, not the text" do
+    doc = L.Text.insert(L.new(), @text, 0, String.duplicate("0123456789", 10_000))
+
+    {_, history} =
+      for i <- 1..50, reduce: {doc, L.UndoHistory.new(capture_timeout: 0)} do
+        {doc, history} ->
+          new = L.Text.delete(doc, @text, 1_500 * i, 100)
+          {new, L.UndoHistory.record(history, doc, new)}
+      end
+
+    assert L.UndoHistory.sizes(history).undo == 50
+    assert kept(history) <= 2 * 50 * 100
+  end
+
+  test "the table of names keeps no larger binary" do
+    json = String.duplicate("x", 100_000) <> "title"
+    key = binary_part(json, 100_000, 5)
+    doc = L.Array.push(L.new(), L.array("a"), Yex.MapPrelim.from(%{key => 1}))
+    assert Map.keys(doc.store.names) |> Enum.filter(&is_binary/1) == ["title"]
+
+    for name <- Map.values(doc.store.names), is_binary(name) do
+      assert :binary.referenced_byte_size(name) == 5
+    end
+  end
 end

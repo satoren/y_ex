@@ -170,10 +170,12 @@ defmodule Yex.Pure.Lib0 do
   @doc """
   `bin` for the document to keep. What is cut out of a binary refers to all of it: the
   smallest text would hold on to the whole update that it came with. So it is copied, unless
-  it is at least half of what it is cut out of.
+  it is at least three quarters of what it is cut out of. (When a text is cut in two and one
+  part goes on referring to all of it, the other part is a small one: little is held twice.
+  And a text that is cut again and again is not copied each time.)
   """
   def own(bin) do
-    if :binary.referenced_byte_size(bin) > 2 * byte_size(bin),
+    if 3 * :binary.referenced_byte_size(bin) > 4 * byte_size(bin),
       do: :binary.copy(bin),
       else: bin
   end

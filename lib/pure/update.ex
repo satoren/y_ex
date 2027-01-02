@@ -1275,7 +1275,7 @@ defmodule Yex.Pure.Update do
     content =
       case st.content do
         {:deleted} -> {:deleted}
-        other -> elem(Content.split(other, off), 1)
+        other -> other |> Content.split(off) |> elem(1) |> Content.own()
       end
 
     %{st | id: {c, k + off}, len: st.len - off, origin: {c, k + off - 1}, content: content}

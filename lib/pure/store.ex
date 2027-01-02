@@ -775,7 +775,7 @@ defmodule Yex.Pure.Store do
         id: {c, nk},
         left: left,
         origin: last_id(left_it),
-        content: rc,
+        content: Content.own(rc),
         len: itm(it, :len) - offset
       )
 

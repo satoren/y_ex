@@ -7,6 +7,8 @@ defmodule Yex.Pure.Names do
   # What an update can put there is limited: the table takes the first @most short ones and is
   # full then. Names that are not in it are kept as they came.
 
+  alias Yex.Pure.Lib0
+
   @most 256
   @longest 64
 
@@ -56,8 +58,16 @@ defmodule Yex.Pure.Names do
   defp shared(term, names) do
     case names do
       %{^term => own} -> {own, names}
-      _ when map_size(names) < @most -> {term, Map.put(names, term, term)}
+      _ when map_size(names) < @most -> add(own(term), names)
       _ -> {term, names}
     end
   end
+
+  defp add(term, names), do: {term, Map.put(names, term, term)}
+
+  # (the table keeps them as long as the document is there)
+  defp own({:type, kind, tag}), do: {:type, kind, own(tag)}
+  defp own({:format, key, value}), do: {:format, own(key), own(value)}
+  defp own(term) when is_binary(term), do: Lib0.own(term)
+  defp own(term), do: term
 end
