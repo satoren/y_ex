@@ -8,7 +8,8 @@ defmodule Yex.Pure.Bulk do
   import Yex.Pure.Item
   alias Yex.Pure.{ClockIndex, Store}
 
-  @compile {:inline, own_left: 4, ends_at: 2, content?: 1}
+  @compile {:inline, own_left: 4, ends_at: 2, content?: 1, right_item: 2, key: 2}
+  @compile {:inline, open_content: 4, noted: 4}
 
   @doc """
   Takes in decoded structs from the front of `structs`, all of one client, and returns
@@ -53,11 +54,12 @@ defmodule Yex.Pure.Bulk do
     %{origin: o, right_origin: ro, content: content} = st
 
     with true <- content?(content),
-         {:ok, left} <- left_item(o, ctx, items, k, acc),
-         {:ok, right} <- right_item(ro, ctx, items, k),
-         {:ok, parent, key} <- parent(left, right, st),
-         {branches, b} <-
-           if(parent == bid, do: {branches, b}, else: switch(branches, bid, b, parent, items)),
+         left when left != :none <- left_item(o, ctx, items, k, acc),
+         right when right != :none <- right_item(ro, items),
+         to when to != nil <- parent(left, right, st),
+         branches = if(to == bid, do: branches, else: put_last(branches, bid, b)),
+         b when b != nil <- if(to == bid, do: b, else: open(branches, to, items)),
+         key = key(left || right, st),
          # equal ids as one tuple (see Store.find_start/2)
          parent = b.bid,
          true <- fits?(key, left, right, ro, b) do
@@ -75,13 +77,15 @@ defmodule Yex.Pure.Bulk do
           right_origin: ro,
           parent: parent,
           parent_sub: key,
-          content: content
+          content: content,
+          deleted: content == {:deleted}
         )
 
       b = place(b, key, it, lid, elem(ctx, 0))
       items = if left != nil, do: Map.put(items, lid, itm(left, right: id)), else: items
       items = if right != nil, do: Map.put(items, ro, itm(right, left: id)), else: items
-      {it, branches, b, acc} = add_content(content, it, branches, b, acc)
+      {branches, b} = open_content(content, id, branches, b)
+      acc = noted(content, id, len, acc)
       run(rest, ctx, Map.put(items, id, it), branches, k + len, parent, b, acc)
     else
       _ -> stop(q, items, branches, k, bid, b, acc)
@@ -107,8 +111,11 @@ defmodule Yex.Pure.Bulk do
 
   defp run(q, _ctx, items, branches, k, bid, b, acc), do: stop(q, items, branches, k, bid, b, acc)
 
-  defp stop(q, items, branches, k, nil, _b, acc), do: {items, branches, k, acc, q}
-  defp stop(q, items, branches, k, bid, b, acc), do: {items, Map.put(branches, bid, b), k, acc, q}
+  defp stop(q, items, branches, k, bid, b, acc),
+    do: {items, put_last(branches, bid, b), k, acc, q}
+
+  defp put_last(branches, nil, _b), do: branches
+  defp put_last(branches, bid, b), do: Map.put(branches, bid, b)
 
   # (a document in the document, and a weak link, are more than an entry)
   defp content?({:doc, _, _}), do: false
@@ -117,13 +124,13 @@ defmodule Yex.Pure.Bulk do
 
   # ------------------------------------------------------------------ neighbours
 
-  # the struct that ends with the origin
-  defp left_item(nil, _ctx, _items, _k, _acc), do: {:ok, nil}
+  # the struct that ends with the origin, `:none` when there is none
+  defp left_item(nil, _ctx, _items, _k, _acc), do: nil
 
   defp left_item({c, ok} = o, {s, client, first}, items, k, {starts, _, _, _}) do
     case items do
       %{^o => itm(len: 1) = it} ->
-        {:ok, it}
+        it
 
       _ when c == client and ok >= first and ok < k ->
         own_left(starts, items, c, ok)
@@ -132,54 +139,55 @@ defmodule Yex.Pure.Bulk do
         with %{^c => index} <- s.index,
              start when start != nil <- ClockIndex.floor(index, ok),
              do: ends_at(:erlang.map_get({c, start}, items), ok),
-             else: (_ -> nil)
+             else: (_ -> :none)
     end
   end
 
   # Mostly the struct before this one. Further back the index is faster, once it knows them.
   defp own_left(starts, items, c, ok), do: own_left(starts, items, c, ok, 16)
 
-  defp own_left(_starts, _items, _c, _ok, 0), do: nil
+  defp own_left(_starts, _items, _c, _ok, 0), do: :none
 
   defp own_left([k | starts], items, c, ok, n) when k > ok,
     do: own_left(starts, items, c, ok, n - 1)
 
   defp own_left([k | _], items, c, ok, _n), do: ends_at(:erlang.map_get({c, k}, items), ok)
 
-  defp ends_at(itm(id: {_, k}, len: len) = it, clock) when k + len == clock + 1, do: {:ok, it}
-  defp ends_at(_it, _clock), do: nil
+  defp ends_at(itm(id: {_, k}, len: len) = it, clock) when k + len == clock + 1, do: it
+  defp ends_at(_it, _clock), do: :none
 
-  defp right_item(nil, _ctx, _items, _k), do: {:ok, nil}
+  defp right_item(nil, _items), do: nil
 
-  defp right_item(ro, _ctx, items, _k) do
+  defp right_item(ro, items) do
     case items do
-      %{^ro => it} -> {:ok, it}
-      _ -> nil
+      %{^ro => it} -> it
+      _ -> :none
     end
   end
 
   # ------------------------------------------------------------------ parent
 
-  defp parent(nil, nil, %{parent: {:root, _} = bid, parent_sub: key}), do: {:ok, bid, key}
-  defp parent(nil, nil, %{parent: {:id, id}, parent_sub: key}), do: {:ok, {:item, id}, key}
+  defp parent(nil, nil, %{parent: {:root, _} = bid}), do: bid
+  defp parent(nil, nil, %{parent: {:id, id}}), do: {:item, id}
 
   defp parent(left, right, %{parent: nil}) when left != nil or right != nil do
-    itm(parent: parent, parent_sub: key, content: content) = left || right
+    itm(parent: parent, content: content) = left || right
 
     # (a neighbour that is collected takes the struct with it)
     if parent != nil and content != {:gc} and (right == nil or itm(right, :content) != {:gc}),
-      do: {:ok, parent, key}
+      do: parent
   end
 
   defp parent(_left, _right, _st), do: nil
 
-  # nil when it is deleted, or not there yet
-  defp switch(branches, bid, b, parent, items) do
-    branches = if bid != nil, do: Map.put(branches, bid, b), else: branches
+  defp key(nil, %{parent_sub: key}), do: key
+  defp key(itm(parent_sub: key), _st), do: key
 
+  # nil when it is deleted, or not there yet
+  defp open(branches, parent, items) do
     case branches do
-      %{^parent => %{bid: {:root, _}} = b} -> {branches, b}
-      %{^parent => %{bid: {:item, id}} = b} -> if alive?(items, id), do: {branches, b}
+      %{^parent => %{bid: {:root, _}} = b} -> b
+      %{^parent => %{bid: {:item, id}} = b} -> if alive?(items, id), do: b
       _ -> nil
     end
   end
@@ -206,26 +214,23 @@ defmodule Yex.Pure.Bulk do
 
   defp place(%{map: map} = b, key, itm(id: id), _left, _s), do: %{b | map: Map.put(map, key, id)}
 
-  defp add_content({:deleted}, itm(id: {c, k}, len: len) = it, branches, b, acc) do
-    {starts, dels, gone, formats} = acc
-    acc = {[k | starts], [{k, len} | dels], [{c, k, len} | gone], formats}
-    {itm(it, deleted: true), branches, b, acc}
-  end
+  defp open_content({:format, _, _}, _id, branches, b), do: {branches, Store.with_formats(b)}
 
-  defp add_content({:format, _, _}, itm(id: {_, k} = id) = it, branches, b, acc) do
-    {starts, dels, gone, formats} = acc
-    b = Store.with_formats(b)
-    {it, branches, b, {[k | starts], dels, gone, [id | formats]}}
-  end
-
-  defp add_content({:type, kind, tag}, itm(id: {_, k} = id) = it, branches, b, acc) do
+  defp open_content({:type, kind, tag}, id, branches, b) do
     bid = {:item, id}
-    branches = Map.put_new(branches, bid, Store.new_branch(bid, kind, tag))
-    {it, branches, b, put_elem(acc, 0, [k | elem(acc, 0)])}
+    {Map.put_new(branches, bid, Store.new_branch(bid, kind, tag)), b}
   end
 
-  defp add_content(_content, itm(id: {_, k}) = it, branches, b, {starts, dels, gone, formats}),
-    do: {it, branches, b, {[k | starts], dels, gone, formats}}
+  defp open_content(_content, _id, branches, b), do: {branches, b}
+
+  defp noted({:deleted}, {c, k}, len, {starts, dels, gone, formats}),
+    do: {[k | starts], [{k, len} | dels], [{c, k, len} | gone], formats}
+
+  defp noted({:format, _, _}, {_, k} = id, _len, {starts, dels, gone, formats}),
+    do: {[k | starts], dels, gone, [id | formats]}
+
+  defp noted(_content, {_, k}, _len, {starts, dels, gone, formats}),
+    do: {[k | starts], dels, gone, formats}
 
   defp write(s, client, items, branches, state, {starts, dels, gone, formats}) do
     %{txn: txn, dsx: {ds, pend}} = s

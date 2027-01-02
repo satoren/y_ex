@@ -129,32 +129,31 @@ defmodule Yex.Pure.Text do
 
   defp find_next(s, pos, 0), do: {s, pos}
 
-  defp find_next(s, pos, remaining) do
-    it = Store.item(s, pos.right)
+  defp find_next(s, %{right: id} = pos, remaining) do
+    itm(right: right, content: content) = it = Store.item(s, id)
 
-    {s, pos, remaining} =
-      cond do
-        itm(it, :deleted) ->
-          {s, pos, remaining}
+    cond do
+      itm(it, :deleted) ->
+        find_next(s, %{pos | left: id, right: right}, remaining)
 
-        match?({:format, _, _}, itm(it, :content)) ->
-          {:format, k, v} = itm(it, :content)
-          {s, %{pos | attrs: update_attrs(pos.attrs, k, v)}, remaining}
+      match?({:format, _, _}, content) ->
+        {:format, k, v} = content
+        attrs = update_attrs(pos.attrs, k, v)
+        find_next(s, %{pos | left: id, right: right, attrs: attrs}, remaining)
 
-        true ->
-          clen = index_len(s, it)
+      true ->
+        clen = index_len(s, it)
 
-          if remaining < clen do
-            {s, _l, _r} = split_at(s, it, remaining)
-            # visible units actually passed (less than asked inside a multi-byte char)
-            {s, %{pos | index: pos.index + index_len(s, Store.item(s, itm(it, :id)))}, 0}
-          else
-            {s, %{pos | index: pos.index + clen}, remaining - clen}
-          end
-      end
-
-    it = Store.item(s, pos.right)
-    find_next(s, %{pos | left: pos.right, right: itm(it, :right)}, remaining)
+        if remaining < clen do
+          {s, _l, _r} = split_at(s, it, remaining)
+          itm(right: right) = it = Store.item(s, id)
+          # visible units actually passed (less than asked inside a multi-byte char)
+          {s, %{pos | left: id, right: right, index: pos.index + index_len(s, it)}}
+        else
+          pos = %{pos | left: id, right: right, index: pos.index + clen}
+          find_next(s, pos, remaining - clen)
+        end
+    end
   end
 
   defp update_attrs(attrs, k, nil), do: Map.delete(attrs, k)
